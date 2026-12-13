@@ -389,47 +389,55 @@ registry 只接受以下域名的 release 附件 URL（防恶意外链、防 lin
 
 安装端为**硬校验**：包里含 C++ 扩展但缺当前平台 `.so` 时直接报错（第 50–53 行），不降级。
 
-### 9.3 跨平台 `.so` 的来源：复用 release 的全平台 xen
+### 9.3 跨平台 `.so` 的来源：自维护交叉编译工具链
 
-先分清两类包，避免无谓的跨平台工作：
+先分清两类包（理解本节的前提）：
 
 - **纯 `.x` 包（绝大多数）**：`.x` 源码编译出的 `.e`（IR）是 `arch=ANY`、**平台无关**的，
-  只有 C++ 扩展才分平台。因此一次 `xen pack` 的产物就全平台通用，**无需任何多平台处理**。
-- **含 C++ 扩展的包**：才需要各平台的 `.so`。
+  只有 C++ 扩展才分平台。因此一次 `xen pack` 产物就全平台通用，**无需任何多平台处理**。
+- **含 C++ 扩展的包**：才需要各平台的 `.so`，才涉及本节。
 
-对于含 C++ 扩展的包，关键机制是：`pkgCompileCxx`（`src/pkg.cpp` 第 427–437 行）用
-`#if defined(__aarch64__)` 等宏**按 xen 自身的编译目标**硬选编译器——
-**用哪个平台的 xen pack，就产出哪个平台的 `.so`**。
+> **易混点**：x-lang 自身的构建（`build.yml` 把 x 源码编成 `xen` 二进制）已全平台产出、可从
+> release 直接下载；但那是 **xen 本体**，与模块打包无关。本节处理的是 `xen pack` 把**用户
+> 模块**编成 `.xe` 时，其中 C++ 扩展的跨平台编译——两套机制，不要混为一谈。
 
-因此发布方**不必自己维护交叉编译工具链**（x-lang 的 `build.yml` 里那一大坨 apt 安装重试
-正是被交叉工具链折磨出来的）。x-lang release 已提供全平台 xen，CI 直接下载对应 xen 来
-pack 即可：
+**决策：维护一套交叉编译工具链，让单个 xen 在一个环境里编出全平台 `.so`。**
 
-| 平台 | runner | 下载的 release 资产 | 运行方式 |
-|------|--------|--------------------|---------|
-| x86_64 | `ubuntu-latest` | `xen-linux-x86_64.tar.gz` | 原生执行 |
-| aarch64 | `ubuntu-24.04-arm`（公开仓库免费） | `xen-linux-aarch64.tar.gz` | 原生执行 |
-| i686 | `ubuntu-latest` | `xen-linux-i686.tar.gz` | qemu-user 模拟执行 |
-| armv7 | `ubuntu-latest` | `xen-linux-armv7.tar.gz` | qemu-user 模拟执行 |
+现状约束：`pkgCompileCxx`（`src/pkg.cpp` 第 413–436 行）用 `#if defined(__aarch64__)` 等宏
+**按 xen 自身编译目标**硬选编译器，所以单个 x86_64 xen 只能编 x86_64 的 `.so`。改造为
+**按目标平台参数选编译器**：
 
-> i686/armv7 的 xen 是对应架构的 ELF，x86_64 runner 上无法直接执行，需 `qemu-user-static`
-> 模拟；aarch64 有原生 arm runner 则无需模拟。首版可只覆盖 x86_64 + aarch64，老平台降为
-> 发布者预放 `.so` 或后续再补。
+```cpp
+const char* cxxFor(uint8_t arch) {
+  switch (arch) {
+    case XE_ARCH_X86_64:  return "g++";
+    case XE_ARCH_X86:     return "g++ -m32";
+    case XE_ARCH_AARCH64: return "aarch64-linux-gnu-g++";
+    case XE_ARCH_ARMV7:   return "arm-linux-gnueabihf-g++";
+  }
+}
+```
 
-**这套复杂性全部封装进 `rxlang/xen-setup@v1`**（见 §11），发布方模板永远只是：
+这套交叉编译器 **x-lang 的 `build.yml` 早就在用**（`g++-aarch64-linux-gnu` /
+`g++-arm-linux-gnueabihf` / `g++-i686-linux-gnu`，外加 `g++ -m32` 需 multilib）——不是从零
+引入，而是把现成工具链复用到扩展编译上。CI 安装逻辑可直接照搬 `build.yml` 的 apt 重试段。
+
+需要的客户端改动（进 `rxlang/x-lang`，阶段 4）：
+
+1. `pkgCompileCxx(src, out, err, targetArch)` 增加目标架构参数，`cxxFor` 按 arch 选编译器；
+2. `xen pack build . --targets x86_64,i686,aarch64,armv7` 对每个 target 各编一遍 `.so` 收进
+   `.c++/<arch>/`；默认仍是当前平台（向后兼容）；
+3. 编译器缺失时给出明确报错（提示装哪个 apt 包），而非静默产出空产物。
+
+CI 因此简化为**单 job**——无需多平台 matrix、无需下载各平台 xen、无需 qemu：
 
 ```yaml
-- uses: rxlang/xen-setup@v1
-  with:
-    targets: x86_64,aarch64        # 默认 x86_64；含 C++ 且需多平台时列出
+- uses: rxlang/xen-setup@v1      # 装 xen + 装全套交叉 g++
+- run: xen pack build . --targets x86_64,i686,aarch64,armv7
 - run: xen publish --ci
 ```
 
-Action 内部负责：按 target 下载对应 xen →（必要时装 qemu）→ 各平台 `xen pack` → 汇总
-各平台 `.so` 到 `.c++/<arch>/` → 交回最终 `.xe`。发布者不接触交叉工具链细节。
-
-发布者也可**自愿预放** `.c++/<arch>/<name>.so`（自己交叉编译好提交进仓库），此时
-`xen pack` 会原样收进容器，连 xen-setup 的多平台 job 都可省。
+发布者也可自愿预放 `.c++/<arch>/<name>.so`，`xen pack` 会原样收进容器，从而跳过自动交叉编译。
 
 ---
 
@@ -455,7 +463,7 @@ registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGIS
 |------|------|
 | `rxlang/xen-registry` | Workers API + D1 schema + `wrangler.toml` + 本文档 |
 | `rxlang/xen-registry-web` | Pages 前端（包浏览市场） |
-| `rxlang/xen-setup` | GitHub Action：下载/缓存 xen、按 target 下载全平台 xen 做多平台 pack（§9.3） |
+| `rxlang/xen-setup` | GitHub Action：下载/缓存 xen + 安装全套交叉 g++，供 `xen pack --targets` 编全平台 `.so`（§9.3） |
 | `rxlang/x-lang` | 客户端 `search/info/add/publish` 子命令 + 本文档 |
 
 > 发布模板只依赖 `rxlang/xen-setup@v1`（装 xen + 多平台 pack）。原先设想的
