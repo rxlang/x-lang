@@ -281,19 +281,23 @@ jobs:
         run: |
           set -euo pipefail
           user="${GITEE_USER:-gitrtcn}"
-          # 独立分支承载二进制，避免 master 历史膨胀；每次强制覆盖
-          git clone --depth 1 "https://${user}:${GITEE_TOKEN}@gitee.com/${GITEE_REPO}.git" mirror
-          cd mirror
+          work="$(mktemp -d)"
+          cd "$work"
+          # 从空仓库强制推 assets 分支：不 clone 远端，避免拉 master 完整历史
+          # （仓库里有 sqlite3.c / sljit 等大文件，从 Azure 拉 Gitee 会慢到超时），
+          # 只上传 dist/ 这批对象。
+          git init -q -b assets
           git config user.name "xen-ci"
           git config user.email "xen-ci@users.noreply.gitee.com"
-          git checkout --orphan assets
-          git rm -rf . >/dev/null 2>&1 || true
-          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           mkdir -p dist
-          cp ../artifacts/* dist/
+          cp "$GITHUB_WORKSPACE"/artifacts/* dist/
+          ls -lh dist
           git add -A
-          git commit -m "assets: ${GITHUB_SHA:-manual}"
-          git push -f origin assets
-          # 用分支（assets）而非 tag 承载资产：GitHub→Gitee 的镜像同步会覆盖同名 tag，
-          # 分支不会被同步动到，raw/assets/dist/... 因而长期稳定。
+          git commit -q -m "assets: ${GITHUB_SHA:-manual}"
+          git remote add origin "https://${user}:${GITEE_TOKEN}@gitee.com/${GITEE_REPO}.git"
+          # 认证失败/网络卡住时立刻报错，不挂住 job
+          export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true
+          git config http.lowSpeedLimit 1000
+          git config http.lowSpeedTime 60
+          timeout 600 git push -f origin assets:assets
           echo "Gitee 镜像已更新：https://gitee.com/${GITEE_REPO}/tree/assets/dist"

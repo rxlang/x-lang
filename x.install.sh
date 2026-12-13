@@ -79,6 +79,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# assets 分支只承载 latest 的产物：指定其它 tag 且没显式给 XEN_GITEE_REF 时，
+# 不要拿 Gitee 的资产冒充那个 tag（否则装了错版本）
+if [ -z "${XEN_GITEE_REF:-}" ] && [ "$TAG" != latest ]; then USE_GITEE=0; fi
+
 if [ -z "$PREFIX" ]; then
     if [ "$SYSTEM" = 1 ]; then PREFIX=/usr/local; else PREFIX="$HOME/.local"; fi
 fi

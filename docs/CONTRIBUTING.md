@@ -211,6 +211,11 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
     可选 `GITEE_USER`（默认 `gitrtcn`）。未配置时该 job 打印一行提示后跳过，不影响 GitHub 发布。
   - 为什么用独立分支：二进制每次滚动都变，放 `master` 会让源码历史迅速膨胀；
     `assets` 分支每次 `--orphan` 重建 + 强制推送，历史只有一个提交。
+  - CI 怎么推：**不从 Gitee clone**，而是 `mktemp -d` + `git init -b assets` 造一个只含
+    `dist/` 的空仓库，`git push -f origin assets:assets`。反方向拉取要下载 master 完整历史
+    （`sqlite3.c`、sljit 等大文件），从 GitHub runner 到 Gitee 会慢到超时；空仓库只上传
+    dist 这批对象，几秒到几十秒完成。同时设 `GIT_TERMINAL_PROMPT=0`、`GIT_ASKPASS=/bin/true`
+    与 `http.lowSpeedTime`，认证失败或链路卡住时立刻报错而不是挂住 job。
   - 为什么用**分支**而不是 **tag**：Gitee 侧的「GitHub 自动同步」会覆盖同名 tag
     （本仓库 GitHub 上就有 `latest` tag），一旦被覆盖，`raw/latest/dist/...` 立即 404；
     分支不在镜像同步范围内，路径长期稳定。可用 `XEN_GITEE_REF` / `LAX_GITEE_REF` 改。
