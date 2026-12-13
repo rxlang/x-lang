@@ -83,6 +83,22 @@ static std::string readFileOrDie(const std::string& path) {
     return s;
 }
 
+// 临时目录：Termux/Android 没有 /tmp，必须用 TMPDIR（Termux 设为 $PREFIX/tmp）。
+// 返回可写的目录前缀（不带结尾斜杠）；再失败退回当前目录。
+static std::string tmpDir() {
+    const char* env = getenv("TMPDIR");
+    if (env && *env) {
+        if (access(env, W_OK) == 0) return std::string(env);
+    }
+    if (access("/tmp", W_OK) == 0) return "/tmp";
+    const char* prefix = getenv("PREFIX");  // Termux: /data/data/com.termux/files/usr
+    if (prefix && *prefix) {
+        std::string p = std::string(prefix) + "/tmp";
+        if (access(p.c_str(), W_OK) == 0) return p;
+    }
+    return ".";
+}
+
 // 读取自身可执行文件内容
 static std::string readSelf() {
     std::string path = "/proc/self/exe";
@@ -429,7 +445,7 @@ static int cmdBuild(int argc, char** argv) {
     }
 
     for (auto& es : extSrcs) {
-        std::string soPath = "/tmp/xen_build_ext_XXXXXX.so";
+        std::string soPath = tmpDir() + "/xen_build_ext_XXXXXX.so";
         if (mkstemps(&soPath[0], 3) < 0) { fprintf(stderr, "错误: 临时文件创建失败\n"); return 1; }
         std::string cerr;
         if (!pkgCompileCxx(es, soPath, &cerr)) {
@@ -625,7 +641,7 @@ static int cmdPack(int argc, char** argv) {
         } else if (pkgReadFile(preFlat, so)) {
             // 平铺的 .so 视为当前平台产物
         } else if (access(srcPath.c_str(), R_OK) == 0) {
-            std::string tmpSo = "/tmp/xen_pack_XXXXXX.so";
+            std::string tmpSo = tmpDir() + "/xen_pack_XXXXXX.so";
             if (mkstemps(&tmpSo[0], 3) < 0) { fprintf(stderr, "错误: 临时文件创建失败\n"); return 1; }
             std::string cerr;
             if (!pkgCompileCxx(srcPath, tmpSo, &cerr)) {
@@ -792,9 +808,11 @@ static int cmdAdd(int argc, char** argv) {
     std::string base = getenv("XEN_REGISTRY") ? getenv("XEN_REGISTRY") : "https://api.rtcnnavext.de5.net";
     while (!base.empty() && base.back() == '/') base.pop_back();
 
-    char tpl[] = "/tmp/xen_add_XXXXXX";
-    if (!mkdtemp(tpl)) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
-    std::string tmp = tpl;
+    std::string tplS = tmpDir() + "/xen_add_XXXXXX";
+    std::vector<char> tplBuf(tplS.begin(), tplS.end());
+    tplBuf.push_back('\0');
+    if (!mkdtemp(tplBuf.data())) { fprintf(stderr, "错误: 无法创建临时目录（TMPDIR=%s）\n", tmpDir().c_str()); return 1; }
+    std::string tmp = tplBuf.data();
 
     // 未指定版本 → 取 latest
     if (ver.empty()) {
@@ -986,12 +1004,14 @@ static int cmdUpdate(int argc, char** argv) {
             urls.push_back(m + official + asset);
         }
     }
-    char tmpTpl[] = "/tmp/xen_upd_XXXXXX";
-    if (mkdtemp(tmpTpl) == nullptr) {
-        fprintf(stderr, "错误: 无法创建临时目录\n");
+    std::string tplS = tmpDir() + "/xen_upd_XXXXXX";
+    std::vector<char> tplBuf(tplS.begin(), tplS.end());
+    tplBuf.push_back('\0');
+    if (mkdtemp(tplBuf.data()) == nullptr) {
+        fprintf(stderr, "错误: 无法创建临时目录（TMPDIR=%s）\n", tmpDir().c_str());
         return 1;
     }
-    std::string tmp = tmpTpl;
+    std::string tmp = tplBuf.data();
     std::string tgz = tmp + "/" + asset;
     bool got = false;
     for (auto& u : urls) {
@@ -1137,7 +1157,7 @@ int main(int argc, char** argv) {
     }
 
     if (argc < 2) {
-        fputs(USAGE, stderr);
+        fprintf(stderr, "用法: xen <command> [参数...]（运行 xen help 查看完整用法）\n");
         return 2;
     }
     std::string cmd = argv[1];
@@ -1178,6 +1198,6 @@ int main(int argc, char** argv) {
         if (rc >= 0) return rc;
     }
 
-    fprintf(stderr, "未知命令: %s\n\n%s", cmd.c_str(), USAGE);
+    fprintf(stderr, "未知命令: %s（运行 xen help 查看可用命令）\n", cmd.c_str());
     return 2;
 }
