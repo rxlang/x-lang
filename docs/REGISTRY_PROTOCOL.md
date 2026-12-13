@@ -305,8 +305,9 @@ CREATE INDEX idx_versions_lookup ON versions(scope, name, published_at);
 
 ### 7.1 两条发布路径
 
-**路径 A — CI 驱动（推荐，默认）**：`xen init` 埋好模板，push tag `v1.2.3` 自动触发，
-`xen publish --ci` 在 CI 内完成打包、发 release、提交元信息。本地零构建、无需装 xen。
+**路径 A — CI 驱动（推荐，默认）**：`xen init` 生成**唯一一份通用模板**（不按项目形态
+分档，见 §9），push tag `v1.2.3` 自动触发，`xen publish --ci` 在 CI 内完成打包、发 release、
+提交元信息。本地零构建、无需装 xen。
 
 **路径 B — 本地驱动（`--local`）**：本地打包 + 发布，用于调 C++ 扩展、离线、验证产物。
 
@@ -361,8 +362,20 @@ registry 只接受以下域名的 release 附件 URL（防恶意外链、防 lin
 
 ## 9. C++ 扩展的跨平台策略
 
-`.xe` 要求**单文件包含所有平台产物**，但 CI 只在一个平台运行。现有 `xen pack` 逻辑
-（`src/main.cpp` 第 619–663 行）：
+### 9.1 判断时机：运行时，不在 init
+
+`xen init` 是**一次性脚手架**：执行时项目尚未编写（`--module` 甚至会预放一个示例
+`.c++/<name>.cpp`），无法确定项目最终是纯 `.x` 还是含 C++ 扩展。因此**任何"按项目形态
+选择模板档位"的判断都不能放在 init**。
+
+而且 GitHub Actions 的 `matrix` 是 job 级静态定义的，无法在运行时按检出内容动态分档。
+
+**结论：init 生成唯一一份通用模板，零判断。** 形态判断交给 `xen pack` 在运行时完成——
+它本身就是自适应的（见 9.2）。
+
+### 9.2 `xen pack` 的运行时自适应
+
+现有逻辑（`src/main.cpp` 第 619–663 行）：
 
 ```text
 当前平台产物（必有，三选一）：
@@ -371,17 +384,26 @@ registry 只接受以下域名的 release 附件 URL（防恶意外链、防 lin
   .c++/<arch>/<name>.so
 ```
 
+- 纯 `.x` 模块（无 `.c++/*.cpp`）→ 不编扩展，正常打包；
+- 含 `.cpp` → 现编**当前构建平台**的 `.so`。
+
 安装端为**硬校验**：包里含 C++ 扩展但缺当前平台 `.so` 时直接报错（第 50–53 行），不降级。
 
-因此 `xen init` 生成的 CI 模板分两档自适应（检测 `.c++/` 下是否有 `.cpp`）：
+### 9.3 跨平台 `.so` 的来源
 
-- **纯 `.x` 模块**（无 `.cpp`）→ 单 job，`xen publish --ci`，零构建；
-- **含 C++ 扩展**（有 `.cpp`）→ matrix 构建：
-  `ubuntu-latest`（x86_64）+ `ubuntu-24.04-arm`（aarch64，公开仓库免费）各编出 `.so`
-  并上传 artifact；汇总 job 将各平台 `.so` 放入 `.c++/<arch>/` 后再 `xen pack`。
+第一版**不追求 CI 自动跨平台**，靠发布者预放：把各平台 `.so` 放进
+`.c++/<arch>/<name>.so`，`xen pack` 会原样收进容器。这与 x-lang 自身分发多平台二进制的
+既有做法一致。
 
-老平台（x86 / armv7）的 `.so` 由发布者自愿预放。官方包与主流场景覆盖
-x86_64 + aarch64 即可。
+> 注意编译器选择的约束：`pkgCompileCxx`（`src/pkg.cpp` 第 427–437 行）用
+> `#if defined(__aarch64__)` 等宏**按 xen 自身的编译目标**硬选交叉编译器，不是运行时按
+> 源码挑选。因此"用哪个 target 的 xen pack，就产出哪个平台的 `.so`"——单个 x86_64
+> xen 无法凭空编出 aarch64 产物。
+
+可选增强（v2，非首版）：若发布者希望 CI 自动产出多平台 `.so`，在
+`rxlang/xen-registry-action` 内做——checkout 后 shell 检测 `.c++/*.cpp`，有则按 target
+用**对应 target 版本的 xen** 分别 pack（装好交叉工具链），汇总各平台 `.so` 后再出最终
+`.xe`。首版靠预放最省事也最可靠，不强求。
 
 ---
 
