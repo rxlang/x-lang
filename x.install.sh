@@ -3,6 +3,7 @@
 #
 # 用法:
 #   curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
+#   curl -fsSL https://gitee.com/gitrtcn/x-lang/raw/master/x.install.sh | sh   # 国内镜像
 #   sh x.install.sh [选项]
 #
 # 选项:
@@ -10,7 +11,9 @@
 #   --system          装到 /usr/local（可能需要 sudo）
 #   --with-docs       同时下载并安装 docs/（默认不装）
 #   --tag TAG         release 标签（默认 latest）
-#   --mirrors "A B"   额外镜像前缀（空格分隔，前置到官方源之前）
+#   --mirrors "A B"   额外镜像前缀（空格分隔，前置到默认镜像之前）
+#   --no-gitee        不使用 Gitee 国内镜像源（默认优先尝试）
+#   --gitee-base URL  覆盖 Gitee 仓库地址（默认 https://gitee.com/gitrtcn/x-lang）
 #   --no-path         不自动把安装目录写进 shell PATH
 #   --print-sources   打印将要尝试的下载源后退出
 #   -h, --help        帮助
@@ -18,6 +21,9 @@
 # 环境变量:
 #   XEN_INSTALL_DIR   覆盖安装目录
 #   XEN_MIRRORS       镜像前缀列表（默认 ghfast.top / gh-proxy.com / ghproxy.net）
+#   XEN_GITEE_REPO    Gitee 镜像仓库（默认 gitrtcn/x-lang）
+#   XEN_GITEE_BASE    覆盖 Gitee 仓库基址（默认 https://gitee.com/<XEN_GITEE_REPO>）
+#   XEN_NO_GITEE      设为 1 时跳过 Gitee 源
 #   XEN_TAG           覆盖 release 标签
 #   XEN_CONNECT_TIMEOUT / XEN_MAX_TIME   网络超时（秒，默认 6 / 60）
 #
@@ -38,6 +44,11 @@ release_base() {
 }
 BASE_URL="${XEN_BASE_URL:-$(release_base "$TAG")}"
 MIRRORS="${XEN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
+# Gitee 国内镜像：资产放在仓库 dist/ 目录（tag = TAG），无需 release 附件
+GITEE_REPO="${XEN_GITEE_REPO:-gitrtcn/x-lang}"
+GITEE_BASE="${XEN_GITEE_BASE:-https://gitee.com/${GITEE_REPO}}"
+USE_GITEE=1
+if [ "${XEN_NO_GITEE:-0}" = 1 ]; then USE_GITEE=0; fi
 CONNECT_TIMEOUT="${XEN_CONNECT_TIMEOUT:-6}"
 MAX_TIME="${XEN_MAX_TIME:-60}"
 WITH_DOCS=0
@@ -55,6 +66,8 @@ while [ $# -gt 0 ]; do
         --with-docs)   WITH_DOCS=1 ;;
         --tag)         TAG="${2:?--tag 需要标签}"; BASE_URL="${XEN_BASE_URL:-$(release_base "$TAG")}"; shift ;;
         --mirrors)     MIRRORS="${2:?--mirrors 需要列表} $MIRRORS"; shift ;;
+        --no-gitee)    USE_GITEE=0 ;;
+        --gitee-base)  GITEE_BASE="${2:?--gitee-base 需要地址}"; USE_GITEE=1; shift ;;
         --no-path)     NO_PATH=1 ;;
         --print-sources) PRINT_SOURCES=1 ;;
         -h|--help)     usage; exit 0 ;;
@@ -100,10 +113,14 @@ ASSET="$(arch_to_asset "$ARCH" "$LIBC")" || {
     exit 1
 }
 
-# ---- 源顺序：用户镜像 → 官方 → 默认镜像 ----
+# ---- 源顺序：Gitee 国内镜像 → 镜像前缀（用户指定在前）→ 官方 ----
+# Gitee 仓库里的资产布局：<GITEE_BASE>/raw/<tag>/dist/<asset>（CI 同步）
 build_urls() {
     suffix="$1"
     urls=""
+    if [ "$USE_GITEE" = 1 ]; then
+        urls="${GITEE_BASE}/raw/${TAG}/dist/${suffix}"
+    fi
     for m in $MIRRORS; do
         case "$m" in */) ;; *) m="${m}/" ;; esac
         urls="$urls ${m}${BASE_URL}/${suffix}"

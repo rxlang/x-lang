@@ -18,7 +18,7 @@ xen <command> [options] [arguments]
 | `xen init <name> [--module\|--mod]` | 创建应用项目 / 模块脚手架 |
 | `xen pack [build] [path] [-o out.xe]` | 构建模块并打包为 `.xe` |
 | `xen install <file.xe> [--local]` | 安装 `.xe` 包 |
-| `xen update` | 更新 x 语言到最新 release（多镜像 + sha256） |
+| `xen update` | 更新 x 语言到最新 release（Gitee 镜像 / 官方 / 镜像前缀 + sha256） |
 | `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（扩展 CLI） |
 | `xen version` | 打印版本、构建 commit 与支持的 JIT 平台 |
 
@@ -194,10 +194,19 @@ import 2 精确导入命名冲突直接报错：`export.x` 内重名报「导出
 ## 7. `xen update`
 
 ```bash
-xen update            # XEN_MIRRORS="A B ..." 可定制镜像
+xen update            # 源顺序与 x.install.sh 一致
 ```
 
-按「官方 → 镜像」回退下载与本机匹配的 `xen-linux-<arch>.tar.gz`，SHA256 校验通过后原地替换自身。Termux / Android 自动选 `*-bionic` 构建（glibc 二进制会被 bionic seccomp 以 SIGSYS 杀掉）。
+按下面的顺序回退下载与本机匹配的 `xen-linux-<arch>.tar.gz`，**SHA256 校验通过后**原地替换自身：
+
+| 顺序 | 源 | 覆盖方式 |
+|------|----|----------|
+| 1 | Gitee 国内镜像 `https://gitee.com/gitrtcn/x-lang/raw/latest/dist/` | `XEN_GITEE_BASE`（整体地址）/ `XEN_GITEE_REPO`（仓库名）；`XEN_NO_GITEE=1` 跳过 |
+| 2 | 镜像前缀 + 官方 URL | `XEN_MIRRORS="https://ghfast.top/ ..."` |
+| 3 | GitHub 官方 release | — |
+
+`.sha256` 也按同一顺序回退获取（官方不可达时不会放弃校验）；校验不通过视为该源失败、继续下一个。
+Termux / Android 自动选 `*-bionic` 构建（glibc 二进制会被 bionic seccomp 以 SIGSYS 杀掉）。
 
 ## 8. `xen cmd`（扩展 CLI 全局指令）
 
@@ -226,6 +235,8 @@ VM + JIT (x86-64/x86-32/arm64/arm32)
 |------|------|
 | `X_HOME` | xen 全局安装目录（默认 `~/.x`）：`module/`（包）、`cmds/` 与 `cmds.json`（全局指令） |
 | `XEN_MIRRORS` | `xen update` 的镜像前缀列表（空格分隔） |
+| `XEN_GITEE_REPO` / `XEN_GITEE_BASE` | `xen update` 的 Gitee 镜像仓库 / 基址（默认 `gitrtcn/x-lang`） |
+| `XEN_NO_GITEE=1` | `xen update` 跳过 Gitee 源 |
 | `LAX_JIT_TRACE=1` | 打印 JIT 函数调用跟踪（参数列表） |
 | `LAX_JIT_STATS=1` | 打印哪些函数编译成功/失败及原因（编译期一次性输出） |
 | `LAX_JIT_DUMP=1` | 打印每个函数的 `maxStack`、生成代码长度、未绑定标签等 |

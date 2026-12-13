@@ -179,17 +179,21 @@ make test
 ```
 git push (master)  ──▶  CI: build 六平台 + test 门禁
                              │
-                             ▼
-                 latest release（滚动更新，同 tag 覆盖）
-                 ├─ xen-linux-{x86_64,aarch64,armv7,i686}.tar.gz (+ .sha256)
-                 ├─ xen-linux-{aarch64,armv7}-bionic.tar.gz        (+ .sha256)
-                 ├─ xen-docs.tar.gz                                 (+ .sha256)
-                 └─ latest.json（commit / date / 各资产 sha256）
+              ┌──────────────┴───────────────┐
+              ▼                              ▼
+  GitHub latest release            Gitee 镜像（可选，需 GITEE_TOKEN）
+  （滚动更新，同 tag 覆盖）          assets 分支 dist/ + 强制 tag latest
+  ├─ xen-linux-{x86_64,aarch64,     └─ 内容同上（raw/latest/dist/<asset>）
+  │   armv7,i686}.tar.gz (+ .sha256)
+  ├─ xen-linux-{aarch64,armv7}-bionic.tar.gz (+ .sha256)
+  ├─ xen-docs.tar.gz (+ .sha256)
+  └─ latest.json（commit / date / 各资产 sha256）
                              │
               ┌──────────────┴──────────────┐
               ▼                             ▼
       x.install.sh（新装）           xen update（自更新）
-      多镜像 → sha256 → 装 xen+x    多镜像 → sha256 → 替换自身
+  Gitee → 镜像前缀 → 官方         同一源顺序 → sha256 → 替换自身
+       → sha256 → 装 xen+x
 ```
 
 - **测试门禁**：`test` job 未通过不会发布（`release` 依赖 `needs: [build, test]`）。
@@ -197,9 +201,18 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
   （`xen update` 与 `x.install.sh` 都按这个名字找；找不到会回退找旧的 `lax`）。
 - **`latest.json`**：`release` job 生成，含 `commit` 与每个资产的 `sha256`/`size`。
   这是给外部工具（`xen update`、`x.install.sh`、镜像站）用的机器可读清单。
-- **镜像**：`XEN_MIRRORS` / `LAX_MIRRORS` 形如 `https://ghfast.top/`，实现方式是把
+- **镜像前缀**：`XEN_MIRRORS` / `LAX_MIRRORS` 形如 `https://ghfast.top/`，实现方式是把
   镜像前缀拼在完整官方 URL 前（`<mirror><https://github.com/...>`），因此镜像站只需
   做普通反向代理即可。
+- **Gitee 国内镜像**：仓库 <https://gitee.com/gitrtcn/x-lang>，产物由 CI 的 `gitee` job
+  同步到 **`assets` 分支的 `dist/` 目录**，并把 `latest` 标签强制指向该提交——
+  于是 `https://gitee.com/gitrtcn/x-lang/raw/latest/dist/<asset>` 恒定可取。
+  - 启用条件：仓库 secrets 配置 `GITEE_TOKEN`（Gitee 私人令牌，勾选 `projects` 权限），
+    可选 `GITEE_USER`（默认 `gitrtcn`）。未配置时该 job 打印一行提示后跳过，不影响 GitHub 发布。
+  - 为什么用独立分支：二进制每次滚动都变，放 `master` 会让源码历史迅速膨胀；
+    `assets` 分支每次 `--orphan` 重建 + 强制推送，历史只有一个提交。
+  - 为什么不用 Gitee release 附件：附件上传要额外 API 调用与人工操作，而 `raw/<tag>/dist/`
+    由一次 `git push` 就位，`x.install.sh` / `xen update` 的源逻辑也更简单。
 
 ### 10.2 版本号与构建标识
 
@@ -211,15 +224,22 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
 ### 10.3 手动验证发布产物
 
 ```bash
-# 1. 本地起一个「假镜像」，把包放到对应 URL 路径下
-python3 -m http.server 8899
+# 1. 造「假 Gitee 镜像」目录：<root>/raw/latest/dist/<asset>（与线上路径一致）
+G=/tmp/gt; rm -rf $G; mkdir -p $G/raw/latest/dist /tmp/gtpkg
+cp build/native/xen /tmp/gtpkg/xen && echo commit=test > /tmp/gtpkg/BUILD_INFO.txt
+tar -czf $G/raw/latest/dist/xen-linux-x86_64.tar.gz -C /tmp/gtpkg xen BUILD_INFO.txt
+(cd $G/raw/latest/dist && sha256sum xen-linux-x86_64.tar.gz > xen-linux-x86_64.tar.gz.sha256)
 
-# 2. 用镜像跑安装脚本（--no-path 避免改动自己的环境）
-XEN_MIRRORS="http://127.0.0.1:8899/" sh x.install.sh --prefix /tmp/xtest --no-path
+# 2. 起本地 HTTP 服务扮演 Gitee
+(cd $G && python3 -m http.server 8897 &)   # 仅测试用，记得事后关掉
 
-# 3. 用镜像跑自更新
-XEN_MIRRORS="http://127.0.0.1:8899/" /tmp/xtest/bin/xen update
+# 3. 走 Gitee 源安装
+XEN_GITEE_BASE="http://127.0.0.1:8897" sh x.install.sh --prefix /tmp/xtest --no-path
+
+# 4. 走 Gitee 源自更新（也可用 XEN_MIRRORS 扮演镜像前缀）
+XEN_GITEE_BASE="http://127.0.0.1:8897" /tmp/xtest/bin/xen update
 ```
 
-两条路径都应打印 `sha256 校验通过`。若镜像里缺 `.sha256`，安装脚本会失败、
-`xen update` 会告警跳过校验——这是有意的：宁可失败也不要装来路不明的二进制。
+两条路径都应打印 `sha256 校验通过`；`sh x.install.sh --print-sources` 可先确认源顺序。
+若来源里缺 `.sha256` 或校验不符，安装脚本会失败、`xen update` 会继续下一个源——
+这是有意的：宁可装不上，也不要装来路不明的二进制。

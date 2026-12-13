@@ -26,6 +26,9 @@
 #   官方源单次请求超时比镜像短（LAX_OFFICIAL_MAX_TIME），失败只留一行摘要。
 # 可用环境变量调整：
 #   LAX_MIRRORS           镜像前缀列表，空格分隔（默认 ghfast.top / gh-proxy.com / ghproxy.net）
+#   LAX_GITEE_REPO        Gitee 国内镜像仓库（默认 gitrtcn/x-lang）
+#   LAX_GITEE_BASE        覆盖 Gitee 基址（默认 https://gitee.com/<LAX_GITEE_REPO>）
+#   LAX_NO_GITEE=1        跳过 Gitee 源
 #   LAX_CONNECT_TIMEOUT   连接超时秒数（默认 6）
 #   LAX_MAX_TIME          镜像单次请求总超时秒数（默认 60）
 #   LAX_OFFICIAL_MAX_TIME 官方源单次请求总超时秒数（默认 12）
@@ -42,6 +45,10 @@ RELEASE_TAG="latest"
 BASE_URL="${LAX_BASE_URL:-https://github.com/${REPO}/releases/download/${RELEASE_TAG}}"
 API_URL="${LAX_API_URL:-https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}}"
 read -r -a MIRRORS <<< "${LAX_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
+GITEE_REPO="${LAX_GITEE_REPO:-gitrtcn/x-lang}"
+GITEE_BASE="${LAX_GITEE_BASE:-https://gitee.com/${GITEE_REPO}}"
+USE_GITEE=1
+if [[ "${LAX_NO_GITEE:-0}" == "1" ]]; then USE_GITEE=0; fi
 CONNECT_TIMEOUT="${LAX_CONNECT_TIMEOUT:-6}"
 MAX_TIME="${LAX_MAX_TIME:-60}"
 OFFICIAL_MAX_TIME="${LAX_OFFICIAL_MAX_TIME:-12}"
@@ -166,19 +173,21 @@ save_source_cache() {
         > "$CACHE_FILE" 2>/dev/null || true
 }
 
-# 按记忆生成有序源列表：元素为 "official" 或镜像前缀
+# 按记忆生成有序源列表：元素为 "official" / "gitee" / 镜像前缀
 build_source_order() {
     local p
     SOURCE_ORDER=()
-    if [[ "$CACHE_KIND" == "mirror" ]]; then
-        [[ -n "$CACHE_MIRROR" ]] && SOURCE_ORDER+=("$CACHE_MIRROR")
+    # Gitee 国内镜像优先（资产在仓库 dist/ 目录，tag = RELEASE_TAG）
+    if [[ "$USE_GITEE" == 1 ]]; then SOURCE_ORDER+=("gitee"); fi
+    if [[ "$CACHE_KIND" == "mirror" && "$CACHE_MIRROR" != "gitee" ]]; then
+        if [[ -n "$CACHE_MIRROR" ]]; then SOURCE_ORDER+=("$CACHE_MIRROR"); fi
         for p in "${MIRRORS[@]}"; do
             [[ "$p" == "$CACHE_MIRROR" ]] || SOURCE_ORDER+=("$p")
         done
         SOURCE_ORDER+=("official")
     else
-        SOURCE_ORDER+=("official")
         for p in "${MIRRORS[@]}"; do SOURCE_ORDER+=("$p"); done
+        SOURCE_ORDER+=("official")
     fi
     (( ${#SOURCE_ORDER[@]} > 0 )) || SOURCE_ORDER=("official")
 }
@@ -198,17 +207,33 @@ promote_source() {
 }
 
 source_label() {
-    if [[ "$1" == "official" ]]; then echo "官方源"; else echo "镜像 $1"; fi
+    case "$1" in
+        official) echo "官方源" ;;
+        gitee)    echo "Gitee 国内镜像" ;;
+        *)        echo "镜像 $1" ;;
+    esac
 }
 
 source_url() {
-    local src="$1" url="$2"
-    if [[ "$src" == "official" ]]; then echo "$url"; else echo "${src}${url}"; fi
+    local src="$1" url="$2" f
+    case "$src" in
+        official) echo "$url" ;;
+        gitee)
+            # Gitee 资产布局：<base>/raw/<tag>/dist/<文件名>（丢弃 ?no-cache 之类的查询串）
+            f="${url##*/}"; f="${f%%\?*}"
+            echo "${GITEE_BASE}/raw/${RELEASE_TAG}/dist/${f}"
+            ;;
+        *) echo "${src}${url}" ;;
+    esac
 }
 
 # 官方源超时更短（已知常不通，别耽误时间）；镜像给足下载时间
 source_max_time() {
-    if [[ "$1" == "official" ]]; then echo "$OFFICIAL_MAX_TIME"; else echo "$MAX_TIME"; fi
+    case "$1" in
+        official) echo "$OFFICIAL_MAX_TIME" ;;
+        gitee)    echo "$MAX_TIME" ;;
+        *)        echo "$MAX_TIME" ;;
+    esac
 }
 
 # 从失败日志里摘一句人话（默认不外泄完整 fatal 文本）
@@ -241,7 +266,9 @@ test_mirrors() {
 }
 
 describe_cache() {
-    if [[ "$CACHE_KIND" == "mirror" && -n "$CACHE_MIRROR" ]]; then
+    if [[ "$CACHE_KIND" == "mirror" && "$CACHE_MIRROR" == "gitee" ]]; then
+        echo "Gitee 镜像优先"
+    elif [[ "$CACHE_KIND" == "mirror" && -n "$CACHE_MIRROR" ]]; then
         echo "镜像优先 ${CACHE_MIRROR}"
     elif [[ "$CACHE_KIND" == "official" ]]; then
         echo "官方优先"
@@ -281,7 +308,9 @@ fetch_file() {
         rm -f "$out"
     done
     rm -f "$log"
-    echo "  ✗ ${desc}：所有来源均失败（官方 + ${#MIRRORS[@]} 个镜像）" >&2
+    local where="官方 + ${#MIRRORS[@]} 个镜像"
+    if [[ "$USE_GITEE" == 1 ]]; then where="Gitee + ${where}"; fi
+    echo "  ✗ ${desc}：所有来源均失败（${where}）" >&2
     return 1
 }
 
@@ -338,6 +367,8 @@ fetch_json() {
     fi
     log="$(mktemp)"
     for src in "${SOURCE_ORDER[@]}"; do
+        # Gitee 镜像不提供 GitHub API，只有资产下载
+        if [[ "$src" == "gitee" ]]; then continue; fi
         target="$(source_url "$src" "$url")"
         echo "  → API $(source_label "$src"): ${target}"
         if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" \
@@ -376,6 +407,12 @@ git_pull_with_fallback() {
         if [[ "$src" == "official" ]]; then
             echo "  → 官方源: ${orig_url}"
             git remote set-url origin "$orig_url"
+        elif [[ "$src" == "gitee" ]]; then
+            # Gitee 镜像仓库（源码与 GitHub 同步，pub 可直接匿名拉取）
+            mirror_url="https://gitee.com/${GITEE_REPO}.git"
+            echo "  → $(source_label "$src"): ${mirror_url}"
+            ORIG_ORIGIN="$orig_url"
+            git remote set-url origin "$mirror_url"
         else
             case "$orig_url" in
                 https://github.com/*) mirror_url="${src}${orig_url}" ;;

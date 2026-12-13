@@ -1,5 +1,7 @@
 # x-lang
 
+[GitHub](https://github.com/chinartcn/x-lang) · [Gitee 国内镜像](https://gitee.com/gitrtcn/x-lang)
+
 **x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`xen`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
 
 第三方依赖均为 header-only 单文件库：内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`）用于 JIT 代码生成；nlohmann/json（MIT，`third_party/nlohmann/`）用于满血 JSON；自写的 xhash（MIT，`third_party/xhash/`）用于哈希与编码。其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/native/xen`。
@@ -21,6 +23,9 @@
 ```bash
 # 一键安装（x 语言二进制 + xen CLI，装到 ~/.local/bin）
 curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
+
+# 国内镜像（同一脚本，自动优先走 Gitee 下载源）
+curl -fsSL https://gitee.com/gitrtcn/x-lang/raw/master/x.install.sh | sh
 
 # 或从源码构建（需要 g++ 与 make，C++17）
 make
@@ -95,20 +100,40 @@ GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [
 | `xen-linux-armv7-bionic` | ARMv7 | **bionic，Termux / Android** |
 | `xen-docs.tar.gz` | — | 可选文档（`x.install.sh --with-docs`） |
 
-release 同时提供每个包的 `.sha256` 与汇总清单 `latest.json`（`xen update` 据此校验与回退镜像）。
+release 同时提供每个包的 `.sha256` 与汇总清单 `latest.json`。
+国内镜像：<https://gitee.com/gitrtcn/x-lang> —— 同一批产物由 CI 同步到 Gitee 仓库的 `dist/`
+目录（`latest` 标签指向该提交），`x.install.sh` 与 `xen update` 会自动优先取它。
 
-**一键安装**（多镜像自动回退，装 `xen` + `x` 别名到 `~/.local/bin`）：
+**一键安装**（多源自动回退，装 `xen` + `x` 别名到 `~/.local/bin`）：
 
 ```bash
+# GitHub（海外 / 有代理）
 curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
 
+# Gitee 国内镜像（同一脚本；下载源优先 Gitee，无需代理）
+curl -fsSL https://gitee.com/gitrtcn/x-lang/raw/master/x.install.sh | sh
+
 # 常用变体
-sh x.install.sh --with-docs                 # 附带 docs/
-sh x.install.sh --system --prefix /usr/local  # 全局安装
-sh x.install.sh --mirrors "https://my.mirror/"  # 自定义镜像优先
+sh x.install.sh --with-docs                    # 附带 docs/
+sh x.install.sh --system --prefix /usr/local   # 全局安装
+sh x.install.sh --mirrors "https://my.mirror/" # 自定义镜像前缀优先
+sh x.install.sh --no-gitee                     # 跳过 Gitee 源，只走 GitHub / 镜像前缀
+sh x.install.sh --gitee-base https://gitee.com/gitrtcn/x-lang  # 覆盖 Gitee 仓库
 ```
 
-**语言自更新**：`xen update` 按「官方 → 镜像」回退下载、SHA256 校验后原地替换自身（`XEN_MIRRORS` 可定制镜像）。
+**下载源顺序**（`x.install.sh` 与 `xen update` 一致）：
+
+```
+Gitee 国内镜像（仓库 dist/ 目录，tag latest）
+  → 镜像前缀（ghfast.top / gh-proxy.com / ghproxy.net，XEN_MIRRORS 可改）
+  → GitHub 官方 release
+```
+
+任一源命中即用，随后**强制 SHA256 校验**；全部失败才报错。Gitee 镜像由 CI 自动同步
+（`xen-*.tar.gz` 与 `latest.json` 落在 Gitee 仓库的 `dist/` 目录，`latest` 标签指向该提交）。
+
+**语言自更新**：`xen update` 走同样的源顺序、SHA256 校验后原地替换自身；`XEN_MIRRORS`
+定制镜像前缀、`XEN_GITEE_BASE` 换 Gitee 仓库、`XEN_NO_GITEE=1` 跳过 Gitee。
 
 开发者克隆仓库后可用更新脚本拉源码并覆盖本地构建：
 
@@ -200,7 +225,7 @@ LAX_LIBC=bionic ./scripts/update.sh                                           # 
 x-lang/
 ├── Makefile               # 构建脚本：src/*.cpp → build/<target>/ → xen；含交叉编译目标
 ├── .github/workflows/     # CI：六平台构建（glibc + bionic）+ 测试门禁 + 发布 latest release
-├── x.install.sh           # 一键安装脚本（多镜像 + sha256 + 可选 docs）
+├── x.install.sh           # 一键安装脚本（Gitee/镜像/官方 + sha256 + 可选 docs）
 ├── scripts/update.sh      # 开发者更新脚本：git pull + 下载匹配 CPU 的最新构建
 ├── src/
 │   ├── common.h           # 基础定义、错误类型、工具函数

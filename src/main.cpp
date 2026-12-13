@@ -862,11 +862,19 @@ static int cmdUpdate(int argc, char** argv) {
         return 1;
     }
     std::string asset = "xen-" + arch + ".tar.gz";
-    // 多镜像回退：官方 → 镜像前缀（与 scripts/update.sh 同源策略）
+    // 多源回退：Gitee 国内镜像 → 官方 → 镜像前缀（与 x.install.sh 同源策略）
     const char* envMir = getenv("XEN_MIRRORS");
     std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
+    const char* envGitee = getenv("XEN_GITEE_REPO");
+    std::string giteeRepo = envGitee ? envGitee : "gitrtcn/x-lang";
+    const char* envGiteeBase = getenv("XEN_GITEE_BASE");
+    std::string giteeBase = envGiteeBase ? envGiteeBase : ("https://gitee.com/" + giteeRepo);
+    const char* envNoGitee = getenv("XEN_NO_GITEE");
+    bool useGitee = !(envNoGitee && std::string(envNoGitee) == "1");
     std::string official = "https://github.com/chinartcn/x-lang/releases/latest/download/";
     std::vector<std::string> urls;
+    // Gitee 镜像把资产放在仓库 dist/ 目录（tag latest），无需 release 附件
+    if (useGitee) urls.push_back(giteeBase + "/raw/latest/dist/" + asset);
     urls.push_back(official + asset);
     {
         std::istringstream ss(mirrors);
