@@ -389,21 +389,47 @@ registry 只接受以下域名的 release 附件 URL（防恶意外链、防 lin
 
 安装端为**硬校验**：包里含 C++ 扩展但缺当前平台 `.so` 时直接报错（第 50–53 行），不降级。
 
-### 9.3 跨平台 `.so` 的来源
+### 9.3 跨平台 `.so` 的来源：复用 release 的全平台 xen
 
-第一版**不追求 CI 自动跨平台**，靠发布者预放：把各平台 `.so` 放进
-`.c++/<arch>/<name>.so`，`xen pack` 会原样收进容器。这与 x-lang 自身分发多平台二进制的
-既有做法一致。
+先分清两类包，避免无谓的跨平台工作：
 
-> 注意编译器选择的约束：`pkgCompileCxx`（`src/pkg.cpp` 第 427–437 行）用
-> `#if defined(__aarch64__)` 等宏**按 xen 自身的编译目标**硬选交叉编译器，不是运行时按
-> 源码挑选。因此"用哪个 target 的 xen pack，就产出哪个平台的 `.so`"——单个 x86_64
-> xen 无法凭空编出 aarch64 产物。
+- **纯 `.x` 包（绝大多数）**：`.x` 源码编译出的 `.e`（IR）是 `arch=ANY`、**平台无关**的，
+  只有 C++ 扩展才分平台。因此一次 `xen pack` 的产物就全平台通用，**无需任何多平台处理**。
+- **含 C++ 扩展的包**：才需要各平台的 `.so`。
 
-可选增强（v2，非首版）：若发布者希望 CI 自动产出多平台 `.so`，在
-`rxlang/xen-registry-action` 内做——checkout 后 shell 检测 `.c++/*.cpp`，有则按 target
-用**对应 target 版本的 xen** 分别 pack（装好交叉工具链），汇总各平台 `.so` 后再出最终
-`.xe`。首版靠预放最省事也最可靠，不强求。
+对于含 C++ 扩展的包，关键机制是：`pkgCompileCxx`（`src/pkg.cpp` 第 427–437 行）用
+`#if defined(__aarch64__)` 等宏**按 xen 自身的编译目标**硬选编译器——
+**用哪个平台的 xen pack，就产出哪个平台的 `.so`**。
+
+因此发布方**不必自己维护交叉编译工具链**（x-lang 的 `build.yml` 里那一大坨 apt 安装重试
+正是被交叉工具链折磨出来的）。x-lang release 已提供全平台 xen，CI 直接下载对应 xen 来
+pack 即可：
+
+| 平台 | runner | 下载的 release 资产 | 运行方式 |
+|------|--------|--------------------|---------|
+| x86_64 | `ubuntu-latest` | `xen-linux-x86_64.tar.gz` | 原生执行 |
+| aarch64 | `ubuntu-24.04-arm`（公开仓库免费） | `xen-linux-aarch64.tar.gz` | 原生执行 |
+| i686 | `ubuntu-latest` | `xen-linux-i686.tar.gz` | qemu-user 模拟执行 |
+| armv7 | `ubuntu-latest` | `xen-linux-armv7.tar.gz` | qemu-user 模拟执行 |
+
+> i686/armv7 的 xen 是对应架构的 ELF，x86_64 runner 上无法直接执行，需 `qemu-user-static`
+> 模拟；aarch64 有原生 arm runner 则无需模拟。首版可只覆盖 x86_64 + aarch64，老平台降为
+> 发布者预放 `.so` 或后续再补。
+
+**这套复杂性全部封装进 `rxlang/xen-setup@v1`**（见 §11），发布方模板永远只是：
+
+```yaml
+- uses: rxlang/xen-setup@v1
+  with:
+    targets: x86_64,aarch64        # 默认 x86_64；含 C++ 且需多平台时列出
+- run: xen publish --ci
+```
+
+Action 内部负责：按 target 下载对应 xen →（必要时装 qemu）→ 各平台 `xen pack` → 汇总
+各平台 `.so` 到 `.c++/<arch>/` → 交回最终 `.xe`。发布者不接触交叉工具链细节。
+
+发布者也可**自愿预放** `.c++/<arch>/<name>.so`（自己交叉编译好提交进仓库），此时
+`xen pack` 会原样收进容器，连 xen-setup 的多平台 job 都可省。
 
 ---
 
@@ -429,8 +455,11 @@ registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGIS
 |------|------|
 | `rxlang/xen-registry` | Workers API + D1 schema + `wrangler.toml` + 本文档 |
 | `rxlang/xen-registry-web` | Pages 前端（包浏览市场） |
-| `rxlang/xen-registry-action` | 发布用 GitHub Action（CI 内注入 token 跑 `xen publish --ci`） |
+| `rxlang/xen-setup` | GitHub Action：下载/缓存 xen、按 target 下载全平台 xen 做多平台 pack（§9.3） |
 | `rxlang/x-lang` | 客户端 `search/info/add/publish` 子命令 + 本文档 |
+
+> 发布模板只依赖 `rxlang/xen-setup@v1`（装 xen + 多平台 pack）。原先设想的
+> `xen-registry-action` 已并入 xen-setup，不再单列——避免两个 Action 职责重叠。
 
 ---
 
