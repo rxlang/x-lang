@@ -1,6 +1,8 @@
 # x-lang
 
-[GitHub](https://github.com/rxlang/x-lang) · [Gitee 国内镜像](https://gitee.com/gitrtcn/x-lang)
+[官网](https://rxlang.github.io) · [GitHub](https://github.com/rxlang/x-lang) · [Gitee 国内镜像](https://gitee.com/gitrtcn/x-lang) · [v1.0.0 正式版](https://github.com/rxlang/x-lang/releases/tag/v1.0.0)
+
+> **生态**：[语法高亮](https://github.com/rxlang/x-lang-syntax)（VS Code / Sublime / MT 管理器）· [完整 CHANGELOG](CHANGELOG.md) · [rxlang 组织](https://github.com/rxlang)
 
 **x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`xen`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
 
@@ -17,6 +19,16 @@
 - **工程能力**：IR 可序列化为二进制（v4），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
+
+## 生态与版本
+
+| 资源 | 地址 |
+| --- | --- |
+| 官网 | <https://rxlang.github.io> |
+| 首个正式版 | [v1.0.0](https://github.com/rxlang/x-lang/releases/tag/v1.0.0)（含 CHANGELOG） |
+| 语法高亮 | [rxlang/x-lang-syntax](https://github.com/rxlang/x-lang-syntax) — TextMate + MT 管理器 |
+| 滚动开发构建 | [latest release](https://github.com/rxlang/x-lang/releases/tag/latest) |
+| Gitee 国内镜像 | <https://gitee.com/gitrtcn/x-lang> |
 
 ## 快速开始
 
