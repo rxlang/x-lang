@@ -28,7 +28,7 @@
 #   LAX_MIRRORS           镜像前缀列表，空格分隔（默认 ghfast.top / gh-proxy.com / ghproxy.net）
 #   LAX_GITEE_REPO        Gitee 国内镜像仓库（默认 gitrtcn/x-lang）
 #   LAX_GITEE_BASE        覆盖 Gitee 基址（默认 https://gitee.com/<LAX_GITEE_REPO>）
-#   LAX_GITEE_REF         资产所在分支/标签（默认 assets，由 CI 推送）
+
 #   LAX_NO_GITEE=1        跳过 Gitee 源
 #   LAX_CONNECT_TIMEOUT   连接超时秒数（默认 6）
 #   LAX_MAX_TIME          镜像单次请求总超时秒数（默认 60）
@@ -48,7 +48,6 @@ API_URL="${LAX_API_URL:-https://api.github.com/repos/${REPO}/releases/tags/${REL
 read -r -a MIRRORS <<< "${LAX_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
 GITEE_REPO="${LAX_GITEE_REPO:-gitrtcn/x-lang}"
 GITEE_BASE="${LAX_GITEE_BASE:-https://gitee.com/${GITEE_REPO}}"
-GITEE_REF="${LAX_GITEE_REF:-assets}"
 USE_GITEE=1
 if [[ "${LAX_NO_GITEE:-0}" == "1" ]]; then USE_GITEE=0; fi
 CONNECT_TIMEOUT="${LAX_CONNECT_TIMEOUT:-6}"
@@ -179,7 +178,7 @@ save_source_cache() {
 build_source_order() {
     local p
     SOURCE_ORDER=()
-    # Gitee 国内镜像优先（资产在仓库 assets 分支的 dist/ 目录，CI 推送）
+    # Gitee 国内镜像优先（资产是 release 附件，CI 用 OpenAPI 上传）
     if [[ "$USE_GITEE" == 1 ]]; then SOURCE_ORDER+=("gitee"); fi
     if [[ "$CACHE_KIND" == "mirror" && "$CACHE_MIRROR" != "gitee" ]]; then
         if [[ -n "$CACHE_MIRROR" ]]; then SOURCE_ORDER+=("$CACHE_MIRROR"); fi
@@ -221,9 +220,9 @@ source_url() {
     case "$src" in
         official) echo "$url" ;;
         gitee)
-            # Gitee 资产布局：<base>/raw/<ref>/dist/<文件名>（丢弃 ?no-cache 之类的查询串）
+            # Gitee 资产布局与 GitHub 同构：<base>/releases/download/<tag>/<文件名>
             f="${url##*/}"; f="${f%%\?*}"
-            echo "${GITEE_BASE}/raw/${GITEE_REF}/dist/${f}"
+            echo "${GITEE_BASE}/releases/download/${RELEASE_TAG}/${f}"
             ;;
         *) echo "${src}${url}" ;;
     esac

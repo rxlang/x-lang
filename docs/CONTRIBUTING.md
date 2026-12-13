@@ -182,9 +182,9 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
               ┌──────────────┴───────────────┐
               ▼                              ▼
   GitHub latest release            Gitee 镜像（可选，需 GITEE_TOKEN）
-  （滚动更新，同 tag 覆盖）          assets 分支 dist/（不用 tag）
-  ├─ xen-linux-{x86_64,aarch64,     └─ 内容同上（raw/assets/dist/<asset>）
-  │   armv7,i686}.tar.gz (+ .sha256)
+  （release 附件，滚动覆盖）         （release 附件，tag=latest，OpenAPI 上传）
+  ├─ xen-linux-{x86_64,aarch64,     └─ 同名 14 个文件
+  │   armv7,i686}.tar.gz (+ .sha256)    releases/download/latest/<asset>
   ├─ xen-linux-{aarch64,armv7}-bionic.tar.gz (+ .sha256)
   ├─ xen-docs.tar.gz (+ .sha256)
   └─ latest.json（commit / date / 各资产 sha256）
@@ -204,23 +204,25 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
 - **镜像前缀**：`XEN_MIRRORS` / `LAX_MIRRORS` 形如 `https://ghfast.top/`，实现方式是把
   镜像前缀拼在完整官方 URL 前（`<mirror><https://github.com/...>`），因此镜像站只需
   做普通反向代理即可。
-- **Gitee 国内镜像**：仓库 <https://gitee.com/gitrtcn/x-lang>，产物由 CI 的 `gitee` job
-  同步到 **`assets` 分支的 `dist/` 目录**——于是
-  `https://gitee.com/gitrtcn/x-lang/raw/assets/dist/<asset>` 恒定可取（匿名下载）。
-  - 启用条件：仓库 secrets 配置 `GITEE_TOKEN`（Gitee 私人令牌，勾选 `projects` 权限），
-    可选 `GITEE_USER`（默认 `gitrtcn`）。未配置时该 job 打印一行提示后跳过，不影响 GitHub 发布。
-  - 为什么用独立分支：二进制每次滚动都变，放 `master` 会让源码历史迅速膨胀；
-    `assets` 分支每次 `--orphan` 重建 + 强制推送，历史只有一个提交。
-  - CI 怎么推：**不从 Gitee clone**，而是 `mktemp -d` + `git init -b assets` 造一个只含
-    `dist/` 的空仓库，`git push -f origin assets:assets`。反方向拉取要下载 master 完整历史
-    （`sqlite3.c`、sljit 等大文件），从 GitHub runner 到 Gitee 会慢到超时；空仓库只上传
-    dist 这批对象，几秒到几十秒完成。同时设 `GIT_TERMINAL_PROMPT=0`、`GIT_ASKPASS=/bin/true`
-    与 `http.lowSpeedTime`，认证失败或链路卡住时立刻报错而不是挂住 job。
-  - 为什么用**分支**而不是 **tag**：Gitee 侧的「GitHub 自动同步」会覆盖同名 tag
-    （本仓库 GitHub 上就有 `latest` tag），一旦被覆盖，`raw/latest/dist/...` 立即 404；
-    分支不在镜像同步范围内，路径长期稳定。可用 `XEN_GITEE_REF` / `LAX_GITEE_REF` 改。
-  - 为什么不用 Gitee release 附件：附件上传要额外 API 调用，且匿名下载常被要求登录；
-    `raw/<branch>/dist/` 一次 `git push` 就位，`x.install.sh` / `xen update` 的逻辑也更简单。
+- **Gitee 国内镜像**：仓库 <https://gitee.com/gitrtcn/x-lang>，产物作为 **release 附件**
+  上传（`tag=latest`），URL 与 GitHub 同构：
+  `https://gitee.com/gitrtcn/x-lang/releases/download/latest/<asset>`（匿名可下载）。
+  - 启用条件：仓库 secrets 配置 `GITEE_TOKEN`（Gitee 私人令牌，勾选 `projects` 权限）。
+    未配置时 `gitee` job 打印一行提示后跳过，不影响 GitHub 发布。
+  - 同步方式：`gitee` job 用 Gitee OpenAPI —— `GET /releases/tags/latest` 取 release
+    （不存在则 `POST /releases` 创建）→ `GET /releases/<id>/attach_files` 列出旧附件并
+    逐个 `DELETE` → 逐个 `POST .../attach_files` 上传本次产物。
+  - **为什么是附件**（试错结论）：
+    - 走「推 `assets` 分支 + `raw/<ref>/dist/`」不可行——Gitee 侧的「GitHub 自动同步」
+      会把与上游不一致的分支删掉（实测推上去的分支几分钟后消失），`raw/...` 随即 404；
+      用 tag 也一样，同步会覆盖同名 tag。
+    - 也不 clone Gitee 仓库再重建分支：反方向要拉 master 完整历史（`sqlite3.c`、sljit
+      等大文件），从 GitHub runner 到 Gitee 会慢到把 job 挂死。
+    - 附件是独立数据：不占 git 历史、不受镜像同步影响，且一次 API 调用就位。
+  - **必须先去重**：Gitee 允许同名附件共存，`releases/download/<tag>/<name>` 只指向其中一个。
+    所以上传前把该 release 的旧附件全部删掉，保证下载 URL 始终是本次构建。
+  - **已知不稳定**：附件的 CDN（`foruda.gitee.com`）偶发 502/超时。客户端（`x.install.sh`、
+    `xen update`）对每个文件按源回退，`.sha256` 也可来自其它源，因此单次抖动不影响安装。
 
 ### 10.2 版本号与构建标识
 
@@ -232,11 +234,11 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
 ### 10.3 手动验证发布产物
 
 ```bash
-# 1. 造「假 Gitee 镜像」目录：<root>/raw/assets/dist/<asset>（与线上路径一致）
-G=/tmp/gt; rm -rf $G; mkdir -p $G/raw/assets/dist /tmp/gtpkg
+# 1. 造「假 Gitee 镜像」目录：<root>/releases/download/latest/<asset>（与线上路径一致）
+G=/tmp/gt; rm -rf $G; mkdir -p $G/releases/download/latest /tmp/gtpkg
 cp build/native/xen /tmp/gtpkg/xen && echo commit=test > /tmp/gtpkg/BUILD_INFO.txt
-tar -czf $G/raw/assets/dist/xen-linux-x86_64.tar.gz -C /tmp/gtpkg xen BUILD_INFO.txt
-(cd $G/raw/assets/dist && sha256sum xen-linux-x86_64.tar.gz > xen-linux-x86_64.tar.gz.sha256)
+tar -czf $G/releases/download/latest/xen-linux-x86_64.tar.gz -C /tmp/gtpkg xen BUILD_INFO.txt
+(cd $G/releases/download/latest && sha256sum xen-linux-x86_64.tar.gz > xen-linux-x86_64.tar.gz.sha256)
 
 # 2. 起本地 HTTP 服务扮演 Gitee
 (cd $G && python3 -m http.server 8897 &)   # 仅测试用，记得事后关掉

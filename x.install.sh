@@ -23,7 +23,7 @@
 #   XEN_MIRRORS       镜像前缀列表（默认 ghfast.top / gh-proxy.com / ghproxy.net）
 #   XEN_GITEE_REPO    Gitee 镜像仓库（默认 gitrtcn/x-lang）
 #   XEN_GITEE_BASE    覆盖 Gitee 仓库基址（默认 https://gitee.com/<XEN_GITEE_REPO>）
-#   XEN_GITEE_REF     资产所在分支/标签（默认 assets，由 CI 推送）
+
 #   XEN_NO_GITEE      设为 1 时跳过 Gitee 源
 #   XEN_TAG           覆盖 release 标签
 #   XEN_CONNECT_TIMEOUT / XEN_MAX_TIME   网络超时（秒，默认 6 / 60）
@@ -45,11 +45,10 @@ release_base() {
 }
 BASE_URL="${XEN_BASE_URL:-$(release_base "$TAG")}"
 MIRRORS="${XEN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
-# Gitee 国内镜像：资产放在仓库 assets 分支的 dist/ 目录（CI 推送），无需 release 附件。
-# 用分支而非 tag：GitHub→Gitee 的镜像同步会覆盖同名 tag，分支不受影响。
+# Gitee 国内镜像：资产作为 release 附件（tag = TAG），由 CI 用 OpenAPI 上传。
+# 附件是独立数据、不占 git 历史，也不受 GitHub→Gitee 镜像同步影响。
 GITEE_REPO="${XEN_GITEE_REPO:-gitrtcn/x-lang}"
 GITEE_BASE="${XEN_GITEE_BASE:-https://gitee.com/${GITEE_REPO}}"
-GITEE_REF="${XEN_GITEE_REF:-assets}"
 USE_GITEE=1
 if [ "${XEN_NO_GITEE:-0}" = 1 ]; then USE_GITEE=0; fi
 CONNECT_TIMEOUT="${XEN_CONNECT_TIMEOUT:-6}"
@@ -78,10 +77,6 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-
-# assets 分支只承载 latest 的产物：指定其它 tag 且没显式给 XEN_GITEE_REF 时，
-# 不要拿 Gitee 的资产冒充那个 tag（否则装了错版本）
-if [ -z "${XEN_GITEE_REF:-}" ] && [ "$TAG" != latest ]; then USE_GITEE=0; fi
 
 if [ -z "$PREFIX" ]; then
     if [ "$SYSTEM" = 1 ]; then PREFIX=/usr/local; else PREFIX="$HOME/.local"; fi
@@ -121,12 +116,12 @@ ASSET="$(arch_to_asset "$ARCH" "$LIBC")" || {
 }
 
 # ---- 源顺序：Gitee 国内镜像 → 镜像前缀（用户指定在前）→ 官方 ----
-# Gitee 仓库里的资产布局：<GITEE_BASE>/raw/<ref>/dist/<asset>（CI 推到 assets 分支）
+# Gitee 的资产布局与 GitHub 同构：<GITEE_BASE>/releases/download/<tag>/<asset>
 build_urls() {
     suffix="$1"
     urls=""
     if [ "$USE_GITEE" = 1 ]; then
-        urls="${GITEE_BASE}/raw/${GITEE_REF}/dist/${suffix}"
+        urls="${GITEE_BASE}/releases/download/${TAG}/${suffix}"
     fi
     for m in $MIRRORS; do
         case "$m" in */) ;; *) m="${m}/" ;; esac

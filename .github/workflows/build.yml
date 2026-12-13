@@ -244,11 +244,11 @@ jobs:
               --title "Latest Build" --notes-file notes.md
           fi
 
-  # Gitee 国内镜像：把产物推到 Gitee 仓库的 assets 分支 dist/ 目录。
-  # 这样 `https://gitee.com/gitrtcn/x-lang/raw/assets/dist/<asset>` 可直接匿名下载，
-  # x.install.sh 与 xen update 的 Gitee 源即生效。
-  # 需要仓库 secrets：GITEE_TOKEN（Gitee 私人令牌，projects 权限），可选 GITEE_USER（默认 gitrtcn）；
-  # 未配置 GITEE_TOKEN 时本 job 直接跳过，不影响 GitHub 发布。
+  # Gitee 国内镜像：把产物作为 release 附件上传（tag = latest）。
+  # 附件是 Gitee 的独立数据：不占 git 历史，也不受 GitHub→Gitee 代码镜像同步影响
+  # （同步会覆盖同名 tag、删除多余分支，所以用附件而不是 git push）。
+  # 下载 URL 与 GitHub 同构：https://gitee.com/<repo>/releases/download/latest/<asset>
+  # 需要 secrets：GITEE_TOKEN（Gitee 私人令牌，projects 权限）；未配置则整个 job 跳过。
   gitee:
     name: sync gitee mirror
     needs: [build, test]
@@ -272,32 +272,48 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Push assets to Gitee
+      - name: Upload assets to Gitee release
         if: steps.check.outputs.enabled == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          GITEE_USER: ${{ secrets.GITEE_USER }}
           GITEE_REPO: gitrtcn/x-lang
         run: |
           set -euo pipefail
-          user="${GITEE_USER:-gitrtcn}"
-          work="$(mktemp -d)"
-          cd "$work"
-          # 从空仓库强制推 assets 分支：不 clone 远端，避免拉 master 完整历史
-          # （仓库里有 sqlite3.c / sljit 等大文件，从 Azure 拉 Gitee 会慢到超时），
-          # 只上传 dist/ 这批对象。
-          git init -q -b assets
-          git config user.name "xen-ci"
-          git config user.email "xen-ci@users.noreply.gitee.com"
-          mkdir -p dist
-          cp "$GITHUB_WORKSPACE"/artifacts/* dist/
-          ls -lh dist
-          git add -A
-          git commit -q -m "assets: ${GITHUB_SHA:-manual}"
-          git remote add origin "https://${user}:${GITEE_TOKEN}@gitee.com/${GITEE_REPO}.git"
-          # 认证失败/网络卡住时立刻报错，不挂住 job
-          export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true
-          git config http.lowSpeedLimit 1000
-          git config http.lowSpeedTime 60
-          timeout 600 git push -f origin assets:assets
-          echo "Gitee 镜像已更新：https://gitee.com/${GITEE_REPO}/tree/assets/dist"
+          api="https://gitee.com/api/v5/repos/${GITEE_REPO}"
+          tok="${GITEE_TOKEN}"
+          JID='import sys,json;d=json.load(sys.stdin);print((d or {}).get("id","") if isinstance(d,dict) else "")'
+          JIDS='import sys,json;d=json.load(sys.stdin) or [];print("\n".join(str(a["id"]) for a in d if isinstance(a,dict) and a.get("id")))'
+
+          # 1) 取 release（tag=latest）；不存在则创建
+          rid="$(curl -sS --max-time 60 "${api}/releases/tags/latest?access_token=${tok}" | python3 -c "${JID}")" || true
+          if [ -z "$rid" ]; then
+            echo "release 不存在，创建中"
+            rid="$(curl -sS --max-time 60 -X POST "${api}/releases" \
+                   -d "access_token=${tok}" -d "tag_name=latest" \
+                   -d "name=Latest Build" -d "body=automated build (xen)" \
+                   -d "target_commitish=master" | python3 -c "${JID}")" || true
+          fi
+          [ -n "$rid" ] || { echo "无法创建/获取 Gitee release" >&2; exit 1; }
+          echo "release id = ${rid}"
+
+          # 2) 清掉旧附件：Gitee 同名附件会共存，先全删再传，
+          #    保证 releases/download/latest/<asset> 指向本次构建
+          old="$(curl -sS --max-time 60 "${api}/releases/${rid}/attach_files?access_token=${tok}" | python3 -c "${JIDS}")" || true
+          n=0
+          for i in $old; do
+            curl -sS --max-time 60 -X DELETE "${api}/releases/${rid}/attach_files/${i}?access_token=${tok}" >/dev/null || true
+            n=$((n + 1))
+          done
+          echo "已清理旧附件 ${n} 个"
+
+          # 3) 上传本次产物
+          shopt -s nullglob
+          cnt=0
+          for f in artifacts/*; do
+            printf '  -> %s\n' "$(basename "$f")"
+            curl -sS --max-time 900 -X POST "${api}/releases/${rid}/attach_files" \
+                 -F "access_token=${tok}" -F "file=@${f}" >/dev/null
+            cnt=$((cnt + 1))
+          done
+          echo "已上传 ${cnt} 个附件"
+          echo "Gitee 镜像已更新：https://gitee.com/${GITEE_REPO}/releases/tag/latest"
