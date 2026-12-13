@@ -266,11 +266,45 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.enabled == 'true'
+
       - uses: actions/download-artifact@v4
         if: steps.check.outputs.enabled == 'true'
         with:
           path: artifacts
           merge-multiple: true
+
+      # docs 与 latest.json 原本只在 release job 里生成；Gitee 也要完整一套，
+      # 否则 --with-docs 会回退到其它源。
+      - name: Package docs and latest.json
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          BUILD_DATE: ${{ github.event.head_commit.timestamp }}
+        run: |
+          set -euo pipefail
+          tar -czf artifacts/xen-docs.tar.gz docs
+          sha256sum artifacts/xen-docs.tar.gz > artifacts/xen-docs.tar.gz.sha256
+          python3 - <<'EOF'
+          import hashlib, json, os, glob
+          assets = {}
+          for f in sorted(glob.glob("artifacts/*.tar.gz")):
+              name = os.path.basename(f)
+              assets[name] = {
+                  "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest(),
+                  "size": os.path.getsize(f),
+              }
+          info = {
+              "name": "xen",
+              "commit": os.environ.get("GITHUB_SHA", ""),
+              "date": os.environ.get("BUILD_DATE", ""),
+              "tag": "latest",
+              "assets": assets,
+          }
+          with open("artifacts/latest.json", "w") as fp:
+              json.dump(info, fp, indent=2)
+          print("latest.json:", len(assets), "assets")
+          EOF
 
       - name: Upload assets to Gitee release
         if: steps.check.outputs.enabled == 'true'
