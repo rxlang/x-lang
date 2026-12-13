@@ -2,7 +2,7 @@
 # x.install.sh - x 语言（xen）一键安装脚本
 #
 # 用法:
-#   curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/rxlang/x-lang/master/x.install.sh | sh
 #   curl -fsSL https://gitee.com/gitrtcn/x-lang/raw/master/x.install.sh | sh   # 国内镜像
 #   sh x.install.sh [选项]
 #
@@ -34,7 +34,7 @@
 set -eu
 
 TAG="${XEN_TAG:-latest}"
-REPO="chinartcn/x-lang"
+REPO="rxlang/x-lang"
 # TAG=latest 用 releases/latest/download/（跟随最新 release）；指定标签用 releases/download/<tag>
 release_base() {
     if [ "$1" = latest ]; then

@@ -41,7 +41,7 @@
 #   LAX_BASE_URL / LAX_API_URL  覆盖官方地址（便于测试或自托管）
 set -euo pipefail
 
-REPO="chinartcn/x-lang"
+REPO="rxlang/x-lang"
 RELEASE_TAG="latest"
 BASE_URL="${LAX_BASE_URL:-https://github.com/${REPO}/releases/download/${RELEASE_TAG}}"
 API_URL="${LAX_API_URL:-https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}}"

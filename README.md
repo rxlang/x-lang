@@ -1,6 +1,6 @@
 # x-lang
 
-[GitHub](https://github.com/chinartcn/x-lang) · [Gitee 国内镜像](https://gitee.com/gitrtcn/x-lang)
+[GitHub](https://github.com/rxlang/x-lang) · [Gitee 国内镜像](https://gitee.com/gitrtcn/x-lang)
 
 **x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`xen`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
 
@@ -22,7 +22,7 @@
 
 ```bash
 # 一键安装（x 语言二进制 + xen CLI，装到 ~/.local/bin）
-curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/rxlang/x-lang/master/x.install.sh | sh
 
 # 国内镜像（同一脚本，自动优先走 Gitee 下载源）
 curl -fsSL https://gitee.com/gitrtcn/x-lang/raw/master/x.install.sh | sh
@@ -88,7 +88,7 @@ xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）
 
 ## 预编译构建与自动更新
 
-GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest)：
+GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [latest release](https://github.com/rxlang/x-lang/releases/tag/latest)：
 
 | 构建 | 平台 | 说明 |
 | --- | --- | --- |
@@ -108,7 +108,7 @@ release 同时提供每个包的 `.sha256` 与汇总清单 `latest.json`。
 
 ```bash
 # GitHub（海外 / 有代理）
-curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/rxlang/x-lang/master/x.install.sh | sh
 
 # Gitee 国内镜像（同一脚本；下载源优先 Gitee，无需代理）
 curl -fsSL https://gitee.com/gitrtcn/x-lang/raw/master/x.install.sh | sh
@@ -162,7 +162,7 @@ Gitee 国内镜像（release 附件，tag latest）
 ./scripts/update.sh --reset-source
 ```
 
-脚本根据 `uname -m` 自动选择构建，并在 Termux / Android 下自动改选 `*-bionic` 版本（glibc 二进制在 Android 上会被 seccomp 以 `Bad system call` 杀掉），对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
+脚本根据 `uname -m` 自动选择构建，并在 Termux / Android 下自动改选 `*-bionic` 版本（glibc 二进制在 Android 上会被 seccomp 以 `Bad system call` 杀掉），对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/rxlang/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
 
 ### 改动没生效？先看构建 commit
 
