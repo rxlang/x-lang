@@ -55,7 +55,52 @@ void lax_register_function(LaxVM* vm, const char* module, const char* name,
 
 **返回值约定**：`fn` 返回一个新建的 `LaxValue*`（所有权转移给 VM）；返回 `NULL` 视为 `None`。参数数组中的 `LaxValue*` 由 VM 临时创建，`fn` 返回后释放，扩展不得长期持有。
 
-## 5. 扩展入口
+## 5. 注册全局 CLI 指令
+
+扩展可以把自己注册成 `xen` 的子命令（`xen <name> [args...]`）：
+
+```c
+typedef int (*LaxCommandFn)(LaxVM* vm, int argc, const char** argv, void* userdata);
+
+void lax_register_command(LaxVM* vm, const char* name, const char* help,
+                          LaxCommandFn fn, void* userdata);
+```
+
+- `name`：命令名（`xen <name>` 派发）。
+- `help`：`xen cmd list` 显示的一行说明。
+- `fn`：命令实现；返回进程退出码。
+- 注册信息由 **xen 统一持久化**：`.so` 复制到 `$X_HOME/cmds/<name>.so`，`$X_HOME/cmds.json`
+  记 `{so, help}`。之后任意目录执行 `xen <name>` 都能用。
+
+派发时 xen 会 `dlopen` 该 `.so`，注入 API 表、调 `lax_extension_register`，然后查找固定入口：
+
+```c
+extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv);
+```
+
+`argv[0]` 是命令名，不做 shell 解析。返回值即退出码（`xen mycmd` 返回 42 则进程退出码 42）。
+
+```cpp
+#include "abi.h"
+#include <cstdio>
+
+extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv) {
+    printf("argc=%d name=%s\n", argc, argc > 0 ? argv[0] : "");
+    return 0;
+}
+
+extern "C" void lax_extension_register(LaxVM* vm) {
+    lax_register_command(vm, "mycmd", "示例指令", nullptr, nullptr);
+    // 也可以同时注册函数：lax_register_function(vm, "mathx", "sqr", sqr, nullptr);
+}
+```
+
+> **注意**：派发 `xen <name>` 时扩展的 `lax_extension_register` 会**再次执行**，此时
+> `soPath` 指向已被 `dlopen` 映射的那个文件。任何「原地截断重写该 `.so`」的操作都会
+> 破坏内存映射并导致段错误——xen 内部实现已改为同文件跳过拷贝 + 临时文件 `rename`
+> 原子替换，扩展侧不需要关心，但不要自己 `open(O_TRUNC)` 这个文件。
+
+## 6. 扩展入口
 
 每个扩展库必须导出：
 
@@ -65,7 +110,7 @@ extern "C" void lax_extension_register(LaxVM* vm);
 
 VM 加载 `.so` 后调用该函数完成注册。
 
-## 6. 完整示例
+## 7. 完整示例
 
 ```cpp
 // mathx.cpp
@@ -90,7 +135,7 @@ extern "C" void lax_extension_register(LaxVM* vm) {
 }
 ```
 
-## 7. 编译与使用
+## 8. 编译与使用
 
 **方式一：运行时加载**
 
@@ -99,7 +144,7 @@ g++ -shared -fPIC -O2 -std=c++17 -I<项目>/src -o mathx.so mathx.cpp
 xen run --ext mathx.so app.x
 ```
 
-> 编译扩展时要用与目标 `xen` **同架构**的编译器（如 aarch64 目标用 `aarch64-linux-gnu-g++`）。因为函数指针表 ABI 不依赖宿主符号，交叉编译的**静态版** `lax` 也能正常加载用对应工具链编译的扩展。
+> 编译扩展时要用与目标 `xen` **同架构**的编译器（如 aarch64 目标用 `aarch64-linux-gnu-g++`）。因为函数指针表 ABI 不依赖宿主符号，交叉编译的**静态版** `xen` 也能正常加载用对应工具链编译的扩展。
 
 脚本中：
 
@@ -119,7 +164,23 @@ xen build app.x --ext mathx.cpp -o app
 
 `xen build` 会用与当前 xen 目标平台匹配的 C++ 编译器（例如 aarch64 目标用 `aarch64-linux-gnu-g++`）编译扩展，把 `.so` 字节写入 IR 的扩展表。运行独立程序时，内嵌扩展被写入临时文件、加载后立即删除，脚本无需 `--ext` 即可使用。
 
-## 8. 注意事项
+**方式三：注册为 xen 子命令**
+
+```bash
+g++ -shared -fPIC -O2 -std=c++17 -I<项目>/src -o mycmd.so mycmd.cpp
+xen cmd register mycmd ./mycmd.so     # 复制到 $X_HOME/cmds/ 并写 cmds.json
+xen mycmd foo bar                     # 派发，退出码即 lax_cmd_main 返回值
+xen cmd list
+xen cmd remove mycmd
+```
+
+扩展也可以在自身初始化时调用 `lax_register_command(...)` 自动完成上述注册——
+`xen run --ext mycmd.so app.x` 跑完后，`xen mycmd` 就已经可用。
+
+打包到 `.xe` 里分发时：把 `.cpp` 放到模块的 `.c++/` 目录，`xen pack build` 会自动编译
+当前平台并打包 `<arch>/*.so`；`xen install` 只解出目标平台的产物。详见 [包机制](PACKAGES.md)。
+
+## 9. 注意事项
 
 - ABI 只覆盖标量构造与基础读取；复杂容器需在扩展内自行通过其他途径处理，现阶段建议以标量接口为主。
 - 扩展函数名不要与内置函数重名，否则会覆盖全局注册。

@@ -28,6 +28,8 @@ xen <command> [options] [arguments]
 
 ```bash
 xen run <file.x> [--ext <so>] [--no-opt] [--no-jit | --jit] [--trace] [--] [args...]
+xen run <目录>                  # 读该目录 x.json / x.mod.json 的 entry
+xen run                         # 等价于 xen run .（当前项目入口）
 xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 ```
 
@@ -35,7 +37,7 @@ xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 
 | 参数 | 说明 |
 |------|------|
-| `<file.x>` | 要运行的脚本路径（第一个非选项参数）；目录或项目入口自动读 `x.json` |
+| `<file.x>` / `<目录>` | 要运行的脚本路径；传目录时读该目录清单的 `entry`；省略时用当前目录清单的 `entry`（两者都没有则报错，退出码 2） |
 | `--ext <so>` | 加载 C/C++ 扩展动态库，可多次指定；等价于脚本中的 `import` 前置注册 |
 | `--no-opt` | 关闭编译优化 |
 | `--no-jit` | 禁用 JIT，纯解释执行 |
@@ -49,7 +51,7 @@ xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 1. 编译目标文件（含其 `import` 的文件模块）为 `IRProgram`（IR v4）；
 2. 读取当前项目 `x.json` 的 `registry` 段焊入 `registrySeed`（项目级注册表首开播种）；
 3. 加载 `--ext` 指定的扩展与脚本中内嵌的扩展；
-4. 由 VM 执行主模块；`import` 未命中内置模块时按「项目源码 → 项目 `.x/module/` → 全局 `~/.x/module/`」解析包。
+4. 由 VM 执行主模块；`import` 未命中内置模块时按「内嵌包 → 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`」解析包。
 
 **缓存**：编译产物缓存在源码旁的 `_x_/<entry>.e`（格式 `XECCH` + 源码指纹 + IR 字节）。入口及其依赖的路径/mtime/size 全命中才复用，否则重编译。删除 `_x_` 目录即强制重编。
 
@@ -177,7 +179,9 @@ xen install <file.xe> [--local]
 - 只解出**当前平台**的 C++ 产物；包内有 C++ 段但缺当前平台 `.so` 时报错；
 - 装到「安装目录/.x/module/示例/」：`module/*.e`、`c++/<arch>/*.so`、`meta.json`、`export.e`；
 - 默认全局（`~/.x/module/`，`$X_HOME` 可覆盖），`--local` 装项目 `.x/module/`；
-- 自动更新 `x.lock.json`（`lockfileVersion` + `packages{version,integrity}`，integrity 为 sha256，借鉴 npm）。
+- 在项目目录内执行时，把本次安装记录进该项目的 `x.lock.json`
+  （`lockfileVersion` + `packages{version, integrity}`，`integrity` 为整个 `.xe` 的 sha256）。
+  在项目外执行只装包，不产生锁文件。
 
 安装后全局可 `import`：
 
@@ -235,7 +239,7 @@ VM + JIT (x86-64/x86-32/arm64/arm32)
 |----|------|
 | 0 | 成功 |
 | 1 | 编译错误、运行时错误或扩展加载失败 |
-| 2 | 命令行用法错误（缺少参数、未知命令） |
+| 2 | 命令行用法错误（未知命令、目录下找不到 `x.json`/`x.mod.json`、缺少文件参数） |
 
 ## 实现说明
 

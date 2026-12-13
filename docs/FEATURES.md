@@ -179,13 +179,18 @@ Exception
 ## 7. 模块与 I/O
 
 - `import os`、`from sys import argv`、`from m import (a, b)`（括号可跨行）、`import urllib.parse`
+- **import 2**：`from m import a, b` 精确导入包/模块的导出面；`src/export.x` 可导出函数、
+  类、接口、boxing 类（`class Box(Integer)`）与常量；`export.x` 内重名报「导出名冲突」，
+  与当前作用域已有名字冲突报「导入名冲突」——都在编译期直接失败，不做静默覆盖
 - 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径），
   因此 `if __name__ == "__main__": main()` 可直接使用
-- **28 个内置模块**（满血版，见 [标准库](api/STDLIB.md)）：
-  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`（共 28 个：基础 10 + 编码/哈希 5 + 数据结构 6 + 函数式与文本 7）
+- **30 个内置模块**（满血版，见 [标准库](api/STDLIB.md)）：
+  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`（共 30 个：基础 10 + 编码/哈希 5 + 数据结构 6 + 函数式与文本 7 + 数据库与注册表 2）
   - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib.parse`
   - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`
   - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`
+  - 数据与配置：`sql`（内嵌 SQLite 3.49，Connection/Statement）、`registry`（类 Windows
+    根/子键/值树，global / project / `x-uid:` 临时注册表，SQLite WAL + 每进程独立连接）
 - 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
 - 标准输入输出：`print`、`input`
 
@@ -211,7 +216,7 @@ Exception
 | IR 序列化 | 二进制格式 `LAXIR\0` + 版本（当前 v4）+ 常量池/名字池/函数表等；v4 新增导出面、注册表种子、包名/版本、内嵌包段 |
 | 独立打包 | `xen build` 将自身可执行文件 + IR + `LAXTRAIL` trailer 拼接；项目模式内嵌依赖与注册表种子 |
 | 包管理（xen） | `xen init/pack/install`：x.json / x.mod.json / x.lock.json 清单（npm 式 scripts/dependencies/registry）、`.xe` 二进制容器（元信息 + `.e` + 各平台 C++ 扩展按 arch 标记）、全局 `~/.x/module/` 安装、sha256 integrity 锁定 |
-| import 2 | `from m import a, b` 精确导入；`src/export.x` 导出面支持函数/类/接口/boxing/常量；命名冲突（导出重名 / 导入与作用域冲突）直接编译报错；解析顺序：项目源码 → 项目 `.x/module/` → 全局 |
+| import 2 | `from m import a, b` 精确导入；`src/export.x` 导出面支持函数/类/接口/boxing/常量；命名冲突（导出重名 / 导入与作用域冲突）直接编译报错；解析顺序：内置模块 → 内嵌包 → 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/` |
 | `_x_` 缓存 | 编译产物缓存在源码旁 `_x_/<entry>.e`（指纹 = 路径+mtime+size），全命中直接复用 |
 | SQL API | `sql` 模块（SQLite 3.49 内嵌单文件）：Connection/Statement、exec/query/prepare/bind/step |
 | 注册表 API | `registry` 模块（类 Windows 根/子键/值树）：global / project（x.json `registry` 段编译期焊入种子）/ `create_temp()` 临时 `x-uid:`；SQLite WAL + 每进程独立连接 |
@@ -234,4 +239,8 @@ Exception
 | 模块级前向引用 | 模块级函数在使用点之后定义不可见（无提升） |
 | `del` 局部变量 | `del` 支持全局名 / 属性 / 下标元素；局部变量是栈槽，暂不支持 `del x`（编译期报错） |
 | `except` 的类型 | 必须是类型名字面量或其元组（`except (A, B)`）；不支持先放进变量再 `except var`（该分支会当成不匹配） |
+| boxing 类的运算 | `class Box(Integer)` 的实例是独立类型，`Box(7) + 1` 这类与基础类型混合的运算不支持（构造、`isinstance`、属性访问正常） |
+| `x.lock.json` 校验 | 记录 `integrity`（整个 `.xe` 的 sha256）但 `xen build` 尚未拿它做比对；换过依赖后需重新 `xen install` |
+| SQL 并发写 | 未设 `busy_timeout`，多进程同时写同一库可能拿到 `SQLITE_BUSY` |
+| 临时注册表回收 | `create_temp()` 生成的 `x-uid:` 库文件不会自动清理，需手动删 `$X_HOME/registry/tmp-*.db` |
 | 推导式作用域 | 列表/集合/字典推导式的循环变量与外层共用作用域（生成器表达式则自成作用域） |

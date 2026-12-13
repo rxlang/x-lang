@@ -170,7 +170,7 @@ struct IRClass {
 
 ```
 magic(6)  "LAXIR\0"
-u16       version（当前为 3）
+u16       version（当前为 4）
 u32       flags
 str       source_name
 u32       main_func
@@ -185,9 +185,25 @@ u32       moduleVarAnnots.size() per: u32,u32
 u32       extensions.size()     per: str name + bytes
 u32       concepts.size()       per: str name + str methods
 u32       modules.size()        per: u8 kind + u32 func_idx + str name + str path
+
+-- v4 新增（包机制）--
+u32       exports.size()        per: str name + u8 kind
+u32       registrySeed.size()   per: str path + str name + u8 type + i64/f64/str 载荷
+str       pkg_name
+str       pkg_version
+u32       embeddedPkgs.size()   per: str name + bytes（该包的 export.e）
 ```
 
 `str` 编码为 `u32 长度 + 字节`；`bytes` 同理。
+
+**v4 四个新段的作用**：
+
+| 段 | 写入方 | 消费方 |
+|----|--------|--------|
+| `exports` | `export.x` 严格导出模式编译（`Compiler::checkNameConflicts`） | `xen pack build` 统计导出面；`import` 冲突诊断 |
+| `registrySeed` | `xen run` / `xen build .` 从 `x.json` 的 `registry` 段读取 | `registry.open("project")` 首次打开时播种 |
+| `pkgName` / `pkgVersion` | 同上 | 运行时自省、错误信息 |
+| `embeddedPkgs` | `xen build .` 焊入 `dependencies` 的 `export.e` | `VM::builtinModule()` 解析 `import` |
 
 ### 4.2 函数表条目
 
@@ -223,7 +239,14 @@ u32 doc_idx
 
 - `W` / `R` 辅助类封装 `u8/u16/u32/i64/f64/str/bytes` 的读写与边界检查（`R::need()`）；
 - `serializeIR()` 顺序写入各表；`deserializeIR()` 按相同顺序读取并校验魔数；
-- 版本历史：1 = 初版；2 = 函数表增加异常处理器表（`excTable`）；3 = 模块表增加 `path`。
+- 版本历史：
+  - **1** = 初版；
+  - **2** = 函数表增加异常处理器表（`excTable`）；
+  - **3** = 模块表增加 `path`；
+  - **4** = 尾部新增导出面（`exports`）、注册表种子（`registrySeed`）、包标识
+    （`pkgName`/`pkgVersion`）与内嵌包（`embeddedPkgs`）四段。
+- **向后兼容**：`deserializeIR()` 接受 v3 与 v4——读取 v3 时四个新段视为空。
+  `ver > 4` 直接报「不支持的 IR 版本」，避免误读未知格式。
   读端按版本条件读取（`ver >= 2` 读 excTable，`ver >= 3` 读 path），旧文件仍可加载。
 
 此格式同时用于 `xen build` 的独立程序与嵌入模式加载，见 [打包与扩展实现](PACKAGING.md)。

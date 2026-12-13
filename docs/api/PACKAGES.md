@@ -1,0 +1,273 @@
+# 包机制与 import 2
+
+`xen` 同时承担「运行时」与「包管理器」两个角色（类似 node + npm 合体）：运行脚本、创建项目、
+打包模块、安装依赖、发布与自更新，全部在同一个可执行文件里完成。
+
+本文描述**对外可见的接口与约定**：清单格式、导出面、`.xe` 容器、安装布局、解析顺序、
+缓存与锁文件。实现细节见 [打包与扩展实现](../Achieve/PACKAGING.md)。
+
+## 1. 两种项目形态
+
+### 应用（app）
+
+```bash
+xen init myapp
+```
+
+```
+myapp/
+├── x.json          # 应用清单
+├── x.lock.json     # 依赖锁
+└── src/
+    └── main.x      # 入口（x.json 的 entry）
+```
+
+### 模块（module）
+
+```bash
+xen init mymod --module
+```
+
+```
+mymod/
+├── x.mod.json      # 模块清单
+├── x.lock.json
+├── src/
+│   ├── main.x      # 自测入口（不导出）
+│   └── export.x    # 导出面（x.mod.json 的 export）
+└── .c++/           # 可选的 C++ 扩展（纯 .x 模块可整个删掉）
+    ├── demo.cpp
+    └── x86_64/demo.so
+```
+
+模块允许**纯 `.x` 编写**：`.c++/` 为空或不存在时，`.xe` 里只有 `.e` 段，任何平台都能装。
+需要原生能力时再放 C++，并按 `<arch>/<name>.so` 提供预编译产物（`xen pack build` 会自动
+扫描 `.c++/*.cpp` 现编当前平台，并把 `<arch>/*.so` 原样打包）。
+
+## 2. 清单格式
+
+### `x.json`（应用）
+
+```json
+{
+  "name": "myapp",
+  "version": "0.1.0",
+  "entry": "src/main.x",
+  "scripts": {
+    "hello": "src/main.x",
+    "build": "xen build .",
+    "test": "make test"
+  },
+  "dependencies": {
+    "demo": "1.0.0"
+  },
+  "registry": {
+    "app\\config": { "port": 8080 }
+  }
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `entry` | 默认入口脚本；`xen run`（无参数）与该目录下 `xen build .` 使用 |
+| `scripts` | **npm 式自定义指令**：`xen <名字>` 直接触发。值为 `.x` 路径时用 VM 直接跑；否则交给 `sh -c`（可再带参数） |
+| `dependencies` | 依赖的模块名 → 版本；`xen build .` 会把对应包的 `export.e` 焊进产物 |
+| `registry` | 项目级注册表初始内容；编译期焊入 IR，运行时首次打开 `registry.open("project")` 时播种 |
+
+### `x.mod.json`（模块）
+
+```json
+{
+  "name": "demo",
+  "version": "1.0.0",
+  "export": "src/export.x",
+  "entry": "src/main.x",
+  "cxx": ["demo"],
+  "deps": {}
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `export` | 导出面入口，默认 `src/export.x`；以**严格导出模式**编译，顶层绑定即导出 |
+| `entry` | 模块自测/示例入口，不进入导出面 |
+| `cxx` | 需要编译的 C++ 扩展名（对应 `.c++/<name>.cpp`）；不写则自动扫描 `.c++/*.cpp` |
+| `deps` | 模块间依赖（打包时一并内嵌） |
+
+### `x.lock.json`（锁文件）
+
+```json
+{
+  "lockfileVersion": 1,
+  "packages": {
+    "demo": {
+      "version": "1.0.0",
+      "integrity": "sha256-<hex>"
+    }
+  }
+}
+```
+
+`integrity` 是**整个 `.xe` 包**的 sha256（`sha256-<hex>`）。写入时机：在**项目目录内**
+（当前目录存在 `x.json` / `x.mod.json`）执行 `xen install` 时，记录到该项目的 `x.lock.json`；
+在项目外执行则只装包、不产生锁文件（没有「当前项目」可记）。
+
+> 当前 `integrity` 只用于记录与展示（`xen pack build` 也会打印出来），尚未在
+> `xen build` 时做比对校验——升级依赖后请重新 `xen install` 以刷新锁文件。
+
+## 3. 导出面与 import 2
+
+`src/export.x` 里**所有顶层绑定**就是导出面，按声明种类登记：
+
+| 源码写法 | 导出种类 |
+|----------|----------|
+| `def f(...)` | `EXK_FUNC` |
+| `class C:` / `class C(Base):` | `EXK_CLASS` |
+| `interface I:` | `EXK_IFACE` |
+| `class Box(Integer):`（基类为 `Integer`/`Double`/`Boolean`/`String`） | `EXK_BOX`（boxing） |
+| `NAME = 值` / `NAME: T = 值` | `EXK_CONST` |
+
+使用方精确导入：
+
+```python
+from demo import hello, VERSION, Box
+import demo                      # 也可整模块导入，用 demo.hello(...)
+```
+
+**命名冲突直接报错**（不做静默覆盖）：
+
+| 场景 | 报错 |
+|------|------|
+| `export.x` 内两个顶层绑定同名 | `导出名冲突` |
+| 当前作用域已有 `hello`，又 `from demo import hello` | `导入名冲突` |
+
+作用域规则与语言一致：函数/类/接口体开新作用域（形参先入集合），`if`/`try`/`for`/`while`/
+`with`/`match` 子块与所在作用域同级。
+
+## 4. `.xe` 容器
+
+`xen pack build` 的产物是**自定义二进制容器**（不是 zip/tar）：
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ "XEPKG\0\0\0"                   8 字节魔数                 │
+├──────────────────────────────────────────────────────────────┤
+│ u32 version（当前 1）                                        │
+├──────────────────────────────────────────────────────────────┤
+│ u32 manifestLen + manifest JSON（清单快照）                   │
+├──────────────────────────────────────────────────────────────┤
+│ u32 fileCount                                                 │
+├──────────────────────────────────────────────────────────────┤
+│ fileCount × { u16 pathLen | path | u8 arch | u8 kind          │
+│               | u32 dataLen | data }                          │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- **arch**：`ANY` / `x86_64` / `x86` / `aarch64` / `armv7`（C++ 产物按平台区分，`.e` 与元信息为 `ANY`）
+- **kind**：`module.e` / `export.e` / `so` / `meta` / `other`
+
+单文件、可自描述、按平台筛选，无需解压即可读取清单——这是不用 zip 的原因。
+
+## 5. 安装布局与解析顺序
+
+```bash
+xen install demo.xe            # 全局：$X_HOME（默认 ~/.x）
+xen install demo.xe --local    # 项目本地：./.x
+```
+
+```
+$X_HOME/
+└── module/
+    └── demo/
+        ├── meta.json          # 包元信息（名字/版本/清单快照）
+        ├── export.e           # 导出面 IR（import 时加载）
+        ├── module/main.e     # 入口/自测模块
+        └── c++/
+            └── x86_64/demo.so # 只装当前平台
+```
+
+安装时**只取当前平台的 C++ 产物**；包里出现 C++ 段但缺当前平台 `.so` 时报错，不会装出
+一个「装了但跑不了」的包。
+
+`import` 的解析顺序：
+
+1. **内置模块**（30 个，`sql`/`registry` 等）
+2. **内嵌包**：`xen build` 焊入产物的 `embeddedPkgs`（离线可用的关键）
+3. **项目源码**：同目录 `.x` 文件
+4. **项目本地包**：`./.x/module/<name>/`
+5. **全局包**：`$X_HOME/module/<name>/`
+
+`$X_HOME` 可覆盖，用于隔离测试或便携安装。
+
+## 6. `_x_/` 编译缓存
+
+`xen run` 把编译产物缓存到入口脚本旁的 `_x_/<entry>.e`：
+
+```text
+"XECCH\0\0\0" | u32 ver(1) | u32 nsrc
+                 | nsrc × { u16 pathLen | path | i64 mtime | u64 size }
+                 | u32 irLen | IR 字节
+```
+
+`nsrc` 是入口及其所有依赖的源文件数，逐条比对 **mtime + size**（外加「文件还在不在」）；
+全部命中才复用，任一变化即重编译。删掉 `_x_/` 目录就强制重编。
+缓存只影响启动耗时，不改变语义。
+
+## 7. 完整工作流
+
+```bash
+# 1. 写模块
+xen init demo --module
+vim demo/src/export.x
+
+# 2. 本地自测
+cd demo && xen run src/main.x
+
+# 3. 打包
+xen pack build . -o demo.xe
+
+# 4. 安装（全局）
+xen install demo.xe
+
+# 5. 在应用里用
+xen init app
+cd app
+#   在 x.json 里加 "dependencies": {"demo": "1.0.0"}
+cat > src/main.x <<'EOF'
+from demo import hello
+print(hello("app"))
+EOF
+xen run src/main.x
+
+# 6. 打成单个可执行文件（依赖内嵌，换机器不用装包）
+xen build . -o app
+```
+
+## 8. 与 npm 的对照
+
+| npm | xen | 说明 |
+|-----|-----|------|
+| `package.json` | `x.json` / `x.mod.json` | 应用与模块分两张清单 |
+| `package-lock.json` | `x.lock.json` | 记录版本与 `integrity` |
+| `npm init` | `xen init` | `--module` 相当于库模板 |
+| `npm run <script>` | `xen <script>` | 无需 `run` 前缀 |
+| `npm pack` | `xen pack build` | 产物为 `.xe` 容器 |
+| `npm install <tgz>` | `xen install <xe>` | 默认全局，`--local` 装项目 |
+| `npm i -g` | `xen install`（默认） | `$X_HOME/module/` 全局可 `import` |
+| `npx` | `xen <name>` | 全局注册指令由 `xen cmd` 管理 |
+| `node` | `xen run` | 同一二进制 |
+
+## 9. 与注册表的关系
+
+包可以携带**初始注册表内容**：应用在 `x.json` 的 `registry` 段声明键值，`xen run` 与
+`xen build .` 都会把它焊进 IR（`IRProgram::registrySeed`）；程序里首次
+`registry.open("project")` 时自动播种，之后由程序自己增删改。
+
+```python
+from registry import open as reg_open
+
+cfg = reg_open("project")
+print(cfg.get("app\\config", "port"))   # 8080（来自 x.json 的 registry 段）
+```
+
+详见 [标准库 · registry](STDLIB.md#26-registry--注册表类-windows-机制xen-统一管理)。

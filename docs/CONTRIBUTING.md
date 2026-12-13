@@ -22,7 +22,7 @@ make clean && make        # 全量重建
 ## 2. 测试
 
 ```bash
-# 一键跑全量（含 C++ 单元测试 + 功能测试 + JIT/解释器三模式一致性）
+# 一键跑全量（C++ 单元 + 功能测试 + 包机制端到端 + JIT/解释器三模式一致性）
 make test
 
 # 分档门禁
@@ -32,6 +32,10 @@ make test-san    # TSAN（线程安全，需重新编译）
 
 # 单独跑某个功能测试
 ./build/native/xen run tests/exceptions.x
+./build/native/xen run tests/sql_registry.x   # SQL + 注册表
+
+# 包机制端到端（init/pack/install/import 2/缓存/build/scripts/扩展 CLI）
+sh tests/pkg_e2e.sh
 
 # 语法冒烟测试（解析覆盖用，含故意未定义的名字，不用于通过性判断）
 ./build/native/xen ast tests/smoke.x          # 输出 AST JSON
@@ -45,7 +49,9 @@ LAX_SAMPLE=1 ./build/native/xen run tests/full_test.x      # 1ms 采样剖析
 LAX_JIT_DENY=OP_LOAD_ATTR ./build/native/xen run tests/jit_semantics.x  # 二分定位
 ```
 
-新增测试请放在 `tests/` 下，并在提交前用上述命令验证。改性能相关代码时跑
+新增测试请放在 `tests/` 下，并在提交前用上述命令验证。要长期生效的 `.x` 测试需同时
+加入 `Makefile` 的 `test` 目标（功能测试列表 + JIT 一致性列表）；shell 驱动的端到端测试
+用 `sh tests/<name>.sh` 的形式挂在 `== 包机制端到端 ==` 之后。改性能相关代码时跑
 `bench/`（见 [性能记录](PERF.md)）；改 `raise`/`except`、调用约定或 JIT 时，
 JIT 三模式一致性比对是硬性门禁。
 
@@ -67,8 +73,11 @@ JIT 三模式一致性比对是硬性门禁。
 | `src/builtins.cpp` | 内置函数与基础内置模块注册 |
 | `src/stdlib.cpp` | 满血标准库模块（json/hashlib/pathlib/…） |
 | `src/sampler.cpp` | `LAX_SAMPLE=1` 的 PC 采样剖析器 |
-| `src/ext_api.cpp`、`abi.h` | 扩展 ABI |
-| `src/main.cpp` | CLI 与打包逻辑 |
+| `src/ext_api.cpp`、`abi.h` | 扩展 ABI（含全局注册指令 `lax_register_command`） |
+| `src/pkg.{h,cpp}` | 包机制：清单读写、`.xe` 容器、`_x_` 缓存、C++ 扩展编译、路径解析 |
+| `src/sqlmod.cpp` | `sql` 模块（内嵌 SQLite）与 `registry` 模块（类 Windows 注册表） |
+| `src/main.cpp` | xen CLI（run/ast/build/init/pack/install/update/cmd）与动态派发 |
+| `third_party/sqlite/` | vendored SQLite amalgamation（公有领域，**必须按 C 编译**） |
 
 架构细节见 [架构文档](ARCHITECTURE.md)。
 
@@ -89,7 +98,11 @@ JIT 三模式一致性比对是硬性门禁。
   4. `ir.cpp` 的 `disassemble()`；
   5. `jit.cpp` 的 `jitSupports()`（若不支持则明确排除）；
   6. 序列化 `serializeIR()` / `deserializeIR()`（若引入新字段）。
-- 二进制格式变更必须递增 `serializeIR()` 中的版本号，并保证向后兼容或明确不兼容。
+- 二进制格式变更必须递增 `serializeIR()` 中的版本号，并保证向后兼容或明确不兼容
+  （当前 v4；`deserializeIR()` 接受 v3/v4，v3 的新段视为空，`ver > 4` 直接报错）。
+- `third_party/sqlite/sqlite3.c` 必须用 `$(TOOL_CC)` 按 **C** 编译（C++ 编译会因
+  `new` 关键字、`void*` 转换等报大量错误），交叉目标要用对应 `$(CROSS)gcc`。
+  `sqlite3.o` 同时要链进 `unit_tests`，否则单测链接失败。
 
 ## 5. 添加语言特性的流程
 
@@ -109,13 +122,23 @@ JIT 三模式一致性比对是硬性门禁。
 
 - 全局函数：在 `builtins.cpp` 的 `registerBuiltins()` 中用 `vm.registerBuiltin("name", lambda)` 注册。
 - 内置模块：在 `createBuiltinModule()` 中按模块名创建 `ModuleObj`，用 `registerBuiltinInModule()` 注册函数；若新增模块名，还需更新 `compiler.cpp` 的 `isBuiltinModuleName()`。
+  - 需要独立源文件时参考 `sqlmod.cpp`：导出 `ModuleObj* createSqlRegistryModule(VM&, const std::string&)`，
+    在 `createBuiltinModule()` 顶部转发即可（`sql`/`registry` 就是这样接入的）。
+  - 类式 API（`Connection`/`Statement`/`Registry`）复用 `InstanceObj` + `setMethod` 注册方法，
+    句柄存在实例属性里，不新增 `ObjType`——这样与 JIT 完全解耦。
+- 新增包机制相关能力时注意三处联动：`pkg.h`（布局/清单结构）、`ir.cpp`（v4 段序列化）、
+  `vm.cpp::builtinModule`（解析顺序：内嵌包 → 项目 → 全局）。
 - 内建类型方法：在 `obj.cpp` 对应类型的方法表中添加 `NativeMethod`。
 
 ## 7. 扩展与平台适配
 
 - 扩展 ABI 见 [扩展 ABI 文档](api/EXTENSION.md)；示例见 `extensions/demo.cpp`。
 - 新增 JIT 平台优先在 SLJIT 上游确认支持；本仓库在 `src/jit_sljit.cpp` 中按 `NATIVE64` 区分 32/64 位寄存器分配与值搬运策略；新增架构只需确认 SLJIT 上游支持并按需扩展该分支。不要把 `Assembler` 拆回多份手写汇编后端。
-- 交叉编译时，`main.cpp` 的 `compileExtension()` 会按目标平台选择 `aarch64-linux-gnu-g++` 等编译器。
+- 交叉编译时，`pkg.cpp` 的 `pkgCompileCxx()` 会按目标平台选择 `aarch64-linux-gnu-g++` 等编译器。
+- 扩展可以提供 CLI 指令：导出 `lax_cmd_main(LaxVM*, int, const char**)` 并在
+  `lax_extension_register` 里调 `lax_register_command(...)`，由 xen 持久化到 `$X_HOME/cmds.json`。
+  **注意**：派发 `xen <name>` 时注册会再次执行，此时 `.so` 已被 `dlopen` 映射，
+  任何原地重写该文件的操作都会 SIGSEGV——需要替换就用「临时文件 + rename」。
 
 ## 8. 文档规范
 
@@ -125,6 +148,9 @@ JIT 三模式一致性比对是硬性门禁。
 - 性能相关的改动（基准数据、优化记录、与 CPython 的对照）写入 [性能记录](PERF.md)。
 - 改到异常传播、调用约定、JIT 时，同步检查 [VM 实现](Achieve/VM.md) §8、
   [JIT 实现](Achieve/JIT.md) §5.1、[对象模型实现](Achieve/OBJECTS.md) §1 的哨兵说明。
+- 改动包机制/IR 版本时，同步更新 [包机制](api/PACKAGES.md)、[IR 实现](Achieve/IR.md) §4.4、
+  [打包与扩展实现](Achieve/PACKAGING.md) §6。
+- 改 CLI 行为时，同步更新 [命令行接口](api/CLI.md) 与 `xen help` 文本。
 
 ## 9. 提交规范
 
@@ -145,3 +171,55 @@ make
 make test
 ./build/native/xen run tests/full_test.x
 ```
+
+## 10. 发行与版本
+
+### 10.1 发布链路
+
+```
+git push (master)  ──▶  CI: build 六平台 + test 门禁
+                             │
+                             ▼
+                 latest release（滚动更新，同 tag 覆盖）
+                 ├─ xen-linux-{x86_64,aarch64,armv7,i686}.tar.gz (+ .sha256)
+                 ├─ xen-linux-{aarch64,armv7}-bionic.tar.gz        (+ .sha256)
+                 ├─ xen-docs.tar.gz                                 (+ .sha256)
+                 └─ latest.json（commit / date / 各资产 sha256）
+                             │
+              ┌──────────────┴──────────────┐
+              ▼                             ▼
+      x.install.sh（新装）           xen update（自更新）
+      多镜像 → sha256 → 装 xen+x    多镜像 → sha256 → 替换自身
+```
+
+- **测试门禁**：`test` job 未通过不会发布（`release` 依赖 `needs: [build, test]`）。
+- **资产命名**：`xen-linux-<arch>[-bionic].tar.gz`，包内可执行文件名必须是 `xen`
+  （`xen update` 与 `x.install.sh` 都按这个名字找；找不到会回退找旧的 `lax`）。
+- **`latest.json`**：`release` job 生成，含 `commit` 与每个资产的 `sha256`/`size`。
+  这是给外部工具（`xen update`、`x.install.sh`、镜像站）用的机器可读清单。
+- **镜像**：`XEN_MIRRORS` / `LAX_MIRRORS` 形如 `https://ghfast.top/`，实现方式是把
+  镜像前缀拼在完整官方 URL 前（`<mirror><https://github.com/...>`），因此镜像站只需
+  做普通反向代理即可。
+
+### 10.2 版本号与构建标识
+
+- `xen version` 打印 `xen <版本> (x-lang)` + 编译时注入的 `commit` 与日期
+  （`Makefile` 从 `git rev-parse` 取，`-DLAX_COMMIT=`）。
+- 发布产物与源码是否对应，看 `BUILD_INFO.txt` 里的 `commit=`；`scripts/update.sh`
+  用它判断「拿到的包是不是当前提交构建的」，避免 CDN 缓存旧包造成误判。
+
+### 10.3 手动验证发布产物
+
+```bash
+# 1. 本地起一个「假镜像」，把包放到对应 URL 路径下
+python3 -m http.server 8899
+
+# 2. 用镜像跑安装脚本（--no-path 避免改动自己的环境）
+XEN_MIRRORS="http://127.0.0.1:8899/" sh x.install.sh --prefix /tmp/xtest --no-path
+
+# 3. 用镜像跑自更新
+XEN_MIRRORS="http://127.0.0.1:8899/" /tmp/xtest/bin/xen update
+```
+
+两条路径都应打印 `sha256 校验通过`。若镜像里缺 `.sha256`，安装脚本会失败、
+`xen update` 会告警跳过校验——这是有意的：宁可失败也不要装来路不明的二进制。

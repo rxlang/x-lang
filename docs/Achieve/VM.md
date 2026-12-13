@@ -166,6 +166,14 @@ Value VM::generatorNext(GeneratorObj* g);
   - `IRMOD_FILE` → 执行对应模块函数得到 `ModuleObj`；
 - `builtinModule(name)`：调用 `createBuiltinModule()` 并缓存于 `builtinModules`；
 - 模块加载用 `modMutex` 保护，支持 goroutine 并发导入；
+- **包模块回落**：`builtinModule(name)` 未命中内置模块时，依次尝试
+  1. `prog->embeddedPkgs`（`xen build .` 焊入的依赖 `export.e` 字节）；
+  2. 磁盘安装目录（`pkgFindInstalledExport`：项目 `.x/module/` → 全局 `$X_HOME/module/`）；
+  命中后走 `loadPkgModule(bytes, name)`：`deserializeIR` → 程序存进 `pkgProgs`
+  （`shared_ptr` 保证函数对象引用的程序不被释放）→ 切 `ProgScope` 执行模块体；
+- **跨程序调用的常量池切换**：JIT 把常量内联进生成码，用的是「编译时程序」的常量池。
+  `execFrame` 在 `jit->resolve` 前后把 `jit->consts` 指向 `FuncObj::ownerProg->consts`，
+  返回前切回——漏掉这步，跨包调用会读到另一个程序的常量，结果静默错误；
 - 模块体里 raise 且无人接住时，`loadModule` 把 `excMark()` 转回
   `RaisedException` —— 它的调用方是解释器帧（`OP_IMPORT`），由那里的
   `catch (RaisedException&)` 接着找 handler。

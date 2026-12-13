@@ -65,7 +65,7 @@ static const char* USAGE =
     "包机制:\n"
     "  x.json / x.mod.json 清单，x.lock.json 依赖锁；.xe 是自定义二进制容器\n"
     "  （元信息 + .e IR + 各平台 C++ 扩展，按 arch 标记）。安装到 $X_HOME/module/。\n"
-    "  运行时 import 解析：项目源码 → 项目 .x/module/ → 全局 ~/.x/module/。\n"
+    "  运行时 import 解析：内置模块 → 内嵌包 → 项目源码 → 项目 .x/module/ → 全局 $X_HOME/module/。\n"
     "  编译产物缓存在源码旁的 _x_/ 目录（.e），源码不变直接复用。\n";
 
 static std::string readFileOrDie(const std::string& path) {
@@ -269,15 +269,23 @@ static int cmdRun(int argc, char** argv) {
         if (file.empty()) file = a;
         else progArgs.push_back(a);
     }
+    // 目录参数 → 读该目录的清单入口；无参数 → 当前目录清单入口
+    std::string projDir = ".";
+    {
+        struct stat fst;
+        if (!file.empty() && stat(file.c_str(), &fst) == 0 && S_ISDIR(fst.st_mode)) {
+            projDir = file;
+            file.clear();
+        }
+    }
     if (file.empty()) {
-        // 无参数：跑当前项目入口（x.json / x.mod.json 的 entry）
         PkgManifest m;
         std::string err;
-        if (pkgLoadManifest(".", m, &err)) file = m.entry;
-        else {
-            fprintf(stderr, "错误: 缺少文件参数\n用法: xen run <file.x>\n");
+        if (!pkgLoadManifest(projDir, m, &err)) {
+            fprintf(stderr, "错误: %s\n用法: xen run <file.x> [参数...]\n", err.c_str());
             return 2;
         }
+        file = (projDir == "." ? m.entry : projDir + "/" + m.entry);
     }
     IRProgram prog;
     compileOrDie(file, noOpt, false, prog);
@@ -285,7 +293,7 @@ static int cmdRun(int argc, char** argv) {
     {
         PkgManifest m;
         std::string err;
-        if (pkgLoadManifest(".", m, &err)) {
+        if (pkgLoadManifest(projDir, m, &err)) {
             prog.registrySeed = m.registryJson;
             prog.pkgName = m.name;
             prog.pkgVersion = m.version;

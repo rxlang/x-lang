@@ -10,9 +10,9 @@
 - **异常**：`try/except/else/finally`（类型继承匹配、元组类型、`as` 绑定、裸 `except`）、`raise` / 裸 `raise`，内建异常层次（`Exception` → `ArithmeticError` / `LookupError` / `TypeError` / `ValueError` / `RuntimeError` …），运行时错误与 `assert` 同样可捕获，未捕获时打印回溯并以退出码 1 结束。帧间传播走状态位而非 C++ 栈展开，`raise`+`except` 热路径与 CPython 同量级。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
-- **标准库**：约 50 个内置函数与类型，**28 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
+- **标准库**：约 50 个内置函数与类型，**30 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，以及 `sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表）；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
-- **工程能力**：IR 可序列化为二进制，`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
+- **工程能力**：IR 可序列化为二进制（v4），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
 
@@ -79,7 +79,7 @@ xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）
 
 `run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
 
-**包机制**：`x.json`（应用清单，含 npm 式 `scripts`/`dependencies`/`registry`）与 `x.mod.json`（模块清单，`export`/`cxx`/`deps`）声明项目，`x.lock.json` 锁定依赖版本。模块的 `src/export.x` 声明导出面（函数/类/接口/boxing/常量），import 2 支持 `from m import a, b` 精确导入，命名冲突直接编译报错。运行时解析顺序：项目源码 → 项目 `.x/module/` → 全局 `~/.x/module/`。编译产物缓存在源码旁 `_x_/` 目录（`.e`），源码不变直接复用。
+**包机制**：`x.json`（应用清单，含 npm 式 `scripts`/`dependencies`/`registry`）与 `x.mod.json`（模块清单，`export`/`cxx`/`deps`）声明项目，`x.lock.json` 锁定依赖版本。模块的 `src/export.x` 声明导出面（函数/类/接口/boxing/常量），import 2 支持 `from m import a, b` 精确导入，命名冲突直接编译报错。运行时解析顺序：内置模块 → 内嵌包（`xen build .` 焊入）→ 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`。编译产物缓存在源码旁 `_x_/` 目录（`.e`），源码不变直接复用。
 
 ## 预编译构建与自动更新
 
@@ -200,7 +200,8 @@ LAX_LIBC=bionic ./scripts/update.sh                                           # 
 x-lang/
 ├── Makefile               # 构建脚本：src/*.cpp → build/<target>/ → xen；含交叉编译目标
 ├── .github/workflows/     # CI：六平台构建（glibc + bionic）+ 测试门禁 + 发布 latest release
-├── scripts/update.sh      # 更新脚本：git pull + 下载匹配 CPU 的最新构建
+├── x.install.sh           # 一键安装脚本（多镜像 + sha256 + 可选 docs）
+├── scripts/update.sh      # 开发者更新脚本：git pull + 下载匹配 CPU 的最新构建
 ├── src/
 │   ├── common.h           # 基础定义、错误类型、工具函数
 │   ├── lexer.{h,cpp}      # 词法分析
@@ -217,14 +218,17 @@ x-lang/
 │   ├── builtins.cpp       # 内置函数与基础内置模块
 │   ├── stdlib.cpp         # 满血标准库模块（json/hashlib/pathlib/…）
 │   ├── sampler.cpp        # LAX_SAMPLE=1 的采样剖析器
-│   ├── ext_api.cpp        # 扩展 ABI（C 接口 + dlopen）
+│   ├── ext_api.cpp        # 扩展 ABI（C 接口 + dlopen + 全局指令注册）
 │   ├── abi.h              # 对外暴露的扩展头文件
-│   └── main.cpp           # CLI 入口与打包逻辑
+│   ├── pkg.{h,cpp}        # 包机制：清单 / .xe 容器 / _x_ 缓存 / C++ 扩展编译
+│   ├── sqlmod.cpp         # sql 模块（SQLite）与 registry 模块（注册表）
+│   └── main.cpp           # xen CLI（run/ast/build/init/pack/install/update/cmd）
 ├── third_party/sljit/     # vendored SLJIT（BSD-2-Clause，四架构 JIT 后端）
 ├── third_party/nlohmann/  # vendored nlohmann/json（MIT）
 ├── third_party/xhash/     # 自写哈希与编码单文件库（MIT）
+├── third_party/sqlite/    # vendored SQLite amalgamation（公有领域，sql 模块）
 ├── crosstool/             # crosstool-NG 交叉工具链构建脚本与说明
-├── tests/                 # .x 测试脚本与 C++ 单元测试
+├── tests/                 # .x 测试脚本、C++ 单元测试、包机制端到端脚本
 ├── bench/                 # 性能基准（11 项 + 与 CPython 的对照驱动）
 ├── extensions/demo.cpp    # C++ 扩展示例（mathx 模块）
 ├── docs/                  # 文档中心
@@ -246,13 +250,14 @@ x-lang/
 | [架构文档](docs/ARCHITECTURE.md)     | 编译管线、执行引擎、模块关系  |
 | [性能记录](docs/PERF.md)             | 基准数据、优化落地、与 CPython 对照 |
 | [API 总览](docs/api/README.md)     | 全部对外接口索引        |
+| [包机制](docs/api/PACKAGES.md)      | 清单、import 2、`.xe` 容器、安装与解析顺序 |
 | [实现文档总览](docs/Achieve/README.md) | 各模块的具体实现说明      |
 | [贡献者文档](docs/CONTRIBUTING.md)    | 构建、测试、开发约定与扩展指南 |
 
 ## 测试
 
 ```bash
-make test        # 完整测试：单元测试 + 功能测试 + JIT/解释器三模式一致性
+make test        # 完整测试：单元 + 功能 + 包机制端到端 + JIT/解释器三模式一致性
 make test-unit   # 仅 C++ 单元测试
 make test-asan   # ASAN + UBSan 内存/未定义行为检测
 make test-san    # TSAN 线程安全检测（需重新编译）
@@ -281,10 +286,16 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 ./build/native/xen run tests/random_module.x      # random 模块
 ./build/native/xen run tests/comprehensive.x      # 综合覆盖
 ./build/native/xen run tests/fixes.x              # 历轮修复的回归
+./build/native/xen run tests/sql_registry.x       # SQL API + 注册表 API
+
+sh tests/pkg_e2e.sh                                # 包机制端到端（15 项）
 ```
 
 以上 `.x` 脚本全部纳入 `make test`：既跑运行时通过性（输出 `PASSED` 标记），也跑
-JIT / 解释器 / 强制预热三种模式的一致性比对。
+JIT / 解释器 / 强制预热三种模式的一致性比对。`tests/pkg_e2e.sh` 覆盖
+`xen init` → `xen pack build` → `xen install` → `from m import …` → `_x_/` 缓存命中 →
+`xen build` 项目整包（无 `X_HOME` 独立运行）→ `x.json` scripts 派发 → `xen cmd`
+注册/派发/移除 的完整链路。
 
 性能基准（`bench/`，与 CPython 对照的方法与数据见 [性能记录](docs/PERF.md)）：
 

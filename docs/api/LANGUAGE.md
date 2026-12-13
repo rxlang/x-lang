@@ -443,8 +443,9 @@ from os import getcwd, listdir
 print(os.getcwd(), argv, m.sqrt(4))
 ```
 
-- 内置模块（28 个）：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`
+- 内置模块（30 个）：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`
 - 文件模块：`import mymodule` 会在当前目录（及编译搜索目录）查找 `mymodule.x`
+- 包模块：未命中内置与源码时，依次查「内嵌包 → 项目 `.x/module/` → 全局 `~/.x/module/`」
 - `from` 导入的名单可以用括号包裹并跨行书写（允许尾逗号与 `as` 别名）：
 
 ```python
@@ -455,7 +456,48 @@ from sandbox import Game as G
 
 目前不支持 `from m import *`（请显式列出名字）。
 
-### 8.1 模块自省：__name__ / __file__
+### 8.1 包与 import 2：导出面与冲突检查
+
+包（`.xe` 安装或内嵌）的导出面由模块的 `src/export.x` 决定：**顶层绑定即导出**，
+支持函数、类、接口、boxing 类与常量。
+
+```python
+# 模块 demo 的 src/export.x
+VERSION = "1.0.0"          # 常量
+
+class Box(Integer):       # boxing（基类为 Integer/Double/Boolean/String）
+    pass
+
+interface Greeter:
+    def greet(name)
+
+def hello(name):          # 函数
+    return "hello " + name
+```
+
+```python
+# 使用方
+from demo import hello, VERSION, Box
+import demo as d          # 或整模块导入
+
+assert hello("x") == "hello x"
+assert VERSION == "1.0.0"
+assert isinstance(Box(7), Box)
+```
+
+命名冲突**在编译期直接报错**，不做静默覆盖：
+
+| 场景 | 结果 |
+|------|------|
+| `export.x` 内两个顶层绑定同名 | 编译错误「导出名冲突」 |
+| 作用域已有 `hello`，再 `from demo import hello` | 编译错误「导入名冲突」 |
+
+冲突检查的作用域规则与语言本身一致：函数/类/接口体开新作用域（形参先登记），
+`if`/`try`/`for`/`while`/`with`/`match` 子块与所在作用域同级。
+
+详见 [包机制](PACKAGES.md)。
+
+### 8.2 模块自省：__name__ / __file__
 
 ```python
 print(__name__)      # 主脚本 "__main__"；被导入的模块为模块名（如 "sandbox"）
@@ -475,7 +517,7 @@ if __name__ == "__main__":
 - 两者都是普通的**模块级全局变量**，可在任意函数/类体内读取；也可以赋值覆盖（`__name__ = "x"`）。
 - 这是 `if __name__ == "__main__": main()` 能正常工作的基础：被导入时该条件为假，
   直接运行时为真。
-- 打包后的 `.lax` 里 `__file__` 指向编译时记录的源码路径（不是可执行文件自身）。
+- 打包后的可执行文件里 `__file__` 指向编译时记录的源码路径（不是可执行文件自身）。
 
 ## 9. 并发
 

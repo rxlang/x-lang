@@ -4,7 +4,7 @@
 
 ## 1. 设计动机
 
-初版标准库是"能跑就行"的简化实现：手写 JSON 解析（转义不全、无缩进）、math 仅 14 个函数、os 仅 4 个函数、无 hashlib/base64/uuid 等常见模块。本轮按"满血版"目标重构：**复用成熟单文件 C++ 库 + C++17 标准库快速包装**，把标准库扩展到 23 个满血模块（与内核模块合计 28 个可导入模块），同时保持 JIT 无关、四平台可编译、JIT/解释器语义一致。
+初版标准库是"能跑就行"的简化实现：手写 JSON 解析（转义不全、无缩进）、math 仅 14 个函数、os 仅 4 个函数、无 hashlib/base64/uuid 等常见模块。本轮按"满血版"目标重构：**复用成熟单文件 C++ 库 + C++17 标准库快速包装**，把标准库扩展到 25 个满血模块（与内核模块及 `sql`/`registry` 合计 30 个可导入模块），同时保持 JIT 无关、四平台可编译、JIT/解释器语义一致。
 
 ## 2. 单文件库选型
 
@@ -37,7 +37,7 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
 }
 ```
 
-`createExtendedModule`（stdlib.cpp）按名字分派到 23 个 `modXxx(vm)` 创建函数，每个函数用 `vm.registerBuiltinInModule(m, name, fn)` 注册 native 函数。`VM::builtinModule` 负责惰性创建与缓存（引用计数 + 模块表）。
+`createExtendedModule`（stdlib.cpp）按名字分派到 25 个 `modXxx(vm)` 创建函数，每个函数用 `vm.registerBuiltinInModule(m, name, fn)` 注册 native 函数。`VM::builtinModule` 负责惰性创建与缓存（引用计数 + 模块表）。
 
 编译器侧 `isBuiltinModuleName` 维护内置模块名清单，`import urllib.parse` 走 `IRMOD_BUILTIN`；`urllib.parse` 绑定名为 `urllib`，故 `modUrllib` 返回的模块暴露 `.parse` 子模块属性。
 
