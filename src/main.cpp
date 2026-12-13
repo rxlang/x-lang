@@ -50,6 +50,7 @@ static const char* USAGE =
     "  xen init <name> [--module|--mod]                创建项目 / 模块脚手架\n"
     "  xen pack [build] [path] [-o out.xe]             构建模块并打包为 .xe\n"
     "  xen install <file.xe> [--local]                 安装 .xe 包（默认全局 ~/.x）\n"
+    "  xen add @scope/name[@ver] [--local]             从 registry 下载并安装包\n"
     "  xen update                                      更新 x 语言到最新 release\n"
     "  xen cmd list|register <name> <so>|remove <name>  管理全局注册指令\n"
     "  xen version                                     版本信息\n"
@@ -766,6 +767,104 @@ static int cmdInstall(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------- add（从 registry 安装包）
+static int cmdAdd(int argc, char** argv) {
+    std::string spec;
+    bool local = false;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--local") local = true;
+        else if (spec.empty()) spec = a;
+    }
+    // 解析 @scope/name[@ver]
+    std::string s = spec;
+    if (!s.empty() && s[0] == '@') s.erase(s.begin());
+    std::string ver;
+    auto at = s.rfind('@');
+    if (at != std::string::npos) { ver = s.substr(at + 1); s = s.substr(0, at); }
+    auto slash = s.find('/');
+    if (s.empty() || slash == std::string::npos || slash == 0 || slash + 1 >= s.size()) {
+        fprintf(stderr, "用法: xen add @scope/name[@version] [--local]\n");
+        return 2;
+    }
+    std::string scope = s.substr(0, slash), name = s.substr(slash + 1);
+
+    std::string base = getenv("XEN_REGISTRY") ? getenv("XEN_REGISTRY") : "https://api.rtcnnavext.de5.net";
+    while (!base.empty() && base.back() == '/') base.pop_back();
+
+    char tpl[] = "/tmp/xen_add_XXXXXX";
+    if (!mkdtemp(tpl)) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    std::string tmp = tpl;
+
+    // 未指定版本 → 取 latest
+    if (ver.empty()) {
+        std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 60 -o '" + tmp + "/meta' '" +
+                          base + "/v1/pkgs/" + scope + "/" + name + "' 2>/dev/null";
+        if (system(cmd.c_str()) != 0) { fprintf(stderr, "错误: 查询包信息失败\n"); return 1; }
+        try {
+            auto j = nlohmann::json::parse(readSmallFile(tmp + "/meta"));
+            auto vs = j.value("versions", nlohmann::json::array());
+            if (vs.empty()) { fprintf(stderr, "错误: 包没有任何版本\n"); return 1; }
+            ver = vs.back().get<std::string>();
+        } catch (...) { fprintf(stderr, "错误: 包信息解析失败\n"); return 1; }
+    }
+
+    // 取版本详情（urls / sha256 / size）
+    {
+        std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 60 -o '" + tmp + "/ver' '" +
+                          base + "/v1/pkgs/" + scope + "/" + name + "/" + ver + "' 2>/dev/null";
+        if (system(cmd.c_str()) != 0) { fprintf(stderr, "错误: 查询版本 %s 失败\n", ver.c_str()); return 1; }
+    }
+    nlohmann::json vj;
+    try { vj = nlohmann::json::parse(readSmallFile(tmp + "/ver")); }
+    catch (...) { fprintf(stderr, "错误: 版本信息解析失败\n"); return 1; }
+    if (vj.contains("error")) {
+        fprintf(stderr, "错误: %s\n", vj["error"].value("message", "registry 返回错误").c_str());
+        return 1;
+    }
+    std::string sha = vj.value("sha256", "");
+    auto urls = vj.value("urls", nlohmann::json::array());
+    if (sha.empty() || urls.empty()) { fprintf(stderr, "错误: 版本信息缺 sha256/urls\n"); return 1; }
+
+    // 逐源尝试下载（本地无平台偏好，谁先通就用谁；sha256 相同故等价）
+    std::string xe = tmp + "/pkg.xe";
+    bool got = false;
+    for (auto& u : urls) {
+        std::string url = u.value("url", "");
+        if (url.empty()) continue;
+        fprintf(stderr, "下载 %s\n", url.c_str());
+        std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + xe + "' '" + url + "' 2>/dev/null";
+        if (system(cmd.c_str()) == 0 && access(xe.c_str(), R_OK) == 0) { got = true; break; }
+        unlink(xe.c_str());
+    }
+    if (!got) { fprintf(stderr, "错误: 所有下载源均失败\n"); return 1; }
+
+    // 校验 sha256
+    {
+        std::vector<uint8_t> b;
+        pkgReadFile(xe, b);
+        std::string actual = pkgSha256Hex(std::string(b.begin(), b.end()));
+        if (actual != sha) {
+            fprintf(stderr, "错误: sha256 校验失败（期望 %s，实际 %s）\n", sha.substr(0, 16).c_str(), actual.substr(0, 16).c_str());
+            return 1;
+        }
+        fprintf(stderr, "sha256 校验通过 %s\n", actual.substr(0, 16).c_str());
+    }
+
+    // 复用 install 的落地逻辑（伪造 argv）
+    std::string p0 = "xen", p1 = "install", p3 = "--local";
+    int rc;
+    if (local) {
+        char* av[] = { (char*)p0.c_str(), (char*)p1.c_str(), (char*)xe.c_str(), (char*)p3.c_str() };
+        rc = cmdInstall(4, av);
+    } else {
+        char* av[] = { (char*)p0.c_str(), (char*)p1.c_str(), (char*)xe.c_str() };
+        rc = cmdInstall(3, av);
+    }
+    unlink(xe.c_str());
+    return rc;
+}
+
 // ---------------------------------------------------------------- cmd（全局注册指令）
 static std::string cmdsJsonPath() { return pkgHome() + "/cmds.json"; }
 
@@ -1065,6 +1164,7 @@ int main(int argc, char** argv) {
     if (cmd == "init") return cmdInit(argc, argv);
     if (cmd == "pack") return cmdPack(argc, argv);
     if (cmd == "install") return cmdInstall(argc, argv);
+    if (cmd == "add") return cmdAdd(argc, argv);
     if (cmd == "update") return cmdUpdate(argc, argv);
     if (cmd == "cmd") return cmdCmd(argc, argv);
 
