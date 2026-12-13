@@ -847,8 +847,8 @@ static int cmdUpdate(int argc, char** argv) {
             while (!a.empty() && (a.back() == '\n' || a.back() == '\r')) a.pop_back();
             if (a == "x86_64") arch = "linux-x86_64";
             else if (a == "i686" || a == "i386") arch = "linux-i686";
-            else if (a == "aarch64") arch = "linux-aarch64";
-            else if (a.rfind("armv7", 0) == 0 || a == "armv7l" || a == "armv6l") arch = "linux-armv7";
+            else if (a == "aarch64" || a == "arm64") arch = "linux-aarch64";
+            else if (a.rfind("armv7", 0) == 0 || a == "armv7l" || a == "armv6l" || a == "armv8l") arch = "linux-armv7";
         }
         pclose(up);
     }
