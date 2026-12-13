@@ -1,6 +1,6 @@
 # x-lang
 
-[官网](https://rxlang.github.io) · [GitHub](https://github.com/rxlang/x-lang) · [Gitee 国内镜像](https://gitee.com/gitrtcn/x-lang) · [v1.0.0 正式版](https://github.com/rxlang/x-lang/releases/tag/v1.0.0)
+[官网](https://rxlang.github.io) · [在线文档](https://rxlang.github.io/docs/) · [常见问题](https://rxlang.github.io/fqa/) · [GitHub](https://github.com/rxlang/x-lang) · [Gitee 国内镜像](https://gitee.com/gitrtcn/x-lang) · [v1.0.0 正式版](https://github.com/rxlang/x-lang/releases/tag/v1.0.0)
 
 > **生态**：[语法高亮](https://github.com/rxlang/x-lang-syntax)（VS Code / Sublime / MT 管理器）· [完整 CHANGELOG](CHANGELOG.md) · [rxlang 组织](https://github.com/rxlang)
 
@@ -283,6 +283,8 @@ x-lang/
 
 | 文档                               | 说明              |
 | -------------------------------- | --------------- |
+| [在线文档](https://rxlang.github.io/docs/) | 官网文档浏览器：目录树 + 搜索 + 代码高亮 |
+| [常见问题](https://rxlang.github.io/fqa/)  | 安装 / 语言 / 包机制 / 性能等问答 |
 | [文档中心](docs/README.md)           | 文档导航与阅读路线       |
 | [特性总览](docs/FEATURES.md)         | 语言与运行时能力全景      |
 | [架构文档](docs/ARCHITECTURE.md)     | 编译管线、执行引擎、模块关系  |
