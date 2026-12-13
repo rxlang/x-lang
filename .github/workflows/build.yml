@@ -331,6 +331,19 @@ jobs:
           GITEE_REPO: gitrtcn/x-lang
         run: |
           set -euo pipefail
+
+          # GitHub runner 在海外，默认 DNS 常解析到非加速节点，访问 gitee.com
+          # API 慢/超时（删+传 30 个请求尤其明显）。Gitee 官方海外加速节点：
+          # 154.213.2.253（见 gitee.com/help/articles/4345）。先探测可达性再写
+          # hosts，IP 失效时自动回退默认解析，不会拖垮 CI。
+          if curl -fsS --connect-timeout 8 --max-time 20 \
+              --resolve "gitee.com:443:154.213.2.253" https://gitee.com/ -o /dev/null 2>/dev/null; then
+            echo "154.213.2.253 gitee.com" | sudo tee -a /etc/hosts >/dev/null
+            echo "已启用 Gitee 海外加速节点 154.213.2.253"
+          else
+            echo "加速节点不可达，沿用默认 DNS"
+          fi
+
           api="https://gitee.com/api/v5/repos/${GITEE_REPO}"
           tok="${GITEE_TOKEN}"
           JID='import sys,json;d=json.load(sys.stdin);print((d or {}).get("id","") if isinstance(d,dict) else "")'
