@@ -3,6 +3,17 @@ name: build
 on:
   push:
     branches: [master, main]
+    # 只在这些路径真改动时才构建发布；纯文档/协议/README 改动不再触发。
+    paths:
+      - 'src/**'
+      - 'third_party/**'
+      - 'Makefile'
+      - 'x.install.sh'
+      - 'scripts/**'
+      - 'crosstool/**'
+      - 'tests/**'
+      - '.github/workflows/build.yml'
+    # tag push 不走 paths 过滤（GitHub 行为），打 v* 版本照常构建
     tags: ['v*']
   workflow_dispatch:
 
