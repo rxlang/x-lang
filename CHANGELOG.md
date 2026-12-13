@@ -1,0 +1,38 @@
+# 更新日志
+
+本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。滚动构建见 [latest release](https://github.com/rxlang/x-lang/releases/tag/latest)。
+
+## [1.0.0] - 2026-12-13
+
+首个正式版本。x-lang 是一门 Python 风格、图灵完备的动态脚本语言，`xen` 是其编译器 / 虚拟机 / JIT 一体化实现。
+
+### 语言与运行时
+
+- **语法**：缩进块、`if/elif/else`、`for/while`、`break/continue`（含标签）、`match/case`、`switch/case`、列表 / 字典 / 集合与生成器推导式、`lambda`、闭包、生成器、`global/nonlocal`、装饰器、`with` 上下文管理、`super()`、`del`。
+- **异常**：`try/except/else/finally`、`raise` / 裸 `raise`、内建异常层次与可捕获回溯；帧间传播走状态位而非 C++ 栈展开（热路径 224ms → 24ms）。
+- **类型系统**：`class` / `interface`（编译期 `implements` 检查）/ `enum`、类型注解与泛型、联合 / 可选类型、`as` / `satisfies` / `instanceof` / `typeof`、运算符重载。
+- **并发**：`async/await` 协程、`go` goroutine、`chan`、`select`、`defer`、`Lock()`。
+- **标准库**：30 个内置模块，含满血 JSON（nlohmann/json）、`hashlib`/`base64`（自写 xhash）、内嵌 SQLite 的 `sql` 与类 Windows 注册表 `registry`。
+
+### 执行引擎
+
+- 栈式 VM + 基于 SLJIT 的**函数级热点 JIT**，x86-64 / x86-32 / arm64 / arm32 四平台均可 JIT。
+- 属性读写与全局读单态内联缓存、引用计数内联、实例隐藏类 Shape、字典开放寻址、调用快路径、帧复用与小对象分配器。
+- IR 可序列化为二进制（**v4**，含 `exports` / `registrySeed` / 包元信息），带 `_x_/` 目录 `.e` 缓存。
+
+### 工程与发行
+
+- **统一 CLI `xen`**：`run` / `ast` / `build` / `init` / `pack` / `install` / `update` / `cmd` / `version`。
+- **包机制**：`x.json` / `x.mod.json` / `x.lock.json`，import 2 精确导入与导出面（`export.x`），`.xe` 容器携带各平台 C++ 扩展，`xen build .` 整包为单文件可执行。
+- **扩展 ABI**：稳定 C 接口，支持 C/C++ 动态库，全局指令可由 `lax_register_command` 注册给 xen 派发。
+- **一键安装 / 自更新**：`x.install.sh` 与 `xen update` 多源自动回退 + SHA256 校验，Gitee 国内镜像自动优先。
+- **CI**：六平台产物（x86-64 / arm64 / armv7 / i686 + 两种 bionic）、滚动 `latest` release、Gitee release 附件同步。
+- 测试门禁：`make test` 含单元测试、功能测试与 JIT 一致性；另有 ASAN / TSAN 检测目标。
+
+### 里程碑
+
+- 2026-12-09：项目创建，图灵完备初版（分词 / AST / 编译器 / IR / VM / 四平台 JIT）。
+- 2026-12-10 ~ 12：扩展语言特性、SLJIT 统一后端、满血标准库、异常与上下文管理、可靠性加固、性能体系。
+- 2026-12-11：包管理器 + import 2 + SQL / 注册表（IR v4）、发行版体系、Gitee 镜像、组织门面与官网。
+
+[1.0.0]: https://github.com/rxlang/x-lang/releases/tag/v1.0.0
