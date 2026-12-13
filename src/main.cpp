@@ -970,7 +970,9 @@ static int cmdUpdate(int argc, char** argv) {
     std::string giteeBase = envGiteeBase ? envGiteeBase : ("https://gitee.com/" + giteeRepo);
     const char* envNoGitee = getenv("XEN_NO_GITEE");
     bool useGitee = !(envNoGitee && std::string(envNoGitee) == "1");
-    std::string official = "https://github.com/rxlang/x-lang/releases/latest/download/";
+    // 用 releases/download/latest（按 tag 名命中滚动构建），不要用 releases/latest/download
+    // （后者指「最近发布的正式 release」，会拿到旧包）。
+    std::string official = "https://github.com/rxlang/x-lang/releases/download/latest/";
     std::vector<std::string> urls;
     // Gitee 镜像的资产是 release 附件（tag = latest），URL 与 GitHub 同构；
     // 附件不占 git 历史，也不受 GitHub→Gitee 的代码镜像同步影响。

@@ -35,13 +35,11 @@ set -eu
 
 TAG="${XEN_TAG:-latest}"
 REPO="rxlang/x-lang"
-# TAG=latest 用 releases/latest/download/（跟随最新 release）；指定标签用 releases/download/<tag>
+# 统一用 releases/download/<tag>（按 tag 名精确命中）。
+# 坑：releases/latest/download 里的 "latest" 指「最近发布的正式 release」，
+# 不是名为 latest 的滚动 tag；本项目的滚动构建恰好叫 latest，用它只会下到旧包。
 release_base() {
-    if [ "$1" = latest ]; then
-        echo "https://github.com/${REPO}/releases/latest/download"
-    else
-        echo "https://github.com/${REPO}/releases/download/$1"
-    fi
+    echo "https://github.com/${REPO}/releases/download/$1"
 }
 BASE_URL="${XEN_BASE_URL:-$(release_base "$TAG")}"
 MIRRORS="${XEN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
