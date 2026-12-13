@@ -101,8 +101,8 @@ GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [
 | `xen-docs.tar.gz` | — | 可选文档（`x.install.sh --with-docs`） |
 
 release 同时提供每个包的 `.sha256` 与汇总清单 `latest.json`。
-国内镜像：<https://gitee.com/gitrtcn/x-lang> —— 同一批产物由 CI 同步到 Gitee 仓库的 `dist/`
-目录（`latest` 标签指向该提交），`x.install.sh` 与 `xen update` 会自动优先取它。
+国内镜像：<https://gitee.com/gitrtcn/x-lang> —— 同一批产物由 CI 同步到 Gitee 仓库 `assets` 分支的 `dist/`
+目录，`x.install.sh` 与 `xen update` 会自动优先取它。
 
 **一键安装**（多源自动回退，装 `xen` + `x` 别名到 `~/.local/bin`）：
 
@@ -124,13 +124,13 @@ sh x.install.sh --gitee-base https://gitee.com/gitrtcn/x-lang  # 覆盖 Gitee �
 **下载源顺序**（`x.install.sh` 与 `xen update` 一致）：
 
 ```
-Gitee 国内镜像（仓库 dist/ 目录，tag latest）
+Gitee 国内镜像（仓库 assets 分支 dist/ 目录）
   → 镜像前缀（ghfast.top / gh-proxy.com / ghproxy.net，XEN_MIRRORS 可改）
   → GitHub 官方 release
 ```
 
 任一源命中即用，随后**强制 SHA256 校验**；全部失败才报错。Gitee 镜像由 CI 自动同步
-（`xen-*.tar.gz` 与 `latest.json` 落在 Gitee 仓库的 `dist/` 目录，`latest` 标签指向该提交）。
+（`xen-*.tar.gz` 与 `latest.json` 落在 Gitee 仓库 `assets` 分支的 `dist/` 目录，匿名可下载）。
 
 **语言自更新**：`xen update` 走同样的源顺序、SHA256 校验后原地替换自身；`XEN_MIRRORS`
 定制镜像前缀、`XEN_GITEE_BASE` 换 Gitee 仓库、`XEN_NO_GITEE=1` 跳过 Gitee。

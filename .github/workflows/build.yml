@@ -244,8 +244,8 @@ jobs:
               --title "Latest Build" --notes-file notes.md
           fi
 
-  # Gitee 国内镜像：把产物推到 Gitee 仓库的 assets 分支 dist/ 目录，并把 latest 标签指过去。
-  # 这样 `https://gitee.com/gitrtcn/x-lang/raw/latest/dist/<asset>` 可直接下载，
+  # Gitee 国内镜像：把产物推到 Gitee 仓库的 assets 分支 dist/ 目录。
+  # 这样 `https://gitee.com/gitrtcn/x-lang/raw/assets/dist/<asset>` 可直接匿名下载，
   # x.install.sh 与 xen update 的 Gitee 源即生效。
   # 需要仓库 secrets：GITEE_TOKEN（Gitee 私人令牌，projects 权限），可选 GITEE_USER（默认 gitrtcn）；
   # 未配置 GITEE_TOKEN 时本 job 直接跳过，不影响 GitHub 发布。
@@ -294,7 +294,6 @@ jobs:
           git add -A
           git commit -m "assets: ${GITHUB_SHA:-manual}"
           git push -f origin assets
-          # raw/latest/dist/... 需要 latest 标签指向这次提交
-          git tag -f latest
-          git push -f origin refs/tags/latest
-          echo "Gitee 镜像已更新：https://gitee.com/${GITEE_REPO}/tree/latest/dist"
+          # 用分支（assets）而非 tag 承载资产：GitHub→Gitee 的镜像同步会覆盖同名 tag，
+          # 分支不会被同步动到，raw/assets/dist/... 因而长期稳定。
+          echo "Gitee 镜像已更新：https://gitee.com/${GITEE_REPO}/tree/assets/dist"

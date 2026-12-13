@@ -201,7 +201,7 @@ xen update            # 源顺序与 x.install.sh 一致
 
 | 顺序 | 源 | 覆盖方式 |
 |------|----|----------|
-| 1 | Gitee 国内镜像 `https://gitee.com/gitrtcn/x-lang/raw/latest/dist/` | `XEN_GITEE_BASE`（整体地址）/ `XEN_GITEE_REPO`（仓库名）；`XEN_NO_GITEE=1` 跳过 |
+| 1 | Gitee 国内镜像 `https://gitee.com/gitrtcn/x-lang/raw/assets/dist/` | `XEN_GITEE_BASE`（整体地址）/ `XEN_GITEE_REPO`（仓库名）/ `XEN_GITEE_REF`（默认 `assets`）；`XEN_NO_GITEE=1` 跳过 |
 | 2 | 镜像前缀 + 官方 URL | `XEN_MIRRORS="https://ghfast.top/ ..."` |
 | 3 | GitHub 官方 release | — |
 
@@ -236,6 +236,7 @@ VM + JIT (x86-64/x86-32/arm64/arm32)
 | `X_HOME` | xen 全局安装目录（默认 `~/.x`）：`module/`（包）、`cmds/` 与 `cmds.json`（全局指令） |
 | `XEN_MIRRORS` | `xen update` 的镜像前缀列表（空格分隔） |
 | `XEN_GITEE_REPO` / `XEN_GITEE_BASE` | `xen update` 的 Gitee 镜像仓库 / 基址（默认 `gitrtcn/x-lang`） |
+| `XEN_GITEE_REF` | Gitee 上承载资产的 ref（默认 `assets` 分支） |
 | `XEN_NO_GITEE=1` | `xen update` 跳过 Gitee 源 |
 | `LAX_JIT_TRACE=1` | 打印 JIT 函数调用跟踪（参数列表） |
 | `LAX_JIT_STATS=1` | 打印哪些函数编译成功/失败及原因（编译期一次性输出） |

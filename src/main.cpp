@@ -869,12 +869,15 @@ static int cmdUpdate(int argc, char** argv) {
     std::string giteeRepo = envGitee ? envGitee : "gitrtcn/x-lang";
     const char* envGiteeBase = getenv("XEN_GITEE_BASE");
     std::string giteeBase = envGiteeBase ? envGiteeBase : ("https://gitee.com/" + giteeRepo);
+    const char* envGiteeRef = getenv("XEN_GITEE_REF");
+    std::string giteeRef = envGiteeRef ? envGiteeRef : "assets";
     const char* envNoGitee = getenv("XEN_NO_GITEE");
     bool useGitee = !(envNoGitee && std::string(envNoGitee) == "1");
     std::string official = "https://github.com/chinartcn/x-lang/releases/latest/download/";
     std::vector<std::string> urls;
-    // Gitee 镜像把资产放在仓库 dist/ 目录（tag latest），无需 release 附件
-    if (useGitee) urls.push_back(giteeBase + "/raw/latest/dist/" + asset);
+    // Gitee 镜像把资产放在仓库 assets 分支的 dist/ 目录（CI 推送），无需 release 附件。
+    // 用分支而非 tag：GitHub→Gitee 的镜像同步会覆盖同名 tag。
+    if (useGitee) urls.push_back(giteeBase + "/raw/" + giteeRef + "/dist/" + asset);
     urls.push_back(official + asset);
     {
         std::istringstream ss(mirrors);

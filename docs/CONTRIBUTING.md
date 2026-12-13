@@ -182,8 +182,8 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
               ┌──────────────┴───────────────┐
               ▼                              ▼
   GitHub latest release            Gitee 镜像（可选，需 GITEE_TOKEN）
-  （滚动更新，同 tag 覆盖）          assets 分支 dist/ + 强制 tag latest
-  ├─ xen-linux-{x86_64,aarch64,     └─ 内容同上（raw/latest/dist/<asset>）
+  （滚动更新，同 tag 覆盖）          assets 分支 dist/（不用 tag）
+  ├─ xen-linux-{x86_64,aarch64,     └─ 内容同上（raw/assets/dist/<asset>）
   │   armv7,i686}.tar.gz (+ .sha256)
   ├─ xen-linux-{aarch64,armv7}-bionic.tar.gz (+ .sha256)
   ├─ xen-docs.tar.gz (+ .sha256)
@@ -205,14 +205,17 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
   镜像前缀拼在完整官方 URL 前（`<mirror><https://github.com/...>`），因此镜像站只需
   做普通反向代理即可。
 - **Gitee 国内镜像**：仓库 <https://gitee.com/gitrtcn/x-lang>，产物由 CI 的 `gitee` job
-  同步到 **`assets` 分支的 `dist/` 目录**，并把 `latest` 标签强制指向该提交——
-  于是 `https://gitee.com/gitrtcn/x-lang/raw/latest/dist/<asset>` 恒定可取。
+  同步到 **`assets` 分支的 `dist/` 目录**——于是
+  `https://gitee.com/gitrtcn/x-lang/raw/assets/dist/<asset>` 恒定可取（匿名下载）。
   - 启用条件：仓库 secrets 配置 `GITEE_TOKEN`（Gitee 私人令牌，勾选 `projects` 权限），
     可选 `GITEE_USER`（默认 `gitrtcn`）。未配置时该 job 打印一行提示后跳过，不影响 GitHub 发布。
   - 为什么用独立分支：二进制每次滚动都变，放 `master` 会让源码历史迅速膨胀；
     `assets` 分支每次 `--orphan` 重建 + 强制推送，历史只有一个提交。
-  - 为什么不用 Gitee release 附件：附件上传要额外 API 调用与人工操作，而 `raw/<tag>/dist/`
-    由一次 `git push` 就位，`x.install.sh` / `xen update` 的源逻辑也更简单。
+  - 为什么用**分支**而不是 **tag**：Gitee 侧的「GitHub 自动同步」会覆盖同名 tag
+    （本仓库 GitHub 上就有 `latest` tag），一旦被覆盖，`raw/latest/dist/...` 立即 404；
+    分支不在镜像同步范围内，路径长期稳定。可用 `XEN_GITEE_REF` / `LAX_GITEE_REF` 改。
+  - 为什么不用 Gitee release 附件：附件上传要额外 API 调用，且匿名下载常被要求登录；
+    `raw/<branch>/dist/` 一次 `git push` 就位，`x.install.sh` / `xen update` 的逻辑也更简单。
 
 ### 10.2 版本号与构建标识
 
@@ -224,11 +227,11 @@ git push (master)  ──▶  CI: build 六平台 + test 门禁
 ### 10.3 手动验证发布产物
 
 ```bash
-# 1. 造「假 Gitee 镜像」目录：<root>/raw/latest/dist/<asset>（与线上路径一致）
-G=/tmp/gt; rm -rf $G; mkdir -p $G/raw/latest/dist /tmp/gtpkg
+# 1. 造「假 Gitee 镜像」目录：<root>/raw/assets/dist/<asset>（与线上路径一致）
+G=/tmp/gt; rm -rf $G; mkdir -p $G/raw/assets/dist /tmp/gtpkg
 cp build/native/xen /tmp/gtpkg/xen && echo commit=test > /tmp/gtpkg/BUILD_INFO.txt
-tar -czf $G/raw/latest/dist/xen-linux-x86_64.tar.gz -C /tmp/gtpkg xen BUILD_INFO.txt
-(cd $G/raw/latest/dist && sha256sum xen-linux-x86_64.tar.gz > xen-linux-x86_64.tar.gz.sha256)
+tar -czf $G/raw/assets/dist/xen-linux-x86_64.tar.gz -C /tmp/gtpkg xen BUILD_INFO.txt
+(cd $G/raw/assets/dist && sha256sum xen-linux-x86_64.tar.gz > xen-linux-x86_64.tar.gz.sha256)
 
 # 2. 起本地 HTTP 服务扮演 Gitee
 (cd $G && python3 -m http.server 8897 &)   # 仅测试用，记得事后关掉
