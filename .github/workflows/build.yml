@@ -6,6 +6,13 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# 滚动 release 的资产更新（尤其 Gitee 的「删光→重传」）不是原子的：
+# 多个 run 并发时，A 删完附件还没传完，B 又删一轮，期间下载 URL 会 404。
+# 同一 ref 串行排队（不取消正在跑的，避免传到一半被掐断），根除竞争窗口。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
