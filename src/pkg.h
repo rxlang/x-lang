@@ -40,6 +40,12 @@ bool pkgMkdirs(const std::string& path);
 // ---------------------------------------------------------------- 哈希
 std::string pkgSha256Hex(const std::string& data);
 
+// ---------------------------------------------------------------- 源缓存 / .xgit
+// 源缓存目录：<pkgHome>/cache/<scope>/<name>（下载的 .xe 按 source_hash 比对复用）
+std::string pkgSourceCacheDir(const std::string& scope, const std::string& name);
+// 本地 .xgit 目录（项目根 .xgit，与 .git 对应）：存 index.json + history.jsonl
+std::string xgitDir();
+
 // ---------------------------------------------------------------- 清单
 struct PkgManifest {
     std::string name, version;

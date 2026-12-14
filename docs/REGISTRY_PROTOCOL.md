@@ -148,9 +148,10 @@ tag 已存在时发布**报错**。要重发同一版本须走 `--republish`（C
 基址：`https://api.rtcnnavext.de5.net`。全部 JSON，`Content-Type: application/json`。
 错误统一返回 `{"error": {"code": "...", "message": "..."}}` + 对应 HTTP 状态码。
 
-### 4.1 `GET /v1/search?q=<kw>&limit=<n>&offset=<n>`
+### 4.1 `GET /v1/search?q=<kw>&limit=<n>&offset=<n>&category=<cat>`
 
-全文搜索包名、描述、标签。
+全文搜索包名、描述、标签、分类；`category` 可选，按分类精确过滤（见 §4.10）。
+Web UI 按 `limit=12` 分页加载，**不一次显示全部**。
 
 ```json
 {
@@ -161,13 +162,14 @@ tag 已存在时发布**报错**。要重发同一版本须走 `--republish`（C
       "name": "yaml",
       "description": "YAML 1.2 解析与序列化，流式 API",
       "tags": ["yaml", "config"],
+      "categories": ["config", "parser"],
       "latest": "1.2.3"
     }
   ]
 }
 ```
 
-`limit` 默认 20、上限 100；`offset` 默认 0。
+`limit` 默认 20、上限 100；`offset` 默认 0；`category` 默认空（不过滤）。
 
 ### 4.2 `GET /v1/pkgs/:scope/:name`
 
@@ -179,6 +181,8 @@ tag 已存在时发布**报错**。要重发同一版本须走 `--republish`（C
   "name": "yaml",
   "description": "YAML 1.2 解析与序列化，流式 API",
   "tags": ["yaml", "config"],
+  "categories": ["config", "parser"],
+  "readme": "# YAML\n\n来自 publish.README.md 的 Markdown 文本，展示页渲染",
   "license": "MIT",
   "repository": "https://github.com/rxlang/x-lang-yaml",
   "created_at": "2026-01-15T08:00:00Z",
@@ -198,6 +202,7 @@ tag 已存在时发布**报错**。要重发同一版本须走 `--republish`（C
   "version": "1.2.3",
   "deps": { "@rxlang/toml": "^1.0.0" },
   "sha256": "9f86d081...",
+  "source_hash": "7c9e...（urls 指纹；响应必返回，请求可选，缺省由服务端按 urls 计算）",
   "size": 20480,
   "urls": [
     {
@@ -216,6 +221,11 @@ tag 已存在时发布**报错**。要重发同一版本须走 `--republish`（C
 `sha256` 与 `size` 对**所有 urls 指向的同一 `.xe`** 生效；`xen add` 逐源尝试下载并校验，
 任一源校验通过即安装。
 
+`source_hash` 是**可下载源集合的指纹**（对 urls 按 platform+url 排序后做 SHA-256），与二进制
+`sha256` 解耦：换镜像/换下载地址会变，换 `.xe` 内容不一定变。`xen add` 用它比对本地源缓存
+（§10.1）：服务端 `source_hash` 与缓存 sidecar 一致则跳过下载直接复用。历史包缺该字段时回退用
+`sha256` 兜底。
+
 ### 4.4 `POST /v1/publish`
 
 发布新版本。鉴权见 §6。
@@ -229,10 +239,13 @@ tag 已存在时发布**报错**。要重发同一版本须走 `--republish`（C
   "version": "1.2.3",
   "description": "YAML 1.2 解析与序列化，流式 API",
   "tags": ["yaml", "config"],
+  "categories": ["config", "parser"],
+  "readme": "# YAML\n\n（可选）取自项目根 publish.README.md，上限 200KB",
   "license": "MIT",
   "repository": "https://github.com/rxlang/x-lang-yaml",
   "deps": { "@rxlang/toml": "^1.0.0" },
   "sha256": "9f86d081...",
+  "source_hash": "7c9e...（urls 指纹；响应必返回，请求可选，缺省由服务端按 urls 计算）",
   "size": 20480,
   "urls": [
     { "platform": "github", "url": "https://github.com/.../yaml-1.2.3.xe" },
@@ -263,9 +276,59 @@ tag 已存在时发布**报错**。要重发同一版本须走 `--republish`（C
   "protocol": "1.0.0",
   "server": "xen-registry/1.0.0",
   "package_count": 42,
-  "version_count": 137
+  "version_count": 137,
+  "capabilities": {
+    "source_hash": true,
+    "categories": true,
+    "readme": true,
+    "history": true,
+    "cache_ttl": 30
+  }
 }
 ```
+
+`capabilities` 供客户端探测服务端能力，做向前兼容（老服务端缺字段则关闭相应特性）。
+
+### 4.10 `GET /v1/categories`
+
+全站分类清单，供 Web UI 分类过滤栏（按包数降序）。
+
+```json
+{ "items": [{ "name": "config", "count": 7 }, { "name": "parser", "count": 4 }] }
+```
+
+### 4.11 `GET /v1/pkgs/:scope/:name/history`
+
+版本历史时间线（一次取全部版本的元信息，避免 N+1 请求），供 Web UI 历史详情页。
+
+```json
+{
+  "items": [
+    {
+      "version": "1.2.3",
+      "deps": { "@rxlang/toml": "^1.0.0" },
+      "sha256": "9f86d081...",
+      "source_hash": "7c9e...",
+      "size": 20480,
+      "urls": [{ "platform": "github", "url": "https://..." }],
+      "published_at": "2026-06-01T12:30:00Z"
+    }
+  ]
+}
+```
+
+按 `published_at` 降序（最新在前）。
+
+### 4.12 查询缓存与限流
+
+所有公开读端点（`meta` / `search` / `categories` / `pkgs`）带响应头：
+
+- `Cache-Control: public, max-age=30` —— 浏览器/CDN 边缘缓存 30 秒；
+- `ETag: "<sha256(body)>"` —— 客户端带 `If-None-Match` 且命中返回 `304 Not Modified`。
+
+限流（D1 计数，按 `CF-Connecting-IP` + 60 秒窗口）：读接口 180 次/分，`publish` 20 次/分。
+超限返回 `429 {"error":{"code":"rate_limited",...}}` + `Retry-After: 60` + `X-RateLimit-*`。
+DB 不可用时 fail-open（不阻断正常请求）。
 
 ### 4.6 OAuth 会话（Web UI 专用）
 
@@ -359,6 +422,8 @@ CREATE TABLE packages (
   name        TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   tags_json   TEXT NOT NULL DEFAULT '[]',
+  categories_json TEXT NOT NULL DEFAULT '[]',  -- 多分类，Web UI 过滤
+  readme      TEXT NOT NULL DEFAULT '',        -- publish.README.md 文本，展示页渲染
   license     TEXT,
   repository  TEXT,
   created_at  TEXT NOT NULL,
@@ -372,6 +437,7 @@ CREATE TABLE versions (
   version     TEXT NOT NULL,
   deps_json   TEXT NOT NULL DEFAULT '{}',
   sha256      TEXT NOT NULL,
+  source_hash TEXT NOT NULL DEFAULT '',  -- urls 指纹，CLI 本地源缓存比对
   size        INTEGER NOT NULL,
   urls_json   TEXT NOT NULL,
   published_at TEXT NOT NULL,
@@ -396,6 +462,12 @@ CREATE TABLE tombstones (
   version     TEXT NOT NULL,            -- 具体版本，或 '*' 表示整包删除
   deleted_at  TEXT NOT NULL,
   PRIMARY KEY (scope, name, version)
+);
+
+CREATE TABLE rate_limits (          -- 429 限流计数（60s 窗口）
+  key TEXT PRIMARY KEY,             -- bucket:ip:minute
+  n INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
 );
 
 CREATE INDEX idx_search ON packages(description);
@@ -643,8 +715,9 @@ jobs:
 |------|------|
 | `xen search <kw>` | `GET /v1/search`，列出匹配包 |
 | `xen info @scope/name [@ver]` | 查包详情 / 指定版本 |
-| `xen add @scope/name [@ver]` | 拉 tarball → 校验 sha256 → 复用 `xen install` 装包 |
-| `xen publish [--to ...] [--ci\|--local] [--force\|--republish] [--url ...]` | 打包 → 发 release → 提交元信息；`--force` 只改非二进制字段，`--republish` 删旧 release/tag 后整体覆盖（§7.3） |
+| `xen add @scope/name [@ver]` | 先查本地源缓存（按 `source_hash` 比对，§10.1）→ 未命中则逐源下载 → 校验 sha256 → 写缓存 → 复用 `xen install` 装包 |
+| `xen install [file.xe]` | 带 `.xe`：装单个包；**无参数**：解析项目 `x.json`/`x.mod.json` 的 `deps`/`dependencies`，逐个走 `xen add` 安装并更新 `x.lock.json`（§10.2） |
+| `xen publish [--to ...] [--ci\|--local] [--force\|--republish] [--url ...]` | 打包 → 发 release → 提交元信息；读取项目根 `publish.README.md` 一并提交；`--force` 只改非二进制字段，`--republish` 删旧 release/tag 后整体覆盖（§7.3） |
 | `xen unpublish @scope/name [@ver]` | 用 `XEN_REGISTRY_TOKEN` 删 registry 记录（§4.8）；只删元信息不删 release，需交互二次确认，非本人 scope → `403` |
 
 `xen add` 完全复用现有装包逻辑，只多「从 registry 拿 URL、逐源下载、校验 sha256」三步。
@@ -652,6 +725,36 @@ jobs:
 
 registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGISTRY_URL` 覆盖
 （便于自托管与测试）。
+
+### 10.1 本地源缓存
+
+`xen add` 下载前先用服务端返回的 `source_hash`（§4.3）比对本地缓存：
+
+- 缓存目录 `$X_HOME/cache/<scope>/<name>/`，文件名 `<ver>-<source_hash前16>.xe`，sidecar `.meta`
+  存完整 `source_hash`/`sha256`/`size`；
+- sidecar 的 `source_hash` 与服务端一致 → 直接复用缓存 `.xe`（再校验一次 sha256），跳过网络；
+- 不一致或不存在 → 走镜像/原站下载，校验后写缓存。
+
+这样换镜像地址（source_hash 变）会重下，而仅重复安装同版本不会反复走网络。历史包无
+`source_hash` 时用 `sha256` 兜底作 key。$X_HOME 默认 `~/.x`，Termux 可指向可写路径。
+
+### 10.2 `xen install` 依赖解析
+
+无参数时读取项目清单的 `deps`/`dependencies`（键支持 `scope/name`、`@scope/name`、
+`@scope/name@ver`；值以数字开头视为精确版本，否则取 latest），逐个调用 `xen add --local`
+安装到项目 `.x/module/`，最终由 `pkgUpdateLockEntry` 更新 `x.lock.json`（`lockfileVersion:1`，
+`packages` 条目含 `version` + `integrity`）。
+
+### 10.3 `.xgit` 本地版本历史
+
+项目根 `.xgit/` 是与 `.git` 对应的**本地版本账本**（不上传）：
+
+- `history.jsonl`：追加式记录，每条含 `op`（add/install/publish）、`package`、`version`、
+  `source_hash`、`at`（时间戳）、`git_head`（安装时所在 git HEAD，与 git 版本对应）；
+- `index.json`：当前已安装包版本快照，键为 `@scope/name`。
+
+`xen add` / `xen install` / `xen publish` 成功后各追加一条，便于离线追溯"这个依赖是哪个版本、
+在哪次 git 提交下装进来的"。
 
 ---
 

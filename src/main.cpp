@@ -50,7 +50,7 @@ static const char* USAGE =
     "  xen build [file.x|.] [-o 输出] [--ext e.cpp]    打包为独立可执行文件\n"
     "  xen init <name> [--module|--mod]                创建项目 / 模块脚手架\n"
     "  xen pack [build] [path] [-o out.xe]             构建模块并打包为 .xe\n"
-    "  xen install <file.xe> [--local]                 安装 .xe 包（默认全局 ~/.x）\n"
+    "  xen install [file.xe] [--local]                 安装 .xe；无参数则解析 x.json deps 并安装、生成 x.lock.json\n"
     "  xen add @scope/name[@ver] [--local]             从 registry 下载并安装包（GitHub 源自动走镜像）\n"
     "  xen search <关键词>                             搜索 registry 中的包\n"
     "  xen info @scope/name [@ver]                     查看包 / 版本详情\n"
@@ -70,7 +70,7 @@ static const char* USAGE =
     "  --local         install/pack 相对项目本地 .x/module/（默认全局 ~/.x）\n"
     "\n"
     "包机制:\n"
-    "  x.json / x.mod.json 清单，x.lock.json 依赖锁；.xe 是自定义二进制容器\n"
+    "  x.json / x.mod.json 清单，x.lock.json 依赖锁；.xgit/ 存本地版本历史（与 git 对应）\n"
     "  （元信息 + .e IR + 各平台 C++ 扩展，按 arch 标记）。安装到 $X_HOME/module/。\n"
     "  运行时 import 解析：内置模块 → 内嵌包 → 项目源码 → 项目 .x/module/ → 全局 $X_HOME/module/。\n"
     "  编译产物缓存在源码旁的 _x_/ 目录（.e），源码不变直接复用。\n"
@@ -775,6 +775,47 @@ static int cmdPack(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------- install
+static int cmdAdd(int argc, char** argv);  // 前置声明：installProjectDeps 复用其下载/落地流程
+static void xgitRecord(const std::string& op, const std::string& scope, const std::string& name,
+                       const std::string& ver, const std::string& sourceHash);  // 前置声明
+
+// 无参数 install：解析项目 x.json / x.mod.json 的 deps，逐个从 registry 安装并生成 x.lock.json。
+// 依赖键支持 "scope/name"、"@scope/name"、"@scope/name@ver"；值可为版本或 range（暂按精确版本处理，"*"/"latest"/range 取 latest）。
+static int installProjectDeps(bool local) {
+    PkgManifest m;
+    std::string perr;
+    if (!pkgLoadManifest(".", m, &perr)) {
+        fprintf(stderr, "错误: %s\n", perr.c_str()); return 1;
+    }
+    if (m.deps.empty()) {
+        printf("项目清单没有依赖（x.json 的 deps/dependencies 为空）\n");
+        return 0;
+    }
+    printf("解析 %zu 个依赖（%s）…\n", m.deps.size(), m.rawJson.empty() ? "x.json" : "manifest");
+    int failed = 0, done = 0;
+    for (auto& kv : m.deps) {
+        std::string spec = kv.first;
+        if (!spec.empty() && spec[0] != '@') spec = "@" + spec;
+        // 版本：值若是 semver 数字开头则拼到 spec；否则（* / ^ / ~ / latest）交给 add 取 latest
+        std::string want = kv.second;
+        bool exact = !want.empty() && isdigit((unsigned char)want[0]);
+        if (exact) spec += "@" + want;
+        std::string p0 = "xen", p1 = "add", p3 = "--local";
+        int rc;
+        if (local) {
+            char* av[] = { (char*)p0.c_str(), (char*)p1.c_str(), (char*)spec.c_str(), (char*)p3.c_str() };
+            rc = cmdAdd(4, av);
+        } else {
+            char* av[] = { (char*)p0.c_str(), (char*)p1.c_str(), (char*)spec.c_str() };
+            rc = cmdAdd(3, av);
+        }
+        if (rc == 0) { done++; }
+        else { fprintf(stderr, "依赖 %s 安装失败\n", spec.c_str()); failed++; }
+    }
+    printf("依赖安装完成：成功 %d，失败 %d；锁定文件 x.lock.json 已更新\n", done, failed);
+    return failed ? 1 : 0;
+}
+
 static int cmdInstall(int argc, char** argv) {
     std::string xePath;
     bool local = false;
@@ -784,8 +825,8 @@ static int cmdInstall(int argc, char** argv) {
         else if (xePath.empty()) xePath = a;
     }
     if (xePath.empty()) {
-        fprintf(stderr, "用法: xen install <file.xe> [--local]\n");
-        return 2;
+        // 无参数 → 项目依赖安装（解析 x.json + 生成 x.lock.json）
+        return installProjectDeps(local);
     }
     std::vector<uint8_t> blob;
     if (!pkgReadFile(xePath, blob)) {
@@ -862,7 +903,82 @@ static int cmdInstall(int argc, char** argv) {
     }
     printf("已安装 %s %s → %s\n", name.c_str(), version.c_str(), dest.c_str());
     printf("全局可用：%s 项目里 import %s 即可\n", local ? "本" : "", name.c_str());
+    // .xgit：从 .xe 元信息里尽量取 source_hash（发布时写入），无则留空
+    {
+        std::string sh, sc;
+        try {
+            auto j = nlohmann::json::parse(pkg.manifestJson);
+            if (j.contains("source_hash") && j["source_hash"].is_string()) sh = j["source_hash"].get<std::string>();
+            if (j.contains("scope") && j["scope"].is_string()) sc = j["scope"].get<std::string>();
+        } catch (...) {}
+        if (sc.empty()) sc = "-";
+        xgitRecord("install", sc, name, version, sh);
+    }
     return 0;
+}
+
+// ---------------------------------------------------------------- 源缓存 / .xgit 辅助
+// 缓存文件名按 source_hash 前 16 位区分；sidecar 记录完整 source_hash + sha256 + 下载时间。
+static std::string srcCacheFile(const std::string& scope, const std::string& name,
+                                const std::string& ver, const std::string& sourceHash) {
+    std::string shortHash = sourceHash.size() >= 16 ? sourceHash.substr(0, 16) : (sourceHash.empty() ? "nohash" : sourceHash);
+    return pkgSourceCacheDir(scope, name) + "/" + ver + "-" + shortHash + ".xe";
+}
+// 若本地缓存存在且 source_hash 与服务端一致，直接复用（跳过下载）。
+static bool sourceCacheHit(const std::string& cacheXe, const std::string& sourceHash) {
+    if (access(cacheXe.c_str(), R_OK) != 0) return false;
+    std::string metaPath = cacheXe + ".meta";
+    std::string meta = readSmallFile(metaPath);
+    try {
+        auto j = nlohmann::json::parse(meta);
+        return j.value("source_hash", "") == sourceHash;
+    } catch (...) { return false; }
+}
+static void sourceCacheStore(const std::string& cacheXe, const std::string& sourceHash,
+                             const std::string& sha256, const std::vector<uint8_t>& blob) {
+    auto slash = cacheXe.find_last_of('/');
+    if (slash != std::string::npos) pkgMkdirs(cacheXe.substr(0, slash));
+    if (!pkgWriteFile(cacheXe, blob.data(), blob.size())) return;
+    nlohmann::json j = {
+        {"source_hash", sourceHash}, {"sha256", sha256},
+        {"size", blob.size()}, {"cached_at", "local"}
+    };
+    std::string s = j.dump();
+    pkgWriteFile(cacheXe + ".meta", s.data(), s.size());
+}
+
+// .xgit：追加一条版本历史记录（与 git 提交历史对应的本地账本）
+static void xgitRecord(const std::string& op, const std::string& scope, const std::string& name,
+                       const std::string& ver, const std::string& sourceHash) {
+    if (pkgMkdirs(xgitDir())) {
+        nlohmann::json rec = {
+            {"op", op}, {"package", "@" + scope + "/" + name},
+            {"version", ver}, {"source_hash", sourceHash},
+            {"at", time(nullptr)}, {"git_head", ""}
+        };
+        // 记录当前 git HEAD（若在项目 git 仓库内），与 git 版本对应
+        FILE* fp = popen("git rev-parse --short HEAD 2>/dev/null", "r");
+        if (fp) {
+            char buf[64] = {0};
+            if (fgets(buf, sizeof buf, fp)) {
+                std::string h(buf);
+                while (!h.empty() && (h.back() == '\n' || h.back() == '\r')) h.pop_back();
+                rec["git_head"] = h;
+            }
+            pclose(fp);
+        }
+        std::string line = rec.dump() + "\n";
+        FILE* f = fopen((xgitDir() + "/history.jsonl").c_str(), "a");
+        if (f) { fwrite(line.data(), 1, line.size(), f); fclose(f); }
+        // 更新 index.json：当前已安装版本快照
+        nlohmann::json idx = nlohmann::json::object();
+        std::string ip = xgitDir() + "/index.json";
+        std::string cur = readSmallFile(ip);
+        try { if (!cur.empty()) idx = nlohmann::json::parse(cur); } catch (...) { idx = nlohmann::json::object(); }
+        idx["@" + scope + "/" + name] = {{"version", ver}, {"source_hash", sourceHash}, {"op", op}};
+        std::string out = idx.dump(2) + "\n";
+        pkgWriteFile(ip, out.data(), out.size());
+    }
 }
 
 // ---------------------------------------------------------------- add（从 registry 安装包）
@@ -923,36 +1039,55 @@ static int cmdAdd(int argc, char** argv) {
         return 1;
     }
     std::string sha = vj.value("sha256", "");
+    // source_hash：服务端新增的可下载源指纹；老服务端没有则用 sha256 兜底
+    std::string sourceHash = vj.value("source_hash", "");
+    if (sourceHash.empty()) sourceHash = sha;
     auto urls = vj.value("urls", nlohmann::json::array());
     if (sha.empty() || urls.empty()) { fprintf(stderr, "错误: 版本信息缺 sha256/urls\n"); return 1; }
 
-    // GitHub 源自动走镜像（国内直连常失败）：镜像前缀 + 原 URL；镜像全失败再回退原站。
-    // Gitee 源直连。sha256 对所有源同一 .xe 生效，故先通者即可。
-    const char* envMir = getenv("XEN_MIRRORS");
-    std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
-    std::vector<std::string> candidates;
-    for (auto& u : urls) {
-        std::string url = u.value("url", "");
-        if (url.empty()) continue;
-        if (url.find("github.com") != std::string::npos) {
-            std::istringstream ss(mirrors);
-            std::string m;
-            while (ss >> m) {
-                if (m.back() != '/') m += '/';
-                candidates.push_back(m + url);
-            }
-        }
-        candidates.push_back(url);  // 原站兜底
-    }
+    // ① 本地源缓存：source_hash 与服务端一致 → 直接复用，跳过网络下载
+    std::string cacheXe = srcCacheFile(scope, name, ver, sourceHash);
     std::string xe = tmp + "/pkg.xe";
-    bool got = false;
-    for (auto& url : candidates) {
-        fprintf(stderr, "下载 %s\n", url.c_str());
-        std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + xe + "' '" + url + "' 2>/dev/null";
-        if (system(cmd.c_str()) == 0 && access(xe.c_str(), R_OK) == 0) { got = true; break; }
-        unlink(xe.c_str());
+    bool fromCache = sourceCacheHit(cacheXe, sourceHash);
+    if (fromCache) {
+        std::vector<uint8_t> cb;
+        if (pkgReadFile(cacheXe, cb)) {
+            std::string actual = pkgSha256Hex(std::string(cb.begin(), cb.end()));
+            if (actual == sha) {
+                fprintf(stderr, "命中本地源缓存 %s\n", cacheXe.c_str());
+                pkgWriteFile(xe, cb.data(), cb.size());
+            } else fromCache = false;
+        } else fromCache = false;
     }
-    if (!got) { fprintf(stderr, "错误: 所有下载源均失败\n"); return 1; }
+
+    if (!fromCache) {
+        // GitHub 源自动走镜像（国内直连常失败）：镜像前缀 + 原 URL；镜像全失败再回退原站。
+        // Gitee 源直连。sha256 对所有源同一 .xe 生效，故先通者即可。
+        const char* envMir = getenv("XEN_MIRRORS");
+        std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
+        std::vector<std::string> candidates;
+        for (auto& u : urls) {
+            std::string url = u.value("url", "");
+            if (url.empty()) continue;
+            if (url.find("github.com") != std::string::npos) {
+                std::istringstream ss(mirrors);
+                std::string m;
+                while (ss >> m) {
+                    if (m.back() != '/') m += '/';
+                    candidates.push_back(m + url);
+                }
+            }
+            candidates.push_back(url);  // 原站兜底
+        }
+        bool got = false;
+        for (auto& url : candidates) {
+            fprintf(stderr, "下载 %s\n", url.c_str());
+            std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + xe + "' '" + url + "' 2>/dev/null";
+            if (system(cmd.c_str()) == 0 && access(xe.c_str(), R_OK) == 0) { got = true; break; }
+            unlink(xe.c_str());
+        }
+        if (!got) { fprintf(stderr, "错误: 所有下载源均失败\n"); return 1; }
+    }
 
     // 校验 sha256
     {
@@ -964,6 +1099,10 @@ static int cmdAdd(int argc, char** argv) {
             return 1;
         }
         fprintf(stderr, "sha256 校验通过 %s\n", actual.substr(0, 16).c_str());
+        if (!fromCache) {
+            std::vector<uint8_t> cb;
+            if (pkgReadFile(xe, cb)) sourceCacheStore(cacheXe, sourceHash, sha, cb);
+        }
     }
 
     // 复用 install 的落地逻辑（伪造 argv）
@@ -977,6 +1116,7 @@ static int cmdAdd(int argc, char** argv) {
         rc = cmdInstall(3, av);
     }
     unlink(xe.c_str());
+    if (rc == 0) xgitRecord("add", scope, name, ver, sourceHash);
     return rc;
 }
 
@@ -1278,7 +1418,7 @@ static int cmdPublish(int argc, char** argv) {
     if (!m.isModule) { fprintf(stderr, "错误: 发布需要模块包（x.mod.json）\n"); return 1; }
 
     std::string description, license, repository;
-    std::vector<std::string> tags, targets;
+    std::vector<std::string> tags, targets, categories;
     try {
         auto j = nlohmann::json::parse(m.rawJson);
         description = jget(j, "description");
@@ -1287,12 +1427,27 @@ static int cmdPublish(int argc, char** argv) {
         if (scope.empty()) scope = jget(j, "scope");
         if (j.contains("tags") && j["tags"].is_array())
             for (auto& t : j["tags"]) if (t.is_string()) tags.push_back(t.get<std::string>());
+        if (j.contains("categories") && j["categories"].is_array())
+            for (auto& t : j["categories"]) if (t.is_string()) categories.push_back(t.get<std::string>());
         if (j.contains("publish") && j["publish"].is_object()) {
             auto& p = j["publish"];
             if (p.contains("targets") && p["targets"].is_array())
                 for (auto& t : p["targets"]) if (t.is_string()) targets.push_back(t.get<std::string>());
         }
     } catch (...) {}
+
+    // publish.README.md：展示页/README 文本（可选，最大 200KB 由服务端再校验）
+    std::string readme;
+    {
+        std::string rp = dir + "/publish.README.md";
+        FILE* rf = fopen(rp.c_str(), "rb");
+        if (rf) {
+            char rbuf[8192]; size_t rn;
+            while ((rn = fread(rbuf, 1, sizeof rbuf, rf)) > 0) readme.append(rbuf, rn);
+            fclose(rf);
+            if (readme.size() > 200 * 1024) readme = readme.substr(0, 200 * 1024);
+        }
+    }
 
     if (!to.empty()) {
         targets.clear();
@@ -1408,10 +1563,13 @@ static int cmdPublish(int argc, char** argv) {
 
     nlohmann::json deps = nlohmann::json::object();
     for (auto& kv : m.deps) deps[kv.first] = kv.second;
+    nlohmann::json catArr = nlohmann::json::array();
+    for (auto& c : categories) catArr.push_back(c);
     nlohmann::json body = {
         {"scope", scope}, {"name", m.name}, {"version", m.version},
-        {"description", description}, {"tags", tags}, {"license", license},
-        {"repository", repository}, {"deps", deps}, {"sha256", sha}, {"size", sz},
+        {"description", description}, {"tags", tags}, {"categories", catArr}, {"readme", readme},
+        {"license", license}, {"repository", repository}, {"deps", deps},
+        {"sha256", sha}, {"size", sz},
         {"urls", urls}, {"force", force}, {"republish", republish}
     };
     std::string bs = body.dump();
@@ -1427,6 +1585,7 @@ static int cmdPublish(int argc, char** argv) {
         auto j = nlohmann::json::parse(resp);
         if (j.contains("version") || j.contains("url")) {
             printf("已发布 @%s/%s@%s\n", scope.c_str(), m.name.c_str(), m.version.c_str());
+            xgitRecord("publish", scope, m.name, m.version, "");
             return 0;
         }
         fprintf(stderr, "错误: %s\n", xenErrMsg(resp).c_str());

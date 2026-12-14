@@ -151,6 +151,14 @@ std::string pkgModuleDir(const std::string& name, bool local) {
     if (local) return pathJoin(std::string(".x/module"), name);
     return pathJoin(pkgHome(), pathJoin("module", name));
 }
+std::string pkgSourceCacheDir(const std::string& scope, const std::string& name) {
+    // <pkgHome>/cache/<scope>/<name>；X_HOME 可在 Termux 指到可写路径
+    return pathJoin(pathJoin(pathJoin(pkgHome(), "cache"), scope), name);
+}
+std::string xgitDir() {
+    // 项目本地版本历史，与 .git 对应，固定在工作目录 ./.xgit
+    return ".xgit";
+}
 bool pkgReadFile(const std::string& path, std::vector<uint8_t>& out) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
