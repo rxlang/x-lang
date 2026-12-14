@@ -6,7 +6,7 @@
 xen <command> [options] [arguments]
 ```
 
-不带参数或输入 `xen help` / `xen -h` 会打印用法说明。
+不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页，`xen help <命令>` 查看某个命令的完整用法（如 `xen help run`）。帮助文案内置于 `src/cli_text.h`，颜色规则见 `src/cli_style.h`（非 TTY 或 `NO_COLOR` 时自动关闭）。
 
 ## 命令总览
 

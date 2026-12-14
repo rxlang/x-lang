@@ -11,6 +11,8 @@
 #include "sampler.h"
 #include "vm.h"
 #include "pkg.h"
+#include "cli_style.h"
+#include "cli_text.h"
 #include <nlohmann/json.hpp>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -41,46 +43,86 @@ static std::vector<uint8_t> readBinaryFile(const std::string& path) {
     return data;
 }
 
-static const char* USAGE =
-    "xen — x 语言统一 CLI（运行 + 包管理，xenon 氙）\n"
-    "\n"
-    "用法:\n"
-    "  xen run [file.x|脚本名] [--ext e.so] [参数...]  编译并运行（VM+JIT）\n"
-    "  xen ast <file.x> [--disasm]                     输出 AST（JSON）或反汇编 IR\n"
-    "  xen build [file.x|.] [-o 输出] [--ext e.cpp]    打包为独立可执行文件\n"
-    "  xen init <name> [--module|--mod]                创建项目 / 模块脚手架\n"
-    "  xen pack [build] [path] [-o out.xe]             构建模块并打包为 .xe\n"
-    "  xen install [file.xe] [--local]                 安装 .xe；无参数则解析 x.json deps 并安装、生成 x.lock.json\n"
-    "  xen add @scope/name[@ver] [--local]             从 registry 下载并安装包（GitHub 源自动走镜像）\n"
-    "  xen search <关键词>                             搜索 registry 中的包\n"
-    "  xen info @scope/name [@ver]                     查看包 / 版本详情\n"
-    "  xen publish [dir] [--to github,gitee] [--ci|--local]  打包并发 release + 提交 registry\n"
-    "                 [--force|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]\n"
-    "  xen unpublish @scope/name [@ver]                从 registry 删除版本 / 整包（需二次确认）\n"
-    "  xen update                                      更新 x 语言到最新 release\n"
-    "  xen cmd list|register <name> <so>|remove <name>  管理全局注册指令\n"
-    "  xen version                                     版本信息\n"
-    "\n"
-    "选项:\n"
-    "  --no-opt        关闭编译优化\n"
-    "  --trace         执行跟踪（调试）\n"
-    "  --jit           强制启用 JIT（默认开启）\n"
-    "  --no-jit        禁用 JIT\n"
-    "  --jit-threshold N  设置热点阈值（默认 8；1 = 首次调用即编译，用于测试）\n"
-    "  --local         install/pack 相对项目本地 .x/module/（默认全局 ~/.x）\n"
-    "\n"
-    "包机制:\n"
-    "  x.json / x.mod.json 清单，x.lock.json 依赖锁；.xgit/ 存本地版本历史（与 git 对应）\n"
-    "  （元信息 + .e IR + 各平台 C++ 扩展，按 arch 标记）。安装到 $X_HOME/module/。\n"
-    "  运行时 import 解析：内置模块 → 内嵌包 → 项目源码 → 项目 .x/module/ → 全局 $X_HOME/module/。\n"
-    "  编译产物缓存在源码旁的 _x_/ 目录（.e），源码不变直接复用。\n"
-    "\n"
-    "registry 环境变量:\n"
-    "  XEN_REGISTRY_URL      registry API 地址（默认 https://api.rtcnnavext.de5.net）\n"
-    "  XEN_REGISTRY_TOKEN    CLI token，publish/unpublish 鉴权，绑定 scope\n"
-    "  XEN_GITHUB_TOKEN      发 GitHub release（publish --to github）\n"
-    "  XEN_GITEE_TOKEN       发 Gitee release（publish --to gitee）\n"
-    "  XEN_MIRRORS           GitHub 下载镜像前缀（add/update 用，默认 ghfast/gh-proxy/ghproxy）\n";
+// ---------------------------------------------------------------- CLI 帮助渲染
+// 文案全部来自 clitext（cli_text.h），颜色来自 cli_style.h，这里只负责排版输出。
+namespace {
+
+const char* col(FILE* f, const char* code) { return cli_style::c(f, code); }
+
+// 打印简要首页 / 指定页（分页；页内按主题列出命令的一句话简介）
+static void printHelpPage(FILE* out, int page) {
+    if (page < 1 || page > (int)clitext::PAGE_COUNT) {
+        fprintf(stderr, "%s错误:%s 页码 %d 超出范围（1~%zu）\n",
+                col(stderr, cli_style::RED), col(stderr, cli_style::RESET),
+                page, clitext::PAGE_COUNT);
+        return;
+    }
+    fprintf(out, "%s%sxen%s — x 语言统一 CLI（运行 + 包管理，xenon 氙）\n\n",
+            col(out, cli_style::BOLD), col(out, cli_style::CYAN), col(out, cli_style::RESET));
+    const clitext::Page& pg = clitext::PAGES[page - 1];
+    fprintf(out, "%s第 %d/%zu 页 · %s%s\n",
+            col(out, cli_style::BOLD), page, clitext::PAGE_COUNT, pg.title, col(out, cli_style::RESET));
+
+    if (page == (int)clitext::PAGE_COUNT) {
+        // 最后一页：通用选项 / 环境变量 / 包机制（整段输出）
+        fprintf(out, "\n%s\n", clitext::COMMON_DETAIL);
+    } else {
+        fprintf(out, "\n");
+        for (std::size_t i = 0; i < clitext::ITEM_COUNT; ++i) {
+            const clitext::Item& it = clitext::ITEMS[i];
+            if (it.page != page) continue;
+            std::string usage = it.usage;
+            // 简要只显示命令名 + 第一个空格后的用法骨架，太长则截断到简介
+            fprintf(out, "  %s%s%-11s%s %s%s%s\n",
+                    col(out, cli_style::GREEN), col(out, cli_style::BOLD), it.cmd,
+                    col(out, cli_style::RESET), col(out, cli_style::DIM), it.brief,
+                    col(out, cli_style::RESET));
+            (void)usage;
+        }
+    }
+    fprintf(out, "\n%s用 %sxen help -p <n>%s 翻页（1~%zu）；%sxen help <命令>%s 查看详细用法。\n%s\n",
+            col(out, cli_style::DIM),
+            col(out, cli_style::CYAN), col(out, cli_style::DIM), clitext::PAGE_COUNT,
+            col(out, cli_style::CYAN), col(out, cli_style::DIM),
+            col(out, cli_style::RESET));
+}
+
+// 参数错误时的统一用法提示（文案来自 clitext，避免各处硬编码）
+static void printUsageError(const char* cmd) {
+    std::string usage = clitext::usageOf(cmd);
+    fprintf(stderr, "%s用法:%s %s\n",
+            col(stderr, cli_style::YELLOW), col(stderr, cli_style::RESET), usage.c_str());
+}
+
+// 打印某命令的完整详情
+static int printHelpDetail(const std::string& name) {
+    const clitext::Item* it = clitext::find(name);
+    if (!it) {
+        fprintf(stderr, "%s错误:%s 未知命令 '%s'（用 xen help 查看命令列表）\n",
+                col(stderr, cli_style::RED), col(stderr, cli_style::RESET), name.c_str());
+        return 2;
+    }
+    fprintf(stdout, "%s\n", it->detail);
+    fprintf(stdout, "\n%s提示:%s xen help -p <n> 可查看其它命令列表。\n",
+            col(stdout, cli_style::DIM), col(stdout, cli_style::RESET));
+    return 0;
+}
+
+// xen help [ -p <n> | <命令> ]
+static int cmdHelp(int argc, char** argv) {
+    FILE* out = stdout;
+    if (argc < 3) { printHelpPage(out, 1); return 0; }
+    std::string a = argv[2];
+    if (a == "-p" || a == "--page") {
+        if (argc < 4) { printHelpPage(out, 1); return 0; }
+        int n = atoi(argv[3]);
+        printHelpPage(out, n);
+        return 0;
+    }
+    return printHelpDetail(a);
+}
+
+}  // namespace
 
 static std::string readFileOrDie(const std::string& path) {
     FILE* f = fopen(path.c_str(), "rb");
@@ -530,7 +572,7 @@ static int cmdInit(int argc, char** argv) {
         else if (name.empty()) name = a;
     }
     if (name.empty()) {
-        fprintf(stderr, "用法: xen init <name> [--module|--mod]\n");
+        printUsageError("init");
         return 2;
     }
     std::string root = name;
@@ -610,6 +652,9 @@ static int cmdPack(int argc, char** argv) {
         if (a == "-o" && i + 1 < argc) { outPath = argv[++i]; continue; }
         if (a == "--no-opt") { noOpt = true; continue; }
         if (a == "--targets" && i + 1 < argc) { targetsArg = argv[++i]; continue; }
+        // pack 本身就是就地打包成 .xe，不涉及安装目录；--local 作为兼容开关接受但不改变行为，
+        // 避免被误当作路径参数（help 中把它列为通用选项）。
+        if (a == "--local") continue;
         if (!sawPath) { dir = a; sawPath = true; }
     }
     // 解析 --targets：x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic
@@ -775,6 +820,7 @@ static int cmdPack(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------- install
+static std::string xenRegistryBase();      // 前置声明：registry API 地址（优先 XEN_REGISTRY_URL）
 static int cmdAdd(int argc, char** argv);  // 前置声明：installProjectDeps 复用其下载/落地流程
 static void xgitRecord(const std::string& op, const std::string& scope, const std::string& name,
                        const std::string& ver, const std::string& sourceHash);  // 前置声明
@@ -998,13 +1044,12 @@ static int cmdAdd(int argc, char** argv) {
     if (at != std::string::npos) { ver = s.substr(at + 1); s = s.substr(0, at); }
     auto slash = s.find('/');
     if (s.empty() || slash == std::string::npos || slash == 0 || slash + 1 >= s.size()) {
-        fprintf(stderr, "用法: xen add @scope/name[@version] [--local]\n");
+        printUsageError("add");
         return 2;
     }
     std::string scope = s.substr(0, slash), name = s.substr(slash + 1);
 
-    std::string base = getenv("XEN_REGISTRY") ? getenv("XEN_REGISTRY") : "https://api.rtcnnavext.de5.net";
-    while (!base.empty() && base.back() == '/') base.pop_back();
+    std::string base = xenRegistryBase();
 
     std::string tplS = tmpDir() + "/xen_add_XXXXXX";
     std::vector<char> tplBuf(tplS.begin(), tplS.end());
@@ -1182,7 +1227,7 @@ static std::string xenErrMsg(const std::string& body) {
 
 // xen search <kw>
 static int cmdSearch(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "用法: xen search <关键词>\n"); return 2; }
+    if (argc < 3) { printUsageError("search"); return 2; }
     std::string kw;
     for (int i = 2; i < argc; i++) { if (!kw.empty()) kw += ' '; kw += argv[i]; }
     std::string tpl = tmpDir() + "/xen_search_XXXXXX";
@@ -1208,10 +1253,10 @@ static int cmdSearch(int argc, char** argv) {
 
 // xen info @scope/name [@ver]
 static int cmdInfo(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "用法: xen info @scope/name [@version]\n"); return 2; }
+    if (argc < 3) { printUsageError("info"); return 2; }
     std::string scope, name, ver;
     if (!xenParseSpec(argv[2], scope, name, ver)) {
-        fprintf(stderr, "用法: xen info @scope/name [@version]\n"); return 2;
+        printUsageError("info"); return 2;
     }
     for (int i = 3; i < argc; i++) if (ver.empty()) ver = argv[i];
     std::string tpl = tmpDir() + "/xen_info_XXXXXX";
@@ -1248,10 +1293,10 @@ static int cmdInfo(int argc, char** argv) {
 
 // xen unpublish @scope/name[@ver]
 static int cmdUnpublish(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "用法: xen unpublish @scope/name[@version]\n"); return 2; }
+    if (argc < 3) { printUsageError("unpublish"); return 2; }
     std::string scope, name, ver;
     if (!xenParseSpec(argv[2], scope, name, ver)) {
-        fprintf(stderr, "用法: xen unpublish @scope/name[@version]\n"); return 2;
+        printUsageError("unpublish"); return 2;
     }
     for (int i = 3; i < argc; i++) if (ver.empty()) ver = argv[i];
     const char* tok = getenv("XEN_REGISTRY_TOKEN");
@@ -1614,7 +1659,7 @@ static void saveCmdsJson(const nlohmann::json& j) {
 
 static int cmdCmd(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "用法: xen cmd list | register <name> <so> | remove <name>\n");
+        printUsageError("cmd");
         return 2;
     }
     std::string sub = argv[2];
@@ -1658,7 +1703,7 @@ static int cmdCmd(int argc, char** argv) {
         printf("已移除全局指令 %s\n", name.c_str());
         return 0;
     }
-    fprintf(stderr, "用法: xen cmd list | register <name> <so> | remove <name>\n");
+    printUsageError("cmd");
     return 2;
 }
 
@@ -1867,7 +1912,7 @@ int main(int argc, char** argv) {
     }
 
     if (argc < 2) {
-        fprintf(stderr, "用法: xen <command> [参数...]（运行 xen help 查看完整用法）\n");
+        printHelpPage(stdout, 1);
         return 2;
     }
     std::string cmd = argv[1];
@@ -1886,8 +1931,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "help" || cmd == "--help" || cmd == "-h") {
-        fputs(USAGE, stdout);
-        return 0;
+        return cmdHelp(argc, argv);
     }
 
     if (cmd == "run") return cmdRun(argc, argv);
@@ -1912,6 +1956,8 @@ int main(int argc, char** argv) {
         if (rc >= 0) return rc;
     }
 
-    fprintf(stderr, "未知命令: %s（运行 xen help 查看可用命令）\n", cmd.c_str());
+    fprintf(stderr, "%s未知命令:%s %s（运行 %sxen help%s 查看可用命令）\n",
+            col(stderr, cli_style::RED), col(stderr, cli_style::RESET), cmd.c_str(),
+            col(stderr, cli_style::CYAN), col(stderr, cli_style::RESET));
     return 2;
 }
