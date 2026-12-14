@@ -6,7 +6,7 @@
 xen <command> [options] [arguments]
 ```
 
-不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页，`xen help <命令>` 查看某个命令的完整用法（如 `xen help run`）。帮助文案内置于 `src/cli_text.h`，颜色规则见 `src/cli_style.h`（非 TTY 或 `NO_COLOR` 时自动关闭）。
+不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页，`xen help <命令>` 查看某个命令的完整用法（如 `xen help run`）。帮助文案内置于 `src/cli_text.h`，颜色规则见 `src/cli_style.h`：错误/编译错误为红色、警告黄色、提示青色、进度暗色、成功绿勾，运行时错误的异常名/行号/插入符也着色；非 TTY 或设置 `NO_COLOR` / `TERM=dumb` 时自动关闭颜色（无颜色下输出与旧版逐字节一致，不影响脚本解析）。错误提示的用法串同样来自数据表，不硬编码。
 
 ## 命令总览
 

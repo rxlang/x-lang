@@ -37,7 +37,7 @@ static void printRuntimeError(VM& vm, const char* kind, const std::string& msg);
 static std::vector<uint8_t> readBinaryFile(const std::string& path) {
     std::vector<uint8_t> data;
     if (!pkgReadFile(path, data)) {
-        fprintf(stderr, "错误: 无法读取 '%s'\n", path.c_str());
+        cli_style::err("无法读取 '%s'\n", path.c_str());
         exit(1);
     }
     return data;
@@ -127,7 +127,7 @@ static int cmdHelp(int argc, char** argv) {
 static std::string readFileOrDie(const std::string& path) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) {
-        fprintf(stderr, "错误: 无法打开文件 '%s'\n", path.c_str());
+        cli_style::err("无法打开文件 '%s'\n", path.c_str());
         exit(1);
     }
     std::string s;
@@ -159,7 +159,7 @@ static std::string readSelf() {
     std::string path = "/proc/self/exe";
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) {
-        fprintf(stderr, "错误: 无法读取自身可执行文件\n");
+        cli_style::err("无法读取自身可执行文件\n");
         exit(1);
     }
     std::string s;
@@ -223,14 +223,17 @@ static void printSourceLine(const std::string& filename, int targetLine, int tar
     }
     std::string num = std::to_string(targetLine);
     std::string pad(num.size(), ' ');
-    fprintf(stderr, "  %s | %s\n", num.c_str(), line.c_str());
+    fprintf(stderr, "  %s%s%s | %s\n",
+            col(stderr, cli_style::CYAN), num.c_str(), col(stderr, cli_style::RESET),
+            line.c_str());
     if (!caret) return;
-    int col = exact ? targetCol : (int)line.size() + 1;
-    if (col > 0) {
+    int caretCol = exact ? targetCol : (int)line.size() + 1;
+    if (caretCol > 0) {
         std::string sp;
-        for (int i = 0; i < col - 1 && i < (int)line.size(); i++)
+        for (int i = 0; i < caretCol - 1 && i < (int)line.size(); i++)
             sp += (line[i] == '\t' ? '\t' : ' ');
-        fprintf(stderr, "  %s | %s^\n", pad.c_str(), sp.c_str());
+        fprintf(stderr, "  %s | %s%s^%s\n", pad.c_str(), sp.c_str(),
+                col(stderr, cli_style::RED), col(stderr, cli_style::RESET));
     }
 }
 
@@ -240,9 +243,11 @@ static void printSourceContext(const lax::XError& e) {
 
 static void printRuntimeError(VM& vm, const char* kind, const std::string& msg) {
     std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
-    fprintf(stderr, "%s: %s\n", kind, msg.c_str());
+    fprintf(stderr, "%s%s%s: %s\n",
+            col(stderr, cli_style::RED), kind, col(stderr, cli_style::RESET), msg.c_str());
     printSourceLine(vm.lastErrorFile, vm.lastErrorLine, 0, false);
-    if (!bt.empty()) fprintf(stderr, "回溯 (最近调用在上):\n%s", bt.c_str());
+    if (!bt.empty()) fprintf(stderr, "%s回溯 (最近调用在上):%s\n%s",
+            col(stderr, cli_style::DIM), col(stderr, cli_style::RESET), bt.c_str());
 }
 
 // ---------------------------------------------------------------- 编译 + _x_ 缓存
@@ -309,7 +314,7 @@ static void compileOrDie(const std::string& file, bool noOpt, bool exportMode, I
     try {
         out = compileWithCache(file, noOpt, exportMode);
     } catch (XError& e) {
-        fprintf(stderr, "编译错误: %s\n", e.what());
+        cli_style::cerr("%s\n", e.what());
         printSourceContext(e);
         if (!e.via.empty())
             fprintf(stderr, "  （该文件由 %s 导入）\n", e.via.c_str());
@@ -354,7 +359,8 @@ static int cmdRun(int argc, char** argv) {
         PkgManifest m;
         std::string err;
         if (!pkgLoadManifest(projDir, m, &err)) {
-            fprintf(stderr, "错误: %s\n用法: xen run <file.x> [参数...]\n", err.c_str());
+            cli_style::err("%s\n", err.c_str());
+            printUsageError("run");
             return 2;
         }
         file = (projDir == "." ? m.entry : projDir + "/" + m.entry);
@@ -379,7 +385,7 @@ static int cmdRun(int argc, char** argv) {
 
 // ---------------------------------------------------------------- ast
 static int cmdAst(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "错误: 缺少文件参数\n"); return 2; }
+    if (argc < 3) { cli_style::err("缺少文件参数\n"); return 2; }
     std::string file;
     bool disasm = false;
     for (int i = 2; i < argc; i++) {
@@ -403,7 +409,7 @@ static int cmdAst(int argc, char** argv) {
             printf("%s\n", mod->dump().c_str());
         }
     } catch (XError& e) {
-        fprintf(stderr, "错误: %s\n", e.what());
+        cli_style::err("%s\n", e.what());
         return 1;
     }
     return 0;
@@ -415,7 +421,7 @@ static int spliceBuild(const IRProgram& prog, const std::string& outPath) {
     auto irBytes = serializeIR(prog);
     std::string self = readSelf();
     FILE* f = fopen(outPath.c_str(), "wb");
-    if (!f) { fprintf(stderr, "错误: 无法写入 '%s'\n", outPath.c_str()); return 1; }
+    if (!f) { cli_style::err("无法写入 '%s'\n", outPath.c_str()); return 1; }
     fwrite(self.data(), 1, self.size(), f);
     fwrite(irBytes.data(), 1, irBytes.size(), f);
     fwrite("LAXTRAIL", 1, 8, f);
@@ -423,7 +429,7 @@ static int spliceBuild(const IRProgram& prog, const std::string& outPath) {
     fwrite(&irSize, 8, 1, f);
     fclose(f);
     chmod(outPath.c_str(), 0755);
-    printf("已构建 %s（IR %zu 字节，函数 %zu，常量 %zu）\n",
+    cli_style::ok("已构建 %s（IR %zu 字节，函数 %zu，常量 %zu）\n",
            outPath.c_str(), irBytes.size(), prog.funcs.size(), prog.consts.size());
     return 0;
 }
@@ -451,19 +457,19 @@ static int cmdBuild(int argc, char** argv) {
     std::string dir = ".";
     if (file.empty() || file == "." || file == "./") {
         projectMode = pkgLoadManifest(dir, m, &err);
-        if (!projectMode) { fprintf(stderr, "错误: 缺少文件参数\n用法: xen build <file.x|目录>\n"); return 2; }
+        if (!projectMode) { cli_style::err("缺少文件参数\n"); printUsageError("build"); return 2; }
         file = m.entry;
     } else if (file == "x.json" || file == "x.mod.json") {
         projectMode = true;
         dir = ".";
-        if (!pkgLoadManifest(dir, m, &err)) { fprintf(stderr, "错误: %s\n", err.c_str()); return 1; }
+        if (!pkgLoadManifest(dir, m, &err)) { cli_style::err("%s\n", err.c_str()); return 1; }
         file = m.entry;
     } else {
         struct stat st;
         if (stat(file.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
             dir = file;
             projectMode = pkgLoadManifest(dir, m, &err);
-            if (!projectMode) { fprintf(stderr, "错误: %s\n", err.c_str()); return 1; }
+            if (!projectMode) { cli_style::err("%s\n", err.c_str()); return 1; }
             file = dir + "/" + m.entry;
         }
     }
@@ -491,7 +497,7 @@ static int cmdBuild(int argc, char** argv) {
         for (auto& [dep, _ver] : m.deps) {
             std::vector<uint8_t> irBytes;
             if (!pkgFindInstalledExport(dep, irBytes)) {
-                fprintf(stderr, "错误: 缺少依赖 '%s'（用 xen install %s.xe 安装）\n",
+                cli_style::err("缺少依赖 '%s'（用 xen install %s.xe 安装）\n",
                         dep.c_str(), dep.c_str());
                 return 1;
             }
@@ -501,7 +507,7 @@ static int cmdBuild(int argc, char** argv) {
 
     for (auto& es : extSrcs) {
         std::string soPath = tmpDir() + "/xen_build_ext_XXXXXX.so";
-        if (mkstemps(&soPath[0], 3) < 0) { fprintf(stderr, "错误: 临时文件创建失败\n"); return 1; }
+        if (mkstemps(&soPath[0], 3) < 0) { cli_style::err("临时文件创建失败\n"); return 1; }
         std::string cerr;
         if (!pkgCompileCxx(es, soPath, &cerr)) {
             fprintf(stderr, "%s\n", cerr.c_str());
@@ -517,13 +523,13 @@ static int cmdBuild(int argc, char** argv) {
 static bool writeNewFile(const std::string& path, const std::string& content) {
     struct stat st;
     if (stat(path.c_str(), &st) == 0) {
-        fprintf(stderr, "错误: '%s' 已存在\n", path.c_str());
+        cli_style::err("'%s' 已存在\n", path.c_str());
         return false;
     }
     pkgMkdirs(path.substr(0, path.find_last_of('/')));
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) {
-        fprintf(stderr, "错误: 无法写入 '%s'\n", path.c_str());
+        cli_style::err("无法写入 '%s'\n", path.c_str());
         return false;
     }
     fwrite(content.data(), 1, content.size(), f);
@@ -620,7 +626,7 @@ static int cmdInit(int argc, char** argv) {
                            "print(\"hello from " + name + "\")\n");
     }
     if (!ok) return 1;
-    printf("已创建%s %s/\n", asModule ? "模块" : "项目", root.c_str());
+    cli_style::ok("已创建%s %s/\n", asModule ? "模块" : "项目", root.c_str());
     if (asModule)
         printf("  x.mod.json\n  x.lock.json\n  src/main.x + src/export.x + .c++/\n"
                "  .github/workflows/publish.yml (push tag v<ver> 自动发布)\n");
@@ -666,12 +672,12 @@ static int cmdPack(int argc, char** argv) {
             bool ok = false;
             uint8_t a = pkgArchFromName(t, &ok);
             if (!ok || a == XE_ARCH_ANY) {
-                fprintf(stderr, "错误: 未知目标 '%s'（可选 x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic）\n", t.c_str());
+                cli_style::err("未知目标 '%s'（可选 x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic）\n", t.c_str());
                 return 2;
             }
             targetArches.push_back(a);
         }
-        if (targetArches.empty()) { fprintf(stderr, "错误: --targets 列表为空\n"); return 2; }
+        if (targetArches.empty()) { cli_style::err("--targets 列表为空\n"); return 2; }
         // 去重
         std::sort(targetArches.begin(), targetArches.end());
         targetArches.erase(std::unique(targetArches.begin(), targetArches.end()), targetArches.end());
@@ -679,11 +685,11 @@ static int cmdPack(int argc, char** argv) {
     PkgManifest m;
     std::string err;
     if (!pkgLoadManifest(dir, m, &err)) {
-        fprintf(stderr, "错误: %s\n", err.c_str());
+        cli_style::err("%s\n", err.c_str());
         return 1;
     }
     if (!m.isModule) {
-        fprintf(stderr, "错误: %s 不是模块包（需要 x.mod.json；xen init <名> --module 创建）\n",
+        cli_style::err("%s 不是模块包（需要 x.mod.json；xen init <名> --module 创建）\n",
                 dir.c_str());
         return 1;
     }
@@ -788,15 +794,15 @@ static int cmdPack(int argc, char** argv) {
                 if (pkgReadFile(dir + "/.c++/" + cn + ".so", flat)) { addSo(a, cn, std::move(flat)); continue; }
             }
             if (!haveSrc) {
-                fprintf(stderr, "错误: 目标 %s 缺预编译 .so，且 .c++/%s.cpp 不存在\n",
+                cli_style::err("目标 %s 缺预编译 .so，且 .c++/%s.cpp 不存在\n",
                         pkgArchName(a), cn.c_str());
                 return 1;
             }
             std::string tmpSo = tmpDir() + "/xen_pack_XXXXXX.so";
-            if (mkstemps(&tmpSo[0], 3) < 0) { fprintf(stderr, "错误: 临时文件创建失败\n"); return 1; }
+            if (mkstemps(&tmpSo[0], 3) < 0) { cli_style::err("临时文件创建失败\n"); return 1; }
             std::string cerr;
             if (!pkgCompileCxx(srcPath, tmpSo, &cerr, a)) {
-                fprintf(stderr, "错误: 交叉编译 %s 失败: %s\n", pkgArchName(a), cerr.c_str());
+                cli_style::err("交叉编译 %s 失败: %s\n", pkgArchName(a), cerr.c_str());
                 unlink(tmpSo.c_str());
                 return 1;
             }
@@ -810,10 +816,10 @@ static int cmdPack(int argc, char** argv) {
     auto blob = xeWrite(pkg);
     if (outPath.empty()) outPath = m.name + ".xe";
     if (!pkgWriteFile(outPath, blob.data(), blob.size())) {
-        fprintf(stderr, "错误: 无法写入 '%s'\n", outPath.c_str());
+        cli_style::err("无法写入 '%s'\n", outPath.c_str());
         return 1;
     }
-    printf("已打包 %s（%zu 字节，文件 %zu，integrity sha256-%s）\n",
+    cli_style::ok("已打包 %s（%zu 字节，文件 %zu，integrity sha256-%s）\n",
            outPath.c_str(), blob.size(), pkg.files.size(),
            pkgSha256Hex(std::string(blob.begin(), blob.end())).c_str());
     return 0;
@@ -831,7 +837,7 @@ static int installProjectDeps(bool local) {
     PkgManifest m;
     std::string perr;
     if (!pkgLoadManifest(".", m, &perr)) {
-        fprintf(stderr, "错误: %s\n", perr.c_str()); return 1;
+        cli_style::err("%s\n", perr.c_str()); return 1;
     }
     if (m.deps.empty()) {
         printf("项目清单没有依赖（x.json 的 deps/dependencies 为空）\n");
@@ -876,13 +882,13 @@ static int cmdInstall(int argc, char** argv) {
     }
     std::vector<uint8_t> blob;
     if (!pkgReadFile(xePath, blob)) {
-        fprintf(stderr, "错误: 无法读取 '%s'\n", xePath.c_str());
+        cli_style::err("无法读取 '%s'\n", xePath.c_str());
         return 1;
     }
     XePkg pkg;
     std::string err;
     if (!xeRead(blob, pkg, &err)) {
-        fprintf(stderr, "错误: %s\n", err.c_str());
+        cli_style::err("%s\n", err.c_str());
         return 1;
     }
     // 解析元信息
@@ -895,12 +901,12 @@ static int cmdInstall(int argc, char** argv) {
             if (j.contains("cxx") && j["cxx"].is_array())
                 for (auto& c : j["cxx"]) if (c.is_string()) cxxList += c.get<std::string>() + " ";
         } catch (...) {
-            fprintf(stderr, "错误: .xe 元信息不是有效 JSON\n");
+            cli_style::err(".xe 元信息不是有效 JSON\n");
             return 1;
         }
     }
     if (name.empty()) {
-        fprintf(stderr, "错误: .xe 元信息缺少 name\n");
+        cli_style::err(".xe 元信息缺少 name\n");
         return 1;
     }
     // C++ 扩展：只取当前平台；包里有扩展但没有当前平台产物时报错
@@ -912,7 +918,7 @@ static int cmdInstall(int argc, char** argv) {
         if (f.arch == pkgCurrentArch() || f.arch == XE_ARCH_ANY) soFiles.push_back(&f);
     }
     if (hasAnySo && soFiles.empty()) {
-        fprintf(stderr, "错误: 包 '%s' 含 C++ 扩展，但没有当前平台(%s)的产物\n",
+        cli_style::err("包 '%s' 含 C++ 扩展，但没有当前平台(%s)的产物\n",
                 name.c_str(), pkgArchName(pkgCurrentArch()));
         return 1;
     }
@@ -921,7 +927,7 @@ static int cmdInstall(int argc, char** argv) {
     std::string rmCmd = "rm -rf '" + dest + "'";
     if (system(rmCmd.c_str()) != 0) { /* 尽力而为 */ }
     if (!pkgMkdirs(dest)) {
-        fprintf(stderr, "错误: 无法创建 %s\n", dest.c_str());
+        cli_style::err("无法创建 %s\n", dest.c_str());
         return 1;
     }
     // meta.json
@@ -947,7 +953,7 @@ static int cmdInstall(int argc, char** argv) {
         pkgUpdateLockEntry(".", name, version,
                            "sha256-" + pkgSha256Hex(std::string(blob.begin(), blob.end())));
     }
-    printf("已安装 %s %s → %s\n", name.c_str(), version.c_str(), dest.c_str());
+    cli_style::ok("已安装 %s %s → %s\n", name.c_str(), version.c_str(), dest.c_str());
     printf("全局可用：%s 项目里 import %s 即可\n", local ? "本" : "", name.c_str());
     // .xgit：从 .xe 元信息里尽量取 source_hash（发布时写入），无则留空
     {
@@ -1054,33 +1060,33 @@ static int cmdAdd(int argc, char** argv) {
     std::string tplS = tmpDir() + "/xen_add_XXXXXX";
     std::vector<char> tplBuf(tplS.begin(), tplS.end());
     tplBuf.push_back('\0');
-    if (!mkdtemp(tplBuf.data())) { fprintf(stderr, "错误: 无法创建临时目录（TMPDIR=%s）\n", tmpDir().c_str()); return 1; }
+    if (!mkdtemp(tplBuf.data())) { cli_style::err("无法创建临时目录（TMPDIR=%s）\n", tmpDir().c_str()); return 1; }
     std::string tmp = tplBuf.data();
 
     // 未指定版本 → 取 latest
     if (ver.empty()) {
         std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 60 -o '" + tmp + "/meta' '" +
                           base + "/v1/pkgs/" + scope + "/" + name + "' 2>/dev/null";
-        if (system(cmd.c_str()) != 0) { fprintf(stderr, "错误: 查询包信息失败\n"); return 1; }
+        if (system(cmd.c_str()) != 0) { cli_style::err("查询包信息失败\n"); return 1; }
         try {
             auto j = nlohmann::json::parse(readSmallFile(tmp + "/meta"));
             auto vs = j.value("versions", nlohmann::json::array());
-            if (vs.empty()) { fprintf(stderr, "错误: 包没有任何版本\n"); return 1; }
+            if (vs.empty()) { cli_style::err("包没有任何版本\n"); return 1; }
             ver = vs.back().get<std::string>();
-        } catch (...) { fprintf(stderr, "错误: 包信息解析失败\n"); return 1; }
+        } catch (...) { cli_style::err("包信息解析失败\n"); return 1; }
     }
 
     // 取版本详情（urls / sha256 / size）
     {
         std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 60 -o '" + tmp + "/ver' '" +
                           base + "/v1/pkgs/" + scope + "/" + name + "/" + ver + "' 2>/dev/null";
-        if (system(cmd.c_str()) != 0) { fprintf(stderr, "错误: 查询版本 %s 失败\n", ver.c_str()); return 1; }
+        if (system(cmd.c_str()) != 0) { cli_style::err("查询版本 %s 失败\n", ver.c_str()); return 1; }
     }
     nlohmann::json vj;
     try { vj = nlohmann::json::parse(readSmallFile(tmp + "/ver")); }
-    catch (...) { fprintf(stderr, "错误: 版本信息解析失败\n"); return 1; }
+    catch (...) { cli_style::err("版本信息解析失败\n"); return 1; }
     if (vj.contains("error")) {
-        fprintf(stderr, "错误: %s\n", vj["error"].value("message", "registry 返回错误").c_str());
+        cli_style::err("%s\n", vj["error"].value("message", "registry 返回错误").c_str());
         return 1;
     }
     std::string sha = vj.value("sha256", "");
@@ -1088,7 +1094,7 @@ static int cmdAdd(int argc, char** argv) {
     std::string sourceHash = vj.value("source_hash", "");
     if (sourceHash.empty()) sourceHash = sha;
     auto urls = vj.value("urls", nlohmann::json::array());
-    if (sha.empty() || urls.empty()) { fprintf(stderr, "错误: 版本信息缺 sha256/urls\n"); return 1; }
+    if (sha.empty() || urls.empty()) { cli_style::err("版本信息缺 sha256/urls\n"); return 1; }
 
     // ① 本地源缓存：source_hash 与服务端一致 → 直接复用，跳过网络下载
     std::string cacheXe = srcCacheFile(scope, name, ver, sourceHash);
@@ -1099,7 +1105,7 @@ static int cmdAdd(int argc, char** argv) {
         if (pkgReadFile(cacheXe, cb)) {
             std::string actual = pkgSha256Hex(std::string(cb.begin(), cb.end()));
             if (actual == sha) {
-                fprintf(stderr, "命中本地源缓存 %s\n", cacheXe.c_str());
+                cli_style::note("命中本地源缓存 %s\n", cacheXe.c_str());
                 pkgWriteFile(xe, cb.data(), cb.size());
             } else fromCache = false;
         } else fromCache = false;
@@ -1126,12 +1132,12 @@ static int cmdAdd(int argc, char** argv) {
         }
         bool got = false;
         for (auto& url : candidates) {
-            fprintf(stderr, "下载 %s\n", url.c_str());
+            cli_style::note("下载 %s\n", url.c_str());
             std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + xe + "' '" + url + "' 2>/dev/null";
             if (system(cmd.c_str()) == 0 && access(xe.c_str(), R_OK) == 0) { got = true; break; }
             unlink(xe.c_str());
         }
-        if (!got) { fprintf(stderr, "错误: 所有下载源均失败\n"); return 1; }
+        if (!got) { cli_style::err("所有下载源均失败\n"); return 1; }
     }
 
     // 校验 sha256
@@ -1140,10 +1146,10 @@ static int cmdAdd(int argc, char** argv) {
         pkgReadFile(xe, b);
         std::string actual = pkgSha256Hex(std::string(b.begin(), b.end()));
         if (actual != sha) {
-            fprintf(stderr, "错误: sha256 校验失败（期望 %s，实际 %s）\n", sha.substr(0, 16).c_str(), actual.substr(0, 16).c_str());
+            cli_style::err("sha256 校验失败（期望 %s，实际 %s）\n", sha.substr(0, 16).c_str(), actual.substr(0, 16).c_str());
             return 1;
         }
-        fprintf(stderr, "sha256 校验通过 %s\n", actual.substr(0, 16).c_str());
+        cli_style::note("sha256 校验通过 %s\n", actual.substr(0, 16).c_str());
         if (!fromCache) {
             std::vector<uint8_t> cb;
             if (pkgReadFile(xe, cb)) sourceCacheStore(cacheXe, sourceHash, sha, cb);
@@ -1232,13 +1238,13 @@ static int cmdSearch(int argc, char** argv) {
     for (int i = 2; i < argc; i++) { if (!kw.empty()) kw += ' '; kw += argv[i]; }
     std::string tpl = tmpDir() + "/xen_search_XXXXXX";
     std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
-    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    if (!mkdtemp(buf.data())) { cli_style::err("无法创建临时目录\n"); return 1; }
     std::string file = std::string(buf.data()) + "/r";
     std::string url = xenRegistryBase() + "/v1/search?q=" + urlEncode(kw) + "&limit=50";
-    if (!xenHttpGet(url, file)) { fprintf(stderr, "错误: 搜索失败（检查网络或 XEN_REGISTRY_URL）\n"); return 1; }
+    if (!xenHttpGet(url, file)) { cli_style::err("搜索失败（检查网络或 XEN_REGISTRY_URL）\n"); return 1; }
     nlohmann::json j;
     try { j = nlohmann::json::parse(readSmallFile(file)); }
-    catch (...) { fprintf(stderr, "错误: 搜索结果解析失败\n"); return 1; }
+    catch (...) { cli_style::err("搜索结果解析失败\n"); return 1; }
     auto items = j.value("items", nlohmann::json::array());
     if (items.empty()) { printf("没有找到匹配 \"%s\" 的包\n", kw.c_str()); return 0; }
     printf("找到 %d 个包（关键词: %s）:\n", j.value("total", (int)items.size()), kw.c_str());
@@ -1261,14 +1267,14 @@ static int cmdInfo(int argc, char** argv) {
     for (int i = 3; i < argc; i++) if (ver.empty()) ver = argv[i];
     std::string tpl = tmpDir() + "/xen_info_XXXXXX";
     std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
-    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    if (!mkdtemp(buf.data())) { cli_style::err("无法创建临时目录\n"); return 1; }
     std::string file = std::string(buf.data()) + "/r";
     std::string url = xenRegistryBase() + "/v1/pkgs/" + scope + "/" + name + (ver.empty() ? "" : "/" + ver);
-    if (!xenHttpGet(url, file)) { fprintf(stderr, "错误: 查询失败（包不存在或网络错误）\n"); return 1; }
+    if (!xenHttpGet(url, file)) { cli_style::err("查询失败（包不存在或网络错误）\n"); return 1; }
     nlohmann::json j;
     try { j = nlohmann::json::parse(readSmallFile(file)); }
-    catch (...) { fprintf(stderr, "错误: 结果解析失败\n"); return 1; }
-    if (j.contains("error")) { fprintf(stderr, "错误: %s\n", xenErrMsg(j.dump()).c_str()); return 1; }
+    catch (...) { cli_style::err("结果解析失败\n"); return 1; }
+    if (j.contains("error")) { cli_style::err("%s\n", xenErrMsg(j.dump()).c_str()); return 1; }
     printf("@%s/%s\n", scope.c_str(), name.c_str());
     if (ver.empty()) {
         printf("  描述:     %s\n", j.value("description", "").c_str());
@@ -1300,20 +1306,20 @@ static int cmdUnpublish(int argc, char** argv) {
     }
     for (int i = 3; i < argc; i++) if (ver.empty()) ver = argv[i];
     const char* tok = getenv("XEN_REGISTRY_TOKEN");
-    if (!tok || !*tok) { fprintf(stderr, "错误: 未设置 XEN_REGISTRY_TOKEN（在 Web UI 创建 token）\n"); return 1; }
+    if (!tok || !*tok) { cli_style::err("未设置 XEN_REGISTRY_TOKEN（在 Web UI 创建 token）\n"); return 1; }
     std::string target = "@" + scope + "/" + name + (ver.empty() ? "（整包）" : "@" + ver);
     fprintf(stderr, "确认从 registry 删除 %s？此操作写 24h 墓碑且不可立即重发。[y/N] ", target.c_str());
     char ans[16] = {0};
     if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("已取消\n"); return 0; }
     std::string tpl = tmpDir() + "/xen_unpub_XXXXXX";
     std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
-    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    if (!mkdtemp(buf.data())) { cli_style::err("无法创建临时目录\n"); return 1; }
     std::string file = std::string(buf.data()) + "/r";
     std::string url = xenRegistryBase() + "/v1/pkgs/" + scope + "/" + name + (ver.empty() ? "" : "/" + ver);
     std::string body;
     xenHttpAuth("DELETE", url, tok, file, &body);
-    if (body.find("\"ok\"") != std::string::npos) { printf("已删除 %s\n", target.c_str()); return 0; }
-    fprintf(stderr, "错误: %s\n", xenErrMsg(body).c_str());
+    if (body.find("\"ok\"") != std::string::npos) { cli_style::ok("已删除 %s\n", target.c_str()); return 0; }
+    cli_style::err("%s\n", xenErrMsg(body).c_str());
     return 1;
 }
 
@@ -1454,13 +1460,13 @@ static int cmdPublish(int argc, char** argv) {
         else if (a == "--xe" && i + 1 < argc) xePath = argv[++i];
         else if (!a.empty() && a[0] != '-') dir = a;
     }
-    if (force && republish) { fprintf(stderr, "错误: --force 与 --republish 互斥\n"); return 2; }
-    if (ci && local) { fprintf(stderr, "错误: --ci 与 --local 互斥\n"); return 2; }
+    if (force && republish) { cli_style::err("--force 与 --republish 互斥\n"); return 2; }
+    if (ci && local) { cli_style::err("--ci 与 --local 互斥\n"); return 2; }
 
     PkgManifest m;
     std::string err;
-    if (!pkgLoadManifest(dir, m, &err)) { fprintf(stderr, "错误: %s\n", err.c_str()); return 1; }
-    if (!m.isModule) { fprintf(stderr, "错误: 发布需要模块包（x.mod.json）\n"); return 1; }
+    if (!pkgLoadManifest(dir, m, &err)) { cli_style::err("%s\n", err.c_str()); return 1; }
+    if (!m.isModule) { cli_style::err("发布需要模块包（x.mod.json）\n"); return 1; }
 
     std::string description, license, repository;
     std::vector<std::string> tags, targets, categories;
@@ -1514,7 +1520,7 @@ static int cmdPublish(int argc, char** argv) {
             if (rn && *rn) { ciTag = rn; if (!ciTag.empty() && ciTag[0] == 'v') ciTag.erase(ciTag.begin()); }
         }
         if (!ciTag.empty() && ciTag != m.version) {
-            fprintf(stderr, "错误: tag 版本 %s 与清单版本 %s 不一致\n", ciTag.c_str(), m.version.c_str());
+            cli_style::err("tag 版本 %s 与清单版本 %s 不一致\n", ciTag.c_str(), m.version.c_str());
             return 2;
         }
         if (!ciTag.empty()) {
@@ -1524,13 +1530,13 @@ static int cmdPublish(int argc, char** argv) {
 
     if (targets.empty()) targets.push_back("github");
     for (auto& t : targets) if (t != "github" && t != "gitee") {
-        fprintf(stderr, "错误: 未知发布目标 '%s'（可选 github/gitee）\n", t.c_str()); return 2;
+        cli_style::err("未知发布目标 '%s'（可选 github/gitee）\n", t.c_str()); return 2;
     }
 
     std::string owner, repo;
     if (!repository.empty()) parseRepoUrl(repository, owner, repo);
     if (repoFull.empty() && !owner.empty()) repoFull = owner + "/" + repo;
-    if (repoFull.empty()) { fprintf(stderr, "错误: 无法从 repository / GITHUB_REPOSITORY 推断 repo，请用 --repo owner/name\n"); return 2; }
+    if (repoFull.empty()) { cli_style::err("无法从 repository / GITHUB_REPOSITORY 推断 repo，请用 --repo owner/name\n"); return 2; }
     if (!scopeFromCli) {
         // CI 下优先 GITHUB_REPOSITORY 的 owner，其次清单 repository，最后 repoFull
         const char* gr = getenv("GITHUB_REPOSITORY");
@@ -1539,14 +1545,14 @@ static int cmdPublish(int argc, char** argv) {
         if (!src.empty() && parseRepoUrl(src, o, r)) scope = o;
     }
     if (scope.empty()) scope = repoFull.substr(0, repoFull.find('/'));
-    if (scope.empty()) { fprintf(stderr, "错误: 无法确定 scope，请用 --scope\n"); return 2; }
+    if (scope.empty()) { cli_style::err("无法确定 scope，请用 --scope\n"); return 2; }
 
     const char* xr = getenv("XEN_REGISTRY_TOKEN");
-    if (!xr || !*xr) { fprintf(stderr, "错误: 未设置 XEN_REGISTRY_TOKEN（Web UI 创建时绑定 scope=%s）\n", scope.c_str()); return 1; }
+    if (!xr || !*xr) { cli_style::err("未设置 XEN_REGISTRY_TOKEN（Web UI 创建时绑定 scope=%s）\n", scope.c_str()); return 1; }
 
     std::string tpl = tmpDir() + "/xen_pub_XXXXXX";
     std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
-    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    if (!mkdtemp(buf.data())) { cli_style::err("无法创建临时目录\n"); return 1; }
     std::string tmp = buf.data();
 
     std::string sha; long long sz = 0;
@@ -1556,14 +1562,14 @@ static int cmdPublish(int argc, char** argv) {
         // 第三方兜底：只提交元信息，从 url 下载算摘要
         std::string localXe = tmp + "/pkg.xe";
         if (!xenHttpGet(url, localXe, 120) || !fileShaSize(localXe, sha, sz)) {
-            fprintf(stderr, "错误: 无法从 --url 下载 .xe 计算摘要\n"); return 1;
+            cli_style::err("无法从 --url 下载 .xe 计算摘要\n"); return 1;
         }
         urls.push_back({{"platform", platformFromUrl(url)}, {"url", url}});
     } else if (force) {
         // force 只改非二进制字段：从库取现有 sha256/size/urls 回填
         std::string vf = tmp + "/v";
         if (!xenHttpGet(xenRegistryBase() + "/v1/pkgs/" + scope + "/" + m.name + "/" + m.version, vf)) {
-            fprintf(stderr, "错误: force 需先读取现有版本元信息\n"); return 1;
+            cli_style::err("force 需先读取现有版本元信息\n"); return 1;
         }
         auto vj = nlohmann::json::parse(readSmallFile(vf));
         sha = jget(vj, "sha256"); sz = vj.value("size", (long long)0);
@@ -1572,7 +1578,7 @@ static int cmdPublish(int argc, char** argv) {
         // 正常/republish：先校验各平台 token，再 pack，发 release
         for (auto& t : targets) {
             const char* tk = getenv(t == "github" ? "XEN_GITHUB_TOKEN" : "XEN_GITEE_TOKEN");
-            if (!tk || !*tk) { fprintf(stderr, "错误: %s 发布需要 XEN_%s_TOKEN\n", t.c_str(), t == "github" ? "GITHUB" : "GITEE"); return 1; }
+            if (!tk || !*tk) { cli_style::err("%s 发布需要 XEN_%s_TOKEN\n", t.c_str(), t == "github" ? "GITHUB" : "GITEE"); return 1; }
         }
         std::string xe = tmp + "/" + m.name + "-" + m.version + ".xe";
         // 优先复用 --xe 指定的已打包产物（CI 里先 pack --targets 生成多平台包）
@@ -1581,14 +1587,14 @@ static int cmdPublish(int argc, char** argv) {
         if (!srcXe.empty()) {
             std::vector<uint8_t> b;
             if (!pkgReadFile(srcXe, b) || !pkgWriteFile(xe, b.data(), b.size())) {
-                fprintf(stderr, "错误: 无法读取 --xe 产物 '%s'\n", srcXe.c_str()); return 1;
+                cli_style::err("无法读取 --xe 产物 '%s'\n", srcXe.c_str()); return 1;
             }
             printf("复用已打包产物 %s\n", srcXe.c_str());
         } else {
             char* av[] = { (char*)"xen", (char*)"pack", (char*)dir.c_str(), (char*)"-o", (char*)xe.c_str() };
-            if (cmdPack(5, av) != 0) { fprintf(stderr, "错误: 打包失败\n"); return 1; }
+            if (cmdPack(5, av) != 0) { cli_style::err("打包失败\n"); return 1; }
         }
-        if (!fileShaSize(xe, sha, sz)) { fprintf(stderr, "错误: 摘要计算失败\n"); return 1; }
+        if (!fileShaSize(xe, sha, sz)) { cli_style::err("摘要计算失败\n"); return 1; }
         std::string tag = "v" + m.version;
         for (auto& t : targets) {
             const char* tk = getenv(t == "github" ? "XEN_GITHUB_TOKEN" : "XEN_GITEE_TOKEN");
@@ -1597,12 +1603,12 @@ static int cmdPublish(int argc, char** argv) {
                 ? ghReleaseUpload(repoFull, tag, tk, xe, republish, tmp, u, e)
                 : giteeReleaseUpload(repoFull, tag, tk, xe, republish, tmp, u, e);
             if (!ok) {
-                fprintf(stderr, "错误: %s 发布失败: %s\n", t.c_str(), e.c_str());
-                if (republish) fprintf(stderr, "提示: release 可能已删除但 registry 未更新，请修复后重跑 --republish\n");
+                cli_style::err("%s 发布失败: %s\n", t.c_str(), e.c_str());
+                if (republish) cli_style::hint("release 可能已删除但 registry 未更新，请修复后重跑 --republish\n");
                 return 1;
             }
             urls.push_back({{"platform", t}, {"url", u}});
-            printf("已上传 %s: %s\n", t.c_str(), u.c_str());
+            cli_style::ok("已上传 %s: %s\n", t.c_str(), u.c_str());
         }
     }
 
@@ -1629,12 +1635,12 @@ static int cmdPublish(int argc, char** argv) {
     try {
         auto j = nlohmann::json::parse(resp);
         if (j.contains("version") || j.contains("url")) {
-            printf("已发布 @%s/%s@%s\n", scope.c_str(), m.name.c_str(), m.version.c_str());
+            cli_style::ok("已发布 @%s/%s@%s\n", scope.c_str(), m.name.c_str(), m.version.c_str());
             xgitRecord("publish", scope, m.name, m.version, "");
             return 0;
         }
-        fprintf(stderr, "错误: %s\n", xenErrMsg(resp).c_str());
-    } catch (...) { fprintf(stderr, "错误: 发布响应解析失败: %s\n", resp.substr(0, 160).c_str()); }
+        cli_style::err("%s\n", xenErrMsg(resp).c_str());
+    } catch (...) { cli_style::err("发布响应解析失败: %s\n", resp.substr(0, 160).c_str()); }
     return 1;
 }
 
@@ -1675,7 +1681,7 @@ static int cmdCmd(int argc, char** argv) {
     if (sub == "register" && argc >= 5) {
         std::string name = argv[3], so = argv[4];
         if (access(so.c_str(), R_OK) != 0) {
-            fprintf(stderr, "错误: 扩展 '%s' 不可读\n", so.c_str());
+            cli_style::err("扩展 '%s' 不可读\n", so.c_str());
             return 1;
         }
         // 复制到 ~/.x/cmds/ 以便全局使用
@@ -1687,20 +1693,20 @@ static int cmdCmd(int argc, char** argv) {
         pkgWriteFile(dest, bytes.data(), bytes.size());
         j[name] = {{"so", dest}, {"help", argc >= 6 ? argv[5] : ""}};
         saveCmdsJson(j);
-        printf("已注册全局指令 xen %s → %s\n", name.c_str(), dest.c_str());
+        cli_style::ok("已注册全局指令 xen %s → %s\n", name.c_str(), dest.c_str());
         return 0;
     }
     if (sub == "remove" && argc >= 4) {
         std::string name = argv[3];
         if (!j.contains(name)) {
-            fprintf(stderr, "错误: 没有注册指令 '%s'\n", name.c_str());
+            cli_style::err("没有注册指令 '%s'\n", name.c_str());
             return 1;
         }
         std::string so = j[name].value("so", "");
         j.erase(name);
         saveCmdsJson(j);
         if (!so.empty()) unlink(so.c_str());
-        printf("已移除全局指令 %s\n", name.c_str());
+        cli_style::ok("已移除全局指令 %s\n", name.c_str());
         return 0;
     }
     printUsageError("cmd");
@@ -1730,7 +1736,7 @@ static int cmdUpdate(int argc, char** argv) {
         else if (arch == "linux-armv7") arch = "linux-armv7-bionic";
     }
     if (arch.empty()) {
-        fprintf(stderr, "错误: 无法识别平台（uname -m）\n");
+        cli_style::err("无法识别平台（uname -m）\n");
         return 1;
     }
     std::string asset = "xen-" + arch + ".tar.gz";
@@ -1763,19 +1769,19 @@ static int cmdUpdate(int argc, char** argv) {
     std::vector<char> tplBuf(tplS.begin(), tplS.end());
     tplBuf.push_back('\0');
     if (mkdtemp(tplBuf.data()) == nullptr) {
-        fprintf(stderr, "错误: 无法创建临时目录（TMPDIR=%s）\n", tmpDir().c_str());
+        cli_style::err("无法创建临时目录（TMPDIR=%s）\n", tmpDir().c_str());
         return 1;
     }
     std::string tmp = tplBuf.data();
     std::string tgz = tmp + "/" + asset;
     bool got = false;
     for (auto& u : urls) {
-        fprintf(stderr, "下载 %s\n", u.c_str());
+        cli_style::note("下载 %s\n", u.c_str());
         std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + tgz + "' '" + u + "' 2>/dev/null";
         if (system(cmd.c_str()) == 0 && access(tgz.c_str(), R_OK) == 0) { got = true; break; }
     }
     if (!got) {
-        fprintf(stderr, "错误: 所有镜像都下载失败（可用 XEN_MIRRORS=... 指定镜像）\n");
+        cli_style::err("所有镜像都下载失败（可用 XEN_MIRRORS=... 指定镜像）\n");
         return 1;
     }
     // 校验 sha256（镜像同源提供 .sha256；拿不到时告警继续）
@@ -1793,19 +1799,19 @@ static int cmdUpdate(int argc, char** argv) {
         std::string expectLine = readSmallFile(tmp + "/sum");
         if (!expectLine.empty()) {
             if (expectLine.find(actual) == std::string::npos) {
-                fprintf(stderr, "错误: sha256 校验失败（期望 %s，实际 %s）\n",
+                cli_style::err("sha256 校验失败（期望 %s，实际 %s）\n",
                         expectLine.substr(0, 16).c_str(), actual.c_str());
                 return 1;
             }
-            fprintf(stderr, "sha256 校验通过 %s\n", actual.substr(0, 16).c_str());
+            cli_style::note("sha256 校验通过 %s\n", actual.substr(0, 16).c_str());
         } else {
-            fprintf(stderr, "警告: 未取得 .sha256，跳过校验\n");
+            cli_style::warn("未取得 .sha256，跳过校验\n");
         }
     }
     // 解包并替换自身
     std::string unCmd = "tar -xzf '" + tgz + "' -C '" + tmp + "' 2>/dev/null";
     if (system(unCmd.c_str()) != 0) {
-        fprintf(stderr, "错误: 解包失败\n");
+        cli_style::err("解包失败\n");
         return 1;
     }
     std::string newBin = tmp + "/xen";
@@ -1813,14 +1819,14 @@ static int cmdUpdate(int argc, char** argv) {
         // 兼容旧命名
         newBin = tmp + "/lax";
         if (access(newBin.c_str(), X_OK) != 0) {
-            fprintf(stderr, "错误: 包里没有 xen 可执行文件\n");
+            cli_style::err("包里没有 xen 可执行文件\n");
             return 1;
         }
     }
     char selfBuf[4096];
     ssize_t n = readlink("/proc/self/exe", selfBuf, sizeof selfBuf - 1);
     if (n <= 0) {
-        fprintf(stderr, "错误: 无法定位自身路径\n");
+        cli_style::err("无法定位自身路径\n");
         return 1;
     }
     selfBuf[n] = 0;
@@ -1828,10 +1834,10 @@ static int cmdUpdate(int argc, char** argv) {
     std::string cmd2 = "cp '" + newBin + "' '" + selfPath + ".new' && chmod +x '" + selfPath +
                        ".new' && mv -f '" + selfPath + ".new' '" + selfPath + "'";
     if (system(cmd2.c_str()) != 0) {
-        fprintf(stderr, "错误: 替换 %s 失败（权限不足？尝试 sudo）\n", selfPath.c_str());
+        cli_style::err("替换 %s 失败（权限不足？尝试 sudo）\n", selfPath.c_str());
         return 1;
     }
-    printf("已更新 %s\n", selfPath.c_str());
+    cli_style::ok("已更新 %s\n", selfPath.c_str());
     printf("运行 `xen version` 确认新版本。\n");
     (void)argc; (void)argv;
     return 0;
@@ -1874,7 +1880,7 @@ static int tryExtCommand(const std::string& name, int argc, char** argv) {
     if (!j.contains(name)) return -1;
     std::string so = j[name].value("so", "");
     if (so.empty() || access(so.c_str(), R_OK) != 0) {
-        fprintf(stderr, "错误: 注册指令 '%s' 的扩展不可用（%s）\n", name.c_str(), so.c_str());
+        cli_style::err("注册指令 '%s' 的扩展不可用（%s）\n", name.c_str(), so.c_str());
         return 1;
     }
     VM vm;
@@ -1905,7 +1911,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "未捕获的异常: %s\n", e.what());
                 return 1;
             } catch (XError& e) {
-                fprintf(stderr, "错误: %s\n", e.what());
+                cli_style::err("%s\n", e.what());
                 return 1;
             }
         }
