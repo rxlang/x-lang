@@ -117,15 +117,16 @@ ASSET="$(arch_to_asset "$ARCH" "$LIBC")" || {
 # Gitee 的资产布局与 GitHub 同构：<GITEE_BASE>/releases/download/<tag>/<asset>
 build_urls() {
     suffix="$1"
-    urls=""
-    if [ "$USE_GITEE" = 1 ]; then
-        urls="${GITEE_BASE}/releases/download/${TAG}/${suffix}"
-    fi
+    # GitHub 官方优先（资产最新），镜像次之，Gitee 兜底（同步有延迟）。
+    # 这样能第一时间拿到新构建；GitHub 不可达时才落到较旧的 Gitee 镜像。
+    urls="${BASE_URL}/${suffix}"
     for m in $MIRRORS; do
         case "$m" in */) ;; *) m="${m}/" ;; esac
         urls="$urls ${m}${BASE_URL}/${suffix}"
     done
-    urls="$urls ${BASE_URL}/${suffix}"
+    if [ "$USE_GITEE" = 1 ]; then
+        urls="$urls ${GITEE_BASE}/releases/download/${TAG}/${suffix}"
+    fi
     echo "$urls"
 }
 

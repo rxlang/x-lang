@@ -979,7 +979,8 @@ static int cmdUpdate(int argc, char** argv) {
         return 1;
     }
     std::string asset = "xen-" + arch + ".tar.gz";
-    // 多源回退：Gitee 国内镜像 → 官方 → 镜像前缀（与 x.install.sh 同源策略）
+    // 多源回退：官方 GitHub → 镜像前缀 → Gitee 兜底（与 x.install.sh 同源策略）。
+    // GitHub 资产最新；Gitee 异步同步有延迟，放最后兜底。
     const char* envMir = getenv("XEN_MIRRORS");
     std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
     const char* envGitee = getenv("XEN_GITEE_REPO");
@@ -992,9 +993,7 @@ static int cmdUpdate(int argc, char** argv) {
     // （后者指「最近发布的正式 release」，会拿到旧包）。
     std::string official = "https://github.com/rxlang/x-lang/releases/download/latest/";
     std::vector<std::string> urls;
-    // Gitee 镜像的资产是 release 附件（tag = latest），URL 与 GitHub 同构；
-    // 附件不占 git 历史，也不受 GitHub→Gitee 的代码镜像同步影响。
-    if (useGitee) urls.push_back(giteeBase + "/releases/download/latest/" + asset);
+    // GitHub 官方优先，接着镜像前缀，Gitee 兜底（异步同步有延迟）。
     urls.push_back(official + asset);
     {
         std::istringstream ss(mirrors);
@@ -1004,6 +1003,7 @@ static int cmdUpdate(int argc, char** argv) {
             urls.push_back(m + official + asset);
         }
     }
+    if (useGitee) urls.push_back(giteeBase + "/releases/download/latest/" + asset);
     std::string tplS = tmpDir() + "/xen_upd_XXXXXX";
     std::vector<char> tplBuf(tplS.begin(), tplS.end());
     tplBuf.push_back('\0');

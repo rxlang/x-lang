@@ -262,123 +262,20 @@ jobs:
               --title "Latest Build" --notes-file notes.md
           fi
 
-  # Gitee 国内镜像：把产物作为 release 附件上传（tag = latest）。
-  # 附件是 Gitee 的独立数据：不占 git 历史，也不受 GitHub→Gitee 代码镜像同步影响
-  # （同步会覆盖同名 tag、删除多余分支，所以用附件而不是 git push）。
-  # 下载 URL 与 GitHub 同构：https://gitee.com/<repo>/releases/download/latest/<asset>
-  # 需要 secrets：GITEE_TOKEN（Gitee 私人令牌，projects 权限）；未配置则整个 job 跳过。
-  gitee:
-    name: sync gitee mirror
-    needs: [build, test]
+  # Gitee 镜像同步拆到独立 workflow（gitee-sync.yml），由本 job 发 repository_dispatch
+  # 异步触发。Gitee 附件删+传很慢（15 个文件逐个 POST，约 15 分钟），不该堵住主 CI；
+  # 主 CI 只要 GitHub release 就绪就算完成，Gitee 慢一点无所谓。
+  trigger-gitee-sync:
+    name: trigger gitee sync
+    needs: [build, test, release]
     runs-on: ubuntu-latest
     steps:
-      - name: Check Gitee token
-        id: check
+      - name: Dispatch Gitee sync
         env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
         run: |
-          if [ -z "${GITEE_TOKEN:-}" ]; then
-            echo "未配置 GITEE_TOKEN，跳过 Gitee 同步（GitHub release 不受影响）"
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/checkout@v4
-        if: steps.check.outputs.enabled == 'true'
-
-      - uses: actions/download-artifact@v4
-        if: steps.check.outputs.enabled == 'true'
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      # docs 与 latest.json 原本只在 release job 里生成；Gitee 也要完整一套，
-      # 否则 --with-docs 会回退到其它源。
-      - name: Package docs and latest.json
-        if: steps.check.outputs.enabled == 'true'
-        env:
-          BUILD_DATE: ${{ github.event.head_commit.timestamp }}
-        run: |
-          set -euo pipefail
-          tar -czf artifacts/xen-docs.tar.gz docs
-          sha256sum artifacts/xen-docs.tar.gz > artifacts/xen-docs.tar.gz.sha256
-          python3 - <<'EOF'
-          import hashlib, json, os, glob
-          assets = {}
-          for f in sorted(glob.glob("artifacts/*.tar.gz")):
-              name = os.path.basename(f)
-              assets[name] = {
-                  "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest(),
-                  "size": os.path.getsize(f),
-              }
-          info = {
-              "name": "xen",
-              "commit": os.environ.get("GITHUB_SHA", ""),
-              "date": os.environ.get("BUILD_DATE", ""),
-              "tag": "latest",
-              "assets": assets,
-          }
-          with open("artifacts/latest.json", "w") as fp:
-              json.dump(info, fp, indent=2)
-          print("latest.json:", len(assets), "assets")
-          EOF
-
-      - name: Upload assets to Gitee release
-        if: steps.check.outputs.enabled == 'true'
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          GITEE_REPO: gitrtcn/x-lang
-        run: |
-          set -euo pipefail
-
-          # GitHub runner 在海外，默认 DNS 常解析到非加速节点，访问 gitee.com
-          # API 慢/超时（删+传 30 个请求尤其明显）。Gitee 官方海外加速节点：
-          # 154.213.2.253（见 gitee.com/help/articles/4345）。先探测可达性再写
-          # hosts，IP 失效时自动回退默认解析，不会拖垮 CI。
-          if curl -fsS --connect-timeout 8 --max-time 20 \
-              --resolve "gitee.com:443:154.213.2.253" https://gitee.com/ -o /dev/null 2>/dev/null; then
-            echo "154.213.2.253 gitee.com" | sudo tee -a /etc/hosts >/dev/null
-            echo "已启用 Gitee 海外加速节点 154.213.2.253"
-          else
-            echo "加速节点不可达，沿用默认 DNS"
-          fi
-
-          api="https://gitee.com/api/v5/repos/${GITEE_REPO}"
-          tok="${GITEE_TOKEN}"
-          JID='import sys,json;d=json.load(sys.stdin);print((d or {}).get("id","") if isinstance(d,dict) else "")'
-          JIDS='import sys,json;d=json.load(sys.stdin) or [];print("\n".join(str(a["id"]) for a in d if isinstance(a,dict) and a.get("id")))'
-
-          # 1) 取 release（tag=latest）；不存在则创建
-          rid="$(curl -sS --max-time 60 "${api}/releases/tags/latest?access_token=${tok}" | python3 -c "${JID}")" || true
-          if [ -z "$rid" ]; then
-            echo "release 不存在，创建中"
-            rid="$(curl -sS --max-time 60 -X POST "${api}/releases" \
-                   -d "access_token=${tok}" -d "tag_name=latest" \
-                   -d "name=Latest Build" -d "body=automated build (xen)" \
-                   -d "target_commitish=master" | python3 -c "${JID}")" || true
-          fi
-          [ -n "$rid" ] || { echo "无法创建/获取 Gitee release" >&2; exit 1; }
-          echo "release id = ${rid}"
-
-          # 2) 清掉旧附件：Gitee 同名附件会共存，先全删再传，
-          #    保证 releases/download/latest/<asset> 指向本次构建
-          old="$(curl -sS --max-time 60 "${api}/releases/${rid}/attach_files?access_token=${tok}" | python3 -c "${JIDS}")" || true
-          n=0
-          for i in $old; do
-            curl -sS --max-time 60 -X DELETE "${api}/releases/${rid}/attach_files/${i}?access_token=${tok}" >/dev/null || true
-            n=$((n + 1))
-          done
-          echo "已清理旧附件 ${n} 个"
-
-          # 3) 上传本次产物
-          shopt -s nullglob
-          cnt=0
-          for f in artifacts/*; do
-            printf '  -> %s\n' "$(basename "$f")"
-            curl -sS --max-time 900 -X POST "${api}/releases/${rid}/attach_files" \
-                 -F "access_token=${tok}" -F "file=@${f}" >/dev/null
-            cnt=$((cnt + 1))
-          done
-          echo "已上传 ${cnt} 个附件"
-          echo "Gitee 镜像已更新：https://gitee.com/${GITEE_REPO}/releases/tag/latest"
+          # client_payload 必须是 JSON object；-f 会当字符串，故用 --input 传原始 JSON
+          printf '{"event_type":"gitee-sync","client_payload":{"sha":"%s"}}\n' "$SHA" > payload.json
+          gh api repos/${{ github.repository }}/dispatches -X POST --input payload.json
+          echo "已触发 gitee-sync（异步，不等待）"

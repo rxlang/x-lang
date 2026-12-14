@@ -1,0 +1,97 @@
+name: gitee-sync
+
+# 独立的 Gitee 镜像同步 workflow。由 build.yml 在 GitHub release 就绪后通过
+# repository_dispatch 异步触发——Gitee 附件删+传很慢，不阻塞主 CI。
+on:
+  repository_dispatch:
+    types: [gitee-sync]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: '要同步的 commit sha（留空=取 latest.json 里的）'
+        required: false
+
+# 同一 sha 串行，避免多个同步任务并发删附件造成 404
+concurrency:
+  group: gitee-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: sync to gitee release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Gitee token
+        id: check
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "未配置 GITEE_TOKEN，跳过（GitHub release 不受影响）"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download latest release assets from GitHub
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          # 从滚动 release（tag=latest）下载全部资产；与 build.yml 用同一 tag，
+          # 保证 Gitee 镜像与 GitHub 一致。
+          gh release download latest --repo "${{ github.repository }}" \
+            --dir artifacts --clobber
+          echo "下载资产："
+          ls -la artifacts
+
+      - name: Upload assets to Gitee release
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: gitrtcn/x-lang
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5/repos/${GITEE_REPO}"
+          tok="${GITEE_TOKEN}"
+          JID='import sys,json;d=json.load(sys.stdin);print((d or {}).get("id","") if isinstance(d,dict) else "")'
+          JIDS='import sys,json;d=json.load(sys.stdin) or [];print("\n".join(str(a["id"]) for a in d if isinstance(a,dict) and a.get("id")))'
+
+          # 1) 取 release（tag=latest）；不存在则创建
+          rid="$(curl -sS --max-time 60 "${api}/releases/tags/latest?access_token=${tok}" | python3 -c "${JID}")" || true
+          if [ -z "$rid" ]; then
+            echo "release 不存在，创建中"
+            rid="$(curl -sS --max-time 60 -X POST "${api}/releases" \
+                   -d "access_token=${tok}" -d "tag_name=latest" \
+                   -d "name=Latest Build" -d "body=automated build (xen)" \
+                   -d "target_commitish=master" | python3 -c "${JID}")" || true
+          fi
+          [ -n "$rid" ] || { echo "无法创建/获取 Gitee release" >&2; exit 1; }
+          echo "release id = ${rid}"
+
+          # 2) 清掉旧附件：Gitee 同名附件会共存，先全删再传。
+          #    本 workflow 单实例串行（concurrency），不会有并发踩踏。
+          old="$(curl -sS --max-time 60 "${api}/releases/${rid}/attach_files?access_token=${tok}" | python3 -c "${JIDS}")" || true
+          n=0
+          for i in $old; do
+            curl -sS --max-time 60 -X DELETE "${api}/releases/${rid}/attach_files/${i}?access_token=${tok}" >/dev/null || true
+            n=$((n + 1))
+          done
+          echo "已清理旧附件 ${n} 个"
+
+          # 3) 上传本次产物
+          shopt -s nullglob
+          cnt=0
+          for f in artifacts/*; do
+            printf '  -> %s\n' "$(basename "$f")"
+            curl -sS --max-time 900 -X POST "${api}/releases/${rid}/attach_files" \
+                 -F "access_token=${tok}" -F "file=@${f}" >/dev/null
+            cnt=$((cnt + 1))
+          done
+          echo "已上传 ${cnt} 个附件"
+          echo "Gitee 镜像已更新：https://gitee.com/${GITEE_REPO}/releases/tag/latest"
