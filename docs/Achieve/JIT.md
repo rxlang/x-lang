@@ -179,6 +179,6 @@ static void jitCatchRaised(const RaisedException& e) {
 ## 8. 调试与验证
 
 - `LAX_JIT_DUMP=1`：打印编译成功/失败与原因（含未绑定标签诊断）；
-- `LAX_JIT_TRACE=1`：打印 JIT 命中与返回；
+- `LAX_JIT_STATS=1`：打印各函数的 JIT 编译成功/失败结果；
 - `make test`：功能测试 + JIT 三模式一致性（强制 JIT / 默认 / 禁用），覆盖 `tests/jit_semantics.x`（13 类语义点）与全部历史回归脚本；
 - `--jit-threshold 1`：让每个函数首次调用即编译，用于强制走 JIT 代码路径的测试。

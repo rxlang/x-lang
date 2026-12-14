@@ -19,21 +19,27 @@ auto irBytes = serializeIR(prog);
 
 ### 2.1 编译扩展源码
 
-`compileExtension(srcPath, outSo)`：
+`pkgCompileCxx(srcPath, outSo, err, targetArch)`：
 
-1. 用 `mkdtemp("/tmp/lax_abi_XXXXXX")` 创建临时目录；
+1. 用 `mkdtemp(pkgTmpDir() + "/xen_abi_XXXXXX")` 创建临时目录（优先 `TMPDIR`，Termux 无 `/tmp`）；
 2. `embeddedAbiHeader()` 返回内嵌的 `abi.h` 文本，写入临时目录（这样扩展 `#include "abi.h"` 无需外部头文件）；
-3. 按 xen 自身目标平台选择编译器：
+3. 按目标架构选择编译器（`XE_ARCH_ANY` 沿用 xen 自身平台）：
 
 ```cpp
-#if defined(__aarch64__)  const char* cxx = "aarch64-linux-gnu-g++";
-#elif defined(__arm__)    const char* cxx = "arm-linux-gnueabihf-g++";
-#elif defined(__i386__)   const char* cxx = "g++ -m32";
-#else                     const char* cxx = "g++";
-#endif
+// targetArch = XE_ARCH_ANY 表示沿用 xen 自身平台
+switch (arch) {
+    case XE_ARCH_X86_64:   cxx = "g++"; break;
+    case XE_ARCH_X86:      cxx = "i686-linux-gnu-g++"; break;  // 独立交叉编译器，无需 multilib
+    case XE_ARCH_AARCH64:  cxx = "aarch64-linux-gnu-g++"; break;
+    case XE_ARCH_ARMV7:    cxx = "arm-linux-gnueabihf-g++"; break;
+    case XE_ARCH_AARCH64_BIONIC:  // $ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++ -march=armv8-a
+    case XE_ARCH_ARMV7_BIONIC:    // $ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi24-clang++ -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3
+}
 ```
 
-4. `popen` 执行 `g++ -shared -fPIC -O2 -std=c++17 -I<tmp> <src> -o <out>`，捕获输出；失败则报错退出；
+其中 `*-bionic` 目标需设置 `ANDROID_NDK` 指向 NDK 根目录，使用 NDK 自带 clang++；其余目标用交叉 g++（x86 用独立 `i686-linux-gnu-g++`，不再依赖 multilib）。`xen pack build --targets` 指定多个平台时逐个交叉编译，未指定则沿用当前平台。
+
+4. `popen` 执行 `<cxx> -shared -fPIC -O2 -std=c++17 [-march=...] -I<tmp> <src> -o <out>`，捕获输出；失败则报错退出；
 5. 返回 `.so` 路径。
 
 ### 2.2 写入 IR
@@ -94,7 +100,7 @@ if (loadEmbeddedIR("/proc/self/exe", irBytes)) {
 4. 从 `size - 16 - irSize` 处读取 `irSize` 字节到 `out`；
 5. 成功返回 true。
 
-若文件尾部没有标记（普通 `xen`），则走正常 CLI 解析（`run/ast/build/init/pack/install/update/cmd`）。
+若文件尾部没有标记（普通 `xen`），则走正常 CLI 解析（`run/ast/build/init/pack/install/add/search/info/publish/unpublish/update/cmd`）。
 
 嵌入模式下 `VM` 仍会按包名解析 `import`：先查 `prog->embeddedPkgs`，再查磁盘安装目录，
 所以同一个脚本「打包后离线跑」与「源码直接跑」语义一致。
@@ -163,6 +169,8 @@ for (auto& [name, bytes] : exts) {
 | `x.mod.json` | `PkgManifest`（kind=module） | `export` / `entry` / `cxx` / `deps` |
 | `x.lock.json` | `PkgManifest`（lock） | `lockfileVersion` / `packages{version,integrity}` |
 
+`pkgLoadManifest()` 优先读 `x.mod.json`（模块），否则读 `x.json`（应用），并把 `dependencies` 与 `deps` 都读入 `deps`（值还可以是数字，转成字符串）。无参数 `xen install` 即遍历该 `deps`，逐个调用 `xen add`。
+
 `pkgUpdateLockEntry()` 在 `xen install` 后写入 `integrity = "sha256-<hex>"`——哈希对象是
 **整个 `.xe` 文件**（`pkgSha256Hex`，基于自写 xhash 的 SHA256），不是单个 `export.e`。
 写入前提是当前目录有清单（`pkgLoadManifest(".")` 成功），否则只装包不记录。
@@ -214,11 +222,11 @@ if (!p.empty()) return loadPkgModule(vm, readFile(p), mod);
 // 命中条件：入口与所有依赖的 path+mtime+size 全一致
 struct XcacheEntry { path, mtime, size };   // 写入 _x_/<entry>.e 头部
 if (xcacheLoad(entryPath, blob)) { prog = deserializeIR(blob + headerSize); }
-else { compile(); xcacheStore(entryPath, prog, sourceLog); }
+else { compile(); xcacheStore(entryPath, irBytes, sources); }
 ```
 
-缓存文件格式：`"XECCH\0\0\0"` → `u16 ver` → `u32 依赖数` → 每个依赖的
-`path 长度+内容 | u64 mtime | u64 size` → IR 字节。任一依赖变化即整份失效。
+缓存文件格式：`"XECCH\0\0\0"` → `u32 ver` → `u32 nsrc` → 每个依赖的
+`u16 pathLen | path | i64 mtime | u64 size` → `u32 irLen` → IR 字节。任一依赖变化即整份失效。
 
 缓存只影响启动耗时（省掉重复编译），不改变语义——删除 `_x_/` 后行为完全一致。
 
@@ -236,6 +244,15 @@ int runExtCommand(VM&, soPath, argc, argv);       // main.cpp 派发
 正是已 `dlopen` 映射的那个文件。原地截断重写会破坏内存映射直接 SIGSEGV。
 实现上先比 inode，同文件跳过；需要替换时写临时文件再 `rename`——`rename` 只换目录项，
 不动旧 inode，已建立的映射仍然有效。
+
+### 6.6 源缓存与 `.xgit`
+
+`xen add` 先查 registry 取 `sha256` / `source_hash` / `urls`：
+
+- 源缓存：`pkgSourceCacheDir()` = `$X_HOME/cache/<scope>/<name>`，文件名 `<ver>-<source_hash 前 16 位>.xe`，旁边 `.meta` 记 `{source_hash, sha256, size, cached_at}`。`sourceCacheHit()` 要求 `.meta` 的 `source_hash` 与服务端一致且本地文件 sha256 相符，命中即跳过下载；否则 GitHub 源按 `XEN_MIRRORS` 前缀 → 原站顺序下载并校验。
+- `.xgit`：`xgitDir()` 固定为 `./.xgit`。`index.json` 存当前已安装版本快照（键 `@scope/name` → `{version, source_hash, op}`），`history.jsonl` 逐条追加 `add` / `install` / `publish` 记录（`op`/`package`/`version`/`source_hash`/`at`/`git_head`，`git_head` 取当时 `git rev-parse --short HEAD`）。这些记录在 `src/main.cpp` 的 `sourceCacheStore()` / `xgitRecord()` 中落地。
+
+发布侧 `xen publish` 从清单读取多分类 `categories` 与 `publish.targets`，连同 `tags`、`publish.README.md`（≤200KB）一并提交 registry；`--force` 只回填非二进制字段，`--republish` 重发 release，二者互斥。
 
 ## 7. 打包流程总览
 

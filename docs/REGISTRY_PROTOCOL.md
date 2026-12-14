@@ -1,6 +1,6 @@
 # xen Registry 协议规范
 
-> 状态：v1 定稿（实现前）
+> 状态：v1 定稿；服务端已线上部署（`api.rtcnnavext.de5.net`），本文档以线上实现为准
 > 适用：`xen` 客户端、registry 服务端、包浏览 Web、发布 Action
 > 依赖：[包机制 · PACKAGES.md](api/PACKAGES.md)（`.xe` 容器格式与本地装包逻辑）
 
@@ -26,7 +26,7 @@
 ## 2. 架构总览
 
 ```text
-rtcnnavext.de5.net          包浏览市场 + 用户中心（Cloudflare Pages，静态站）
+registry.rtcnnavext.de5.net 包浏览市场 + 用户中心（Cloudflare Pages，静态站）
   ├─ 公开：搜索 / 包详情 / 版本列表 / 依赖树（数据全部来自 api.*）
   └─ 登录：GitHub / Gitee OAuth → 管理自己的 token、包、scope
 
@@ -48,8 +48,8 @@ api.rtcnnavext.de5.net      Registry API（Cloudflare Workers）
   └─ 发布（XR_TOKEN，§4.4）
       └─ POST /v1/publish                     发布 / force / republish
 
-D1 (SQLite, 免费额度)        packages / versions / tokens 三张表
-                              （会话用签名 JWT cookie，不存表）
+D1 (SQLite, 免费额度)        packages / versions / tokens / tombstones / rate_limits /
+                              oauth_diag 等表（会话用签名 JWT cookie，不存表）
 包二进制                      发布者自托管于 GitHub / Gitee release
                               registry 仅存 URL + sha256 + size
 ```
@@ -258,16 +258,20 @@ Web UI 按 `limit=12` 分页加载，**不一次显示全部**。
 
 `force` 与 `republish` 均为可选布尔，默认 `false`，**互斥**（同时为 true → `invalid_body`）：
 
-- `force`：仅用于修正**非二进制元信息**（description / tags / license / repository / deps）。
+- `force`：仅用于修正**非二进制元信息**（description / tags / categories / readme / license /
+  repository / deps；服务端对 packages 行做非二进制字段 upsert，对 versions 行只改 deps/source_hash）。
   若请求中的 `sha256`/`size`/`urls` 与库中记录不一致 → `409 binary_immutable`，不会改动信任根。
 - `republish`：用于真正重发二进制（换 `.xe`，sha256/urls 可变）。调用方**必须先自行删除旧
-  release 与 tag**（CLI 用已存的 `GITHUB_TOKEN`/`GITEE_TOKEN` 走平台 API 完成，见 §7.3），
+  release 与 tag**（CLI 用已存的 `XEN_GITHUB_TOKEN`/`XEN_GITEE_TOKEN` 走平台 API 完成，见 §7.3），
   再带 `republish: true` 提交——服务端允许覆盖该版本的全部字段。
 
-成功：`201 {"scope":"rxlang","name":"yaml","version":"1.2.3","url":"https://.../pkgs/..."}`。
+成功：`201 {"scope":"rxlang","name":"yaml","version":"1.2.3","url":"/v1/pkgs/rxlang/yaml/1.2.3"}`
+（`url` 为相对路径）。`readme` 超过 200KB → `413 readme_too_large`。
 
-服务端校验顺序：token 有效 → scope 匹配 → 标识合法 → version 合法 → **URL 域名约束**
-（§8.2）→ 同版本冲突检查 → 按 `force`/`republish` 决定拒绝或覆盖 → 入库。
+服务端校验顺序：限流 → token 有效 → 标识合法（scope/name/version）→ scope 匹配 →
+`force`/`republish` 互斥 → **URL 域名约束**（§8.2）→ `sha256` 格式 → `size` 合法 →
+`readme` 大小 → 计算/校验 `source_hash` → **墓碑冷却检查**（§4.8）→ 同版本冲突检查 →
+按 `force`/`republish` 决定拒绝或覆盖 → 入库并惰性清理过期墓碑。
 
 ### 4.5 `GET /v1/meta`
 
@@ -326,7 +330,8 @@ Web UI 按 `limit=12` 分页加载，**不一次显示全部**。
 - `Cache-Control: public, max-age=30` —— 浏览器/CDN 边缘缓存 30 秒；
 - `ETag: "<sha256(body)>"` —— 客户端带 `If-None-Match` 且命中返回 `304 Not Modified`。
 
-限流（D1 计数，按 `CF-Connecting-IP` + 60 秒窗口）：读接口 180 次/分，`publish` 20 次/分。
+限流（D1 计数，按 `CF-Connecting-IP`，缺失时回退 `X-Forwarded-For` 首段，60 秒窗口）：
+读接口 180 次/分，`publish` 20 次/分。
 超限返回 `429 {"error":{"code":"rate_limited",...}}` + `Retry-After: 60` + `X-RateLimit-*`。
 DB 不可用时 fail-open（不阻断正常请求）。
 
@@ -337,29 +342,30 @@ Web UI 用 GitHub / Gitee OAuth **授权码模式**登录；CLI 不走这里，�
 
 | 端点 | 行为 |
 |------|------|
-| `GET /v1/auth/login?provider=github\|gitee&redirect=<回跳路径>` | 生成 `state`（存 5 分钟签名 cookie 防 CSRF）→ 302 到平台授权页，申请 `read:user` + `read:org`（Gitee 用 `user_info`） |
-| `GET /v1/auth/callback?provider=...&code=...&state=...` | 校验 state → code 换 access_token → 取 `{login, id, avatar}` → 按**轮换规则**签发/沿用签名 JWT，写入 `HttpOnly; Secure; SameSite=Lax` cookie → 302 回 Web UI |
+| `GET /v1/auth/login?provider=github\|gitee` | 生成随机 `state` 写入 `xen_oauth_state` cookie（5 分钟）防 CSRF → 302 到平台授权页，申请 `read:user` + `read:org`（Gitee 用 `user_info`，GitHub 另带 `prompt=consent`）；**无 `redirect` 参数**，`redirect_uri` 固定为 callback URL |
+| `GET /v1/auth/callback?provider=...&code=...&state=...` | 校验 state → code 换 access_token → 取 `{login, avatar}` → 计算 scopes（login + 所属组织）→ 按**轮换规则**签发/沿用签名 JWT，写入 `HttpOnly; Secure; SameSite=None; Path=/` cookie（子域下附加 `Domain=.rtcnnavext.de5.net`）→ 302 回 `FRONTEND_URL`（默认 `/`），并落一条 `oauth_diag` 诊断记录 |
 | `GET /v1/auth/me` | 返回当前用户 `{"login":"alice","provider":"github","scopes":["alice", ...]}`；无有效 cookie → `401` |
-| `POST /v1/auth/logout` | 清 cookie（客户端同时将 JWT 加入本地黑名单；服务端无状态，靠 exp 自然失效） |
+| `POST /v1/auth/logout` | 清 cookie → `{"ok":true}`；服务端无状态，靠 exp 自然失效 |
 
 **JWT 有效期与轮换**：
 
-- JWT claims 含 `{login, provider, iat, exp}`，`exp = iat + 7d`；
+- JWT claims 含 `{login, provider, scopes, iat, exp}`，`exp = iat + 7d`；
 - 每次 OAuth 登录成功（callback）都视为一次"活跃登录"，按下面规则决定是否重签：
   - 无有效 cookie → 签发新 JWT（`iat = now`）；
-  - 有有效 cookie 但 `now - iat < 24h` → **沿用旧 JWT**，不重签（一天最多轮换一次）；
+  - 有有效 cookie 且 `login`/`provider` 一致、但 `now - iat < 24h` → **沿用旧 JWT**，不重签
+    （一天最多轮换一次；换账号则强制重签）；
   - 有有效 cookie 且 `now - iat >= 24h` → **重签**，新 `iat = now`，有效期刷新为 7 天；
 - 效果：7 天窗口内只要用户每天或隔几天登录一次，会话就自动续期；单日反复登录不会重置计时。
   连续 7 天不登录则自然过期，重新走 OAuth。
 
 > **会话不存库**：JWT 用 Workers secret 签名，D1 不加 sessions 表，轮换判定只读 cookie 里的
-> `iat`，无副作用。代价是无法服务端单点吊销，7 天过期兜底。Web UI 只信任 cookie 里的
-> `login`/`provider`，scope 权限每次实时校验（见下）。
+> `iat`，无副作用。代价是无法服务端单点吊销，7 天过期兜底。Web UI 信任 cookie 里的
+> `login`/`provider`/`scopes`（scopes 在登录时由平台组织列表写入 JWT，并非每次请求实时调平台 API；见下）。
 
 **scope 归属规则**（谁能为某个 scope 建 token / 删包）：
 
-- `scope == login`（用户自己的 GitHub/Gitee 名）→ 允许；
-- `scope` 是某组织名 → 调平台 API 确认该 `login` 是组织 **owner/member** 才允许；
+- `claims.scopes` 由 `login`（小写）与其**所属组织列表**构成（GitHub `/user/orgs`、Gitee
+  `user/orgs`），登录后写入 JWT；权限判断即 `scope ∈ claims.scopes`；
 - 官方 `rxlang` scope 按组织成员管理（org `rxlang` 的成员可建该 scope 的 token），不另设名单；
 - 校验失败 → `403 scope_forbidden`。
 
@@ -367,9 +373,9 @@ Web UI 用 GitHub / Gitee OAuth **授权码模式**登录；CLI 不走这里，�
 
 | 端点 | 行为 |
 |------|------|
-| `GET /v1/tokens` | 列出当前用户有权限的 scope 下所有 token；**只回显前 8 位 `xr_xxxx`**，不回 sha256/明文 |
-| `POST /v1/tokens` | 入参 `{"scope":"alice","description":"CI"}`；先按 §4.6 scope 归属校验，再生成 `xr_<random>`、存 sha256 → `201 {"id":1,"prefix":"xr_ab12cd34","scope":"alice"}`。**明文仅此一次返回**，用户自行存进 CI secrets |
-| `DELETE /v1/tokens/:id` | 置 `revoked=1`（软撤销，不物理删，留审计）；非本人 scope → `403` |
+| `GET /v1/tokens` | 列出当前登录者（`owner_login` + `provider`）创建的 token，按 id 降序；返回 `id/scope/prefix/description/created_at/revoked`，`prefix` 为存储 hash 前 8 位，不回 sha256 全文/明文 |
+| `POST /v1/tokens` | 入参 `{"scope":"alice","description":"CI"}`；先按 §4.6 `claims.scopes` 校验，再生成 `xr_<uuid去横线>`、存 sha256 → `201 {"token":"xr_...","prefix":"xr_ab12cd34","scope":"alice"}`（`prefix` 为明文前 8 位）。**明文仅此一次返回**，用户自行存进 CI secrets |
+| `DELETE /v1/tokens/:id` | 校验创建者 login + provider 一致后置 `revoked=1`（软撤销，留审计）→ `{"ok":true}`；非本人 → `403`，不存在 → `404` |
 
 > CLI 需要 token 时：Web UI 创建 → 复制明文 → 配到 `XEN_REGISTRY_TOKEN` / CI secrets。
 > 这条链是 token 唯一的签发入口，不提供 CLI 自助建 token。
@@ -387,7 +393,8 @@ Web UI 用 GitHub / Gitee OAuth **授权码模式**登录；CLI 不走这里，�
 - 每次删除（单版本或整包）在 `tombstones` 表写一条记录，记 `(scope, name, ver?, deleted_at)`；
 - **24 小时冷却期内**：同名同版本调用 `POST /v1/publish` → `409 tombstone_active`，
   防止刚删就重发导致 CDN / 本地缓存混淆；`GET` 侧按不存在处理（`404`）；
-- **24 小时后**：墓碑记录失效，同名版本可重新发布；服务端在发布/查询时惰性清理过期墓碑；
+- **24 小时后**：墓碑记录失效，同名版本可重新发布；服务端在 `POST /v1/publish` 时惰性清理
+  过期墓碑；
 - 整包删除的墓碑以 `ver = '*'` 标记，冷却期内该包所有版本均不可发布。
 
 > 删除后本地已装的包不受影响（`.xe` 在用户本机），只是无法再从 registry 发现/安装该版本。
@@ -409,8 +416,10 @@ Web UI 用 GitHub / Gitee OAuth **授权码模式**登录；CLI 不走这里，�
 | 409 | `version_exists` | 同版本已存在，既未设 `force`/`republish` |
 | 409 | `binary_immutable` | `force` 请求试图变更 sha256/size/urls（须改用 `republish`） |
 | 409 | `tombstone_active` | 版本在删除后 24h 冷却期内，暂不可重发 |
-| 422 | `invalid_body` | 请求体字段缺失或类型错误（含 `force` 与 `republish` 同时为 true） |
-| 429 | `rate_limited` | 发布频率超限 |
+| 413 | `readme_too_large` | `readme` 超过 200KB |
+| 422 | `invalid_body` | 请求体字段缺失或类型错误（含 `force` 与 `republish` 同时为 true、`size` 非法、JSON 解析失败） |
+| 429 | `rate_limited` | 读 / 写频率超限（带 `Retry-After: 60`、`X-RateLimit-*`） |
+| 500 | `internal_error` | 服务内部错误 / OAuth 未配置 |
 
 ---
 
@@ -470,6 +479,16 @@ CREATE TABLE rate_limits (          -- 429 限流计数（60s 窗口）
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE oauth_diag (           -- OAuth callback 组织列举诊断，仅排障用
+  login TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  org_status INTEGER,               -- 平台 orgs API 的 HTTP 状态
+  org_body TEXT,                    -- 响应体前 2000 字符
+  error TEXT,
+  token_scopes TEXT,                -- GitHub x-oauth-scopes
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX idx_search ON packages(description);
 CREATE INDEX idx_versions_lookup ON versions(scope, name, published_at);
 CREATE INDEX idx_tokens_owner ON tokens(owner_login, provider, revoked);
@@ -479,9 +498,10 @@ CREATE INDEX idx_tombstones_expiry ON tombstones(deleted_at);
 - `*_json` 字段存规范化 JSON 字符串（`tags_json` 为数组，`deps_json`/`urls_json` 为对象/数组）。
 - 时间统一 UTC ISO-8601（`2026-06-01T12:30:00Z`）。
 - 搜索第一版用 `LIKE` 扫 `description` + `scope`/`name`；量大后再上 FTS5，API 契约不变。
-- **无 sessions 表**：OAuth 会话是签名 JWT cookie（§4.6），D1 不存会话。
+- **无 sessions 表**：OAuth 会话是签名 JWT cookie（§4.6），D1 不存会话；`oauth_diag` 只记录
+  callback 时的组织列举结果供排障，不参与鉴权。
 - token 明文只存在于创建响应与用户的 CI secrets 中，D1 永远只有 `token_hash`。
-- **tombstones 只保留 24h**：过期记录在发布 / 查询时惰性删除；无需定时任务。
+- **tombstones 只保留 24h**：过期记录在 `POST /v1/publish` 时惰性删除；无需定时任务。
 - **`x.lock.json` 增加 `scope` 字段**（客户端侧，非本 D1）：`packages` 条目由
   `{"version","integrity"}` 扩为 `{"scope","version","integrity"}`，供 deps 桥接精确还原
   依赖归属（§3.4）；旧锁文件缺 scope 时按 §3.4 步骤 ③ 兜底。
@@ -493,31 +513,31 @@ CREATE INDEX idx_tombstones_expiry ON tombstones(deleted_at);
 两条**独立**通道，不要混为一谈：
 
 - **Web UI 用户通道**：GitHub/Gitee **OAuth 登录** → 签名 JWT cookie → 管理 token / scope / 包（§4.6–4.8）；
-- **CLI / CI 发布通道**：`XR_TOKEN` 等三 token → 发布 / 重发（§4.4）。
+- **CLI / CI 发布通道**：`XEN_REGISTRY_TOKEN` 等三 token → 发布 / 重发（§4.4）。
 
 OAuth **只解决"人是谁"**，不参与包发布。CLI 不登录、不拿 OAuth token，仍用 Web UI 生成并
-复制出来的 `XR_TOKEN`——这样 CI 无需交互式授权。
+复制出来的 `XEN_REGISTRY_TOKEN`（本文部分章节简称 `XR_TOKEN`，token 串以 `xr_` 开头）
+——这样 CI 无需交互式授权。
 
-三个 token 各管一段，互不越权：
+三个 token 各管一段，互不越权（CLI 从同名环境变量读取）：
 
-| Token | 用途 | 注入方式 | 必需性 |
+| 环境变量 | 用途 | 注入方式 | 必需性 |
 |-------|------|---------|--------|
-| `GITHUB_TOKEN` | 调用 GitHub API 建 release、传附件 | CI 自动（`permissions: contents: write`） | 发 GitHub 时 |
-| `GITEE_TOKEN` | 调用 Gitee API 建 release、传附件 | CI secrets / 本地环境变量 | 发 Gitee 时 |
-| `XR_TOKEN` | 向 registry 提交元信息、删包 | CI secrets / 本地环境变量 | 总是 |
+| `XEN_GITHUB_TOKEN` | 调用 GitHub API 建 release、传附件 | CI secrets / 本地环境变量 | 发 GitHub 时 |
+| `XEN_GITEE_TOKEN` | 调用 Gitee API 建 release、传附件 | CI secrets / 本地环境变量 | 发 Gitee 时 |
+| `XEN_REGISTRY_TOKEN` | 向 registry 提交元信息、删包（简称 XR_TOKEN） | CI secrets / 本地环境变量 | 总是 |
 
 规则：
 
-- `XR_TOKEN` 形如 `xr_<random>`，**只在 Web UI 创建时明文返回一次**（§4.7），服务端**只存
-  sha256**，比对时同样哈希后查表；
+- `XEN_REGISTRY_TOKEN` 形如 `xr_<random>`，**只在 Web UI 创建时明文返回一次**（§4.7），
+  服务端**只存 sha256**，比对时同样哈希后查表；
 - 每个 token 绑定一个 `scope` 与创建者 `owner_login`，只能发布该 scope 下的包
   （`403 scope_mismatch`）；
-- 发布请求头：`Authorization: Bearer <XR_TOKEN>`；
-- `GITHUB_TOKEN`/`GITEE_TOKEN` 不经过 registry——它们只在客户端/CI 侧用于发 release；
+- 发布请求头：`Authorization: Bearer <XEN_REGISTRY_TOKEN>`；
+- `XEN_GITHUB_TOKEN`/`XEN_GITEE_TOKEN` 不经过 registry——它们只在客户端/CI 侧用于发 release；
 - **token 吊销**：Web UI `DELETE /v1/tokens/:id` 置 `revoked=1`，服务端比对时跳过已撤销 token
   → 发布侧得到 `401 unauthorized`。
 
-本地发布时 token 从环境变量读取：`XEN_GITHUB_TOKEN`、`XEN_GITEE_TOKEN`、`XEN_REGISTRY_TOKEN`。
 Web UI 创建 token 时选 scope，scope 归属由 OAuth 实时校验（§4.6）：本人 login 或所属组织成员。
 
 ---
@@ -724,7 +744,7 @@ jobs:
 创建 / 撤销 token、登录等用户管理走 Web UI，不在 CLI 里做（避免把 OAuth 塞进终端）。
 
 registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGISTRY_URL` 覆盖
-（便于自托管与测试）。
+（便于自托管与测试；兼容旧变量 `XEN_REGISTRY`，后者优先级较低）。
 
 ### 10.1 本地源缓存
 
@@ -775,7 +795,7 @@ registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGIS
 ## 12. 落地阶段
 
 1. **协议（本文档）** ✅ —— API 契约、D1 schema、元信息格式、鉴权、发布流程、CI 模板
-2. **服务端** —— Workers API + D1 + token + OAuth 会话 + 用户管理端点，部署到 `api.rtcnnavext.de5.net`
+2. **服务端** ✅ —— Workers API + D1 + token + OAuth 会话 + 用户管理端点，已部署到 `api.rtcnnavext.de5.net`
 3. **Web UI** —— Pages 包浏览市场 + 用户中心（OAuth 登录、token/scope/包管理），接 API
 4. **客户端** —— `xen search/info/add/publish/unpublish`
 5. **发布 Action + CI 模板** —— 官方包发布即同步
@@ -785,7 +805,7 @@ registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGIS
 
 ## 13. 待办与开放问题
 
-- [ ] 域名 DNS 与 Cloudflare 账号接入（`rtcnnavext.de5.net` / `api.*`）
+- [ ] 域名 DNS 与 Cloudflare 账号接入（`registry.rtcnnavext.de5.net` Web UI / `api.*` API）
 - [ ] OAuth App 注册：GitHub OAuth App、Gitee 应用，配置 client id/secret 到 Workers secrets；
       确定组织成员校验用哪个平台 API（GitHub `/user/orgs`、Gitee 对应端点）
 - [ ] JWT 签名 secret 生成与配置（轮换规则见 §4.6：7 天有效、每天最多轮换一次、无服务端吊销）

@@ -16,8 +16,13 @@ xen <command> [options] [arguments]
 | `xen ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
 | `xen build <file.x\|.> [-o out] [--ext e.cpp]` | 打包为独立可执行文件；项目目录可整包（含内嵌依赖与注册表种子） |
 | `xen init <name> [--module\|--mod]` | 创建应用项目 / 模块脚手架 |
-| `xen pack [build] [path] [-o out.xe]` | 构建模块并打包为 `.xe` |
-| `xen install <file.xe> [--local]` | 安装 `.xe` 包 |
+| `xen pack [build] [path] [-o out.xe] [--targets ...]` | 构建模块并打包为 `.xe`，支持多平台交叉编译 |
+| `xen install [file.xe] [--local]` | 安装 `.xe`；无参数则解析 `x.json` / `x.mod.json` 的 `deps` 从 registry 安装并生成 `x.lock.json` |
+| `xen add @scope/name[@ver] [--local]` | 从 registry 下载并安装包（GitHub 源自动走镜像） |
+| `xen search <关键词>` | 搜索 registry 中的包 |
+| `xen info @scope/name [@ver]` | 查看包 / 版本详情 |
+| `xen publish [dir] [--to github,gitee] [--ci\|--local] [--force\|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]` | 打包并发 release + 提交 registry |
+| `xen unpublish @scope/name [@ver]` | 从 registry 删除版本 / 整包（需二次确认） |
 | `xen update` | 更新 x 语言到最新 release（Gitee 镜像 / 官方 / 镜像前缀 + sha256） |
 | `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（扩展 CLI） |
 | `xen version` | 打印版本、构建 commit 与支持的 JIT 平台 |
@@ -27,7 +32,7 @@ xen <command> [options] [arguments]
 ## 1. `xen run`
 
 ```bash
-xen run <file.x> [--ext <so>] [--no-opt] [--no-jit | --jit] [--trace] [--] [args...]
+xen run <file.x> [--ext <so>] [--no-opt] [--no-jit | --jit] [--jit-threshold N] [--trace] [--] [args...]
 xen run <目录>                  # 读该目录 x.json / x.mod.json 的 entry
 xen run                         # 等价于 xen run .（当前项目入口）
 xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
@@ -43,6 +48,7 @@ xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 | `--no-jit` | 禁用 JIT，纯解释执行 |
 | `--jit` | 强制启用 JIT（默认启用） |
 | `--trace` | 打开执行跟踪，打印指令级信息到 stderr |
+| `--jit-threshold N` | 设置 JIT 热点阈值（默认 `8`；`1` 表示首次调用即编译，用于测试） |
 | `--` | 之后的全部参数作为程序参数，不再解析为选项 |
 | `args...` | 传给程序的参数，脚本内可通过 `from sys import argv` 访问 |
 
@@ -138,7 +144,7 @@ xen build . -o myapp                               # 项目整包（依赖内嵌
 
 ```bash
 xen init <name>              # 应用项目：src/main.x + x.json + x.lock.json
-xen init <name> --module     # 模块：x.mod.json + x.lock.json + src/main.x + src/export.x + .c++/
+xen init <name> --module     # 模块：x.mod.json + x.lock.json + src/main.x + src/export.x + .c++/ + .github/workflows/publish.yml
 ```
 
 应用清单 `x.json` 支持 npm 式自定义指令：
@@ -152,13 +158,21 @@ xen init <name> --module     # 模块：x.mod.json + x.lock.json + src/main.x + 
 }
 ```
 
-`xen <脚本名>` 直接触发 `scripts` 里的命令。模块清单 `x.mod.json` 声明 `export`（导出入口，默认 `src/export.x`）、`cxx`（C++ 扩展产物）、`deps`。纯 `.x` 模块可删除 `.c++/` 目录。
+`xen <脚本名>` 直接触发 `scripts` 里的命令。模块清单 `x.mod.json` 声明 `export`（导出入口，默认 `src/export.x`）、`cxx`（C++ 扩展产物）、`deps`。纯 `.x` 模块可删除 `.c++/` 目录。模块脚手架还会生成 `.github/workflows/publish.yml`：push tag `v<版本>` 时自动 `xen pack build . --targets ...` 全平台打包并 `xen publish --ci`。
 
 ## 5. `xen pack build`
 
 ```bash
-xen pack build . [-o out.xe]
+xen pack build . [-o out.xe] [--targets x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic] [--no-opt]
 ```
+
+| 参数 | 说明 |
+|------|------|
+| `build` | 动作关键字，可省略（`xen pack .` 等价） |
+| `[path]` | 模块目录，默认 `.`（须有 `x.mod.json`） |
+| `-o <out.xe>` | 输出路径，默认 `<模块名>.xe` |
+| `--targets ...` | 逗号分隔的目标平台，支持 `x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic`；未指定则只编当前平台 |
+| `--no-opt` | 关闭编译优化 |
 
 把模块整合为 `.xe` 自定义二进制容器（**非 zip**）：
 
@@ -168,14 +182,17 @@ XEPKG\0\0\0 | u32 version | manifest JSON | 文件段（path|arch|kind|data）
 
 - `export.x` 以严格导出模式编译为 `export.e`（导出面名字+种类：FUNC/CLASS/IFACE/BOX/CONST；重名直接编译报错）；
 - 入口编译为 `module/<名>.e`；
-- C++ 扩展自动扫描 `.c++/*.cpp`（编译）与 `<arch>/*.so`（直接打包），按 arch 标记（ANY/x86_64/x86/aarch64/armv7）。
+- C++ 扩展自动扫描 `.c++/*.cpp`（编译）与 `<arch>/*.so`（直接打包），按 arch 标记（ANY/x86_64/x86/aarch64/armv7/aarch64-bionic/armv7-bionic）；
+- 交叉编译 `i686/aarch64/armv7` 需对应交叉 g++；`*-bionic`（Android/Termux）需设置 `ANDROID_NDK` 指向 NDK 根目录。
 
 ## 6. `xen install`
 
 ```bash
-xen install <file.xe> [--local]
+xen install <file.xe> [--local]   # 安装指定 .xe
+xen install [--local]             # 无参数：解析清单 deps，逐个从 registry 安装并生成 x.lock.json
 ```
 
+- 无参数时读取当前目录 `x.json` / `x.mod.json` 的 `dependencies` / `deps`（键支持 `name`、`scope/name`、`@scope/name[@ver]`，值以数字开头视为精确版本，其余取 latest），逐个调用 `xen add` 安装并刷新 `x.lock.json`；
 - 只解出**当前平台**的 C++ 产物；包内有 C++ 段但缺当前平台 `.so` 时报错；
 - 装到「安装目录/.x/module/示例/」：`module/*.e`、`c++/<arch>/*.so`、`meta.json`、`export.e`；
 - 默认全局（`~/.x/module/`，`$X_HOME` 可覆盖），`--local` 装项目 `.x/module/`；
@@ -191,7 +208,76 @@ from demo import hello, VERSION
 
 import 2 精确导入命名冲突直接报错：`export.x` 内重名报「导出名冲突」，与当前作用域已有名字冲突报「导入名冲突」。
 
-## 7. `xen update`
+## 7. `xen add`
+
+```bash
+xen add @scope/name[@ver] [--local]
+```
+
+从 registry 查询包元信息并下载 `.xe`，校验 sha256 后复用 `xen install` 落地（默认全局，`--local` 装项目 `./.x`）。未指定版本时取服务端 `versions` 列表最后一项（latest）。GitHub 下载源自动套 `XEN_MIRRORS` 镜像前缀，镜像全失败再回退原站；`source_hash` 命中本地源缓存且 sha256 相符时跳过下载。成功后写入 `.xgit` 历史。
+
+```bash
+xen add @demo/hello
+xen add @demo/hello@1.2.0 --local
+```
+
+## 8. `xen search`
+
+```bash
+xen search <关键词>
+```
+
+请求 registry `/v1/search?q=...&limit=50`，列出包名、最新版本与描述；多个词用空格连接。
+
+```bash
+xen search json yaml
+```
+
+## 9. `xen info`
+
+```bash
+xen info @scope/name [@ver]
+```
+
+不带版本时打印描述、license、tags、repository 与全部版本；带版本时打印 sha256、size、deps 与下载源列表。版本也可写在包说明里（`@scope/name@ver`）。
+
+```bash
+xen info @demo/hello
+xen info @demo/hello 1.2.0
+```
+
+## 10. `xen publish`
+
+```bash
+xen publish [dir] [--to github,gitee] [--ci|--local] [--force|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]
+```
+
+把模块打包成 `.xe`、发到 GitHub/Gitee release，并向 registry 提交版本元信息（需 `XEN_REGISTRY_TOKEN`）。要点：
+
+- 包必须是模块（`x.mod.json`）；`scope` 可取清单 `scope`、`repository` 的 owner 或 `--scope`；
+- `--to` 为逗号分隔的 `github` / `gitee`（默认 `github`），每个目标需对应的 `XEN_GITHUB_TOKEN` / `XEN_GITEE_TOKEN`；
+- `--force` 与 `--republish` 互斥：前者只回填非二进制字段，后者重发 release 并更新 registry；`--ci` 与 `--local` 互斥，`--ci` 从 `GITHUB_REPOSITORY` / `GITHUB_REF`（去 `v` 的 tag）推断仓库与版本，须与清单版本一致；
+- `--url U` 只提交元信息、从第三方 URL 下载计算摘要；`--xe PATH` 复用已打包产物（CI 里先 `xen pack build . --targets ...`）；
+- 清单可选字段 `description` / `license` / `repository` / `tags` / `categories` / `scope` / `publish.targets`；`publish.README.md` 作为展示页文本（最大 200KB）。`categories` 为多分类数组，随发布一并提交。
+
+```bash
+xen publish . --to github,gitee
+xen publish --ci --xe demo-1.2.0.xe
+```
+
+## 11. `xen unpublish`
+
+```bash
+xen unpublish @scope/name [@ver]
+```
+
+需 `XEN_REGISTRY_TOKEN`（绑定 scope）。二次确认后从 registry 删除指定版本；不带版本则删除整包。服务端写 24h 墓碑，不可立即重发。
+
+```bash
+xen unpublish @demo/hello@1.2.0
+```
+
+## 12. `xen update`
 
 ```bash
 xen update            # 源顺序与 x.install.sh 一致
@@ -208,7 +294,7 @@ xen update            # 源顺序与 x.install.sh 一致
 `.sha256` 也按同一顺序回退获取（官方不可达时不会放弃校验）；校验不通过视为该源失败、继续下一个。
 Termux / Android 自动选 `*-bionic` 构建（glibc 二进制会被 bionic seccomp 以 SIGSYS 杀掉）。
 
-## 8. `xen cmd`（扩展 CLI 全局指令）
+## 13. `xen cmd`（扩展 CLI 全局指令）
 
 ```bash
 xen cmd register <name> <so>   # 注册：复制 .so 到 ~/.x/cmds/ 并写 ~/.x/cmds.json
@@ -219,7 +305,7 @@ xen <name> [args...]           # 派发：dlopen → lax_set_api → lax_extensi
 
 扩展也可以在运行期自注册（`lax_register_command` API，见 [扩展文档](EXTENSION.md)），由 xen 统一持久化。派发时返回进程退出码。
 
-## 9. `xen version`
+## 14. `xen version`
 
 ```text
 xen 1.0.0 (x-lang)
@@ -233,8 +319,13 @@ VM + JIT (x86-64/x86-32/arm64/arm32)
 
 | 变量 | 作用 |
 |------|------|
-| `X_HOME` | xen 全局安装目录（默认 `~/.x`）：`module/`（包）、`cmds/` 与 `cmds.json`（全局指令） |
-| `XEN_MIRRORS` | `xen update` 的镜像前缀列表（空格分隔） |
+| `X_HOME` | xen 全局安装目录（默认 `~/.x`）：`module/`（包）、`cache/`（registry 源缓存）、`cmds/` 与 `cmds.json`（全局指令） |
+| `XEN_MIRRORS` | GitHub 下载镜像前缀列表（空格分隔），`xen add` 与 `xen update` 共用 |
+| `XEN_REGISTRY_URL` | registry API 地址（默认 `https://api.rtcnnavext.de5.net`）；`XEN_REGISTRY` 为兼容旧别名（`xen add` 仍读它） |
+| `XEN_REGISTRY_TOKEN` | `xen publish` / `xen unpublish` 鉴权，绑定 scope |
+| `XEN_GITHUB_TOKEN` | `xen publish --to github` 发 release |
+| `XEN_GITEE_TOKEN` | `xen publish --to gitee` 发 release |
+| `ANDROID_NDK` | `xen pack --targets aarch64-bionic/armv7-bionic` 交叉编译所需的 NDK 根目录 |
 | `XEN_GITEE_REPO` / `XEN_GITEE_BASE` | `xen update` 的 Gitee 镜像仓库 / 基址（默认 `gitrtcn/x-lang`） |
 | `XEN_NO_GITEE=1` | `xen update` 跳过 Gitee 源 |
 | `LAX_JIT_TRACE=1` | 打印 JIT 函数调用跟踪（参数列表） |

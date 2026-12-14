@@ -2,6 +2,18 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。滚动构建见 [latest release](https://github.com/rxlang/x-lang/releases/tag/latest)。
 
+## Unreleased（v1.0.0 之后的滚动开发）
+
+### 2026-12-14
+
+- **registry 增强**：源缓存/多分类/README 展示页（`publish.README.md`）/版本历史；`xen install` 支持无参数解析 `x.json` 依赖并生成 `x.lock.json`；`add`/`install`/`publish` 记录 `source_hash`，版本历史落盘到项目根 `.xgit/`（`index.json` + `history.jsonl`）。
+- **CLI**：补全 registry 子命令 `search` / `info` / `publish` / `unpublish`；`pack` 支持 `--targets`，`publish` 支持 `--ci` 真实发版，`init` 生成 CI 模板；x86 交叉编译改用 `i686-linux-gnu-g++`。
+- **CI**：Gitee 异步同步、下载源改为 GitHub 优先；Gitee release 同步走海外加速器；release 任务串行化避免附件竞争；仅构建相关文件变更才触发构建。
+
+### 2026-12-13
+
+- CLI：Termux 临时目录兼容与简洁错误输出；`update` 改为 `releases/download/latest` 滚动资产。
+
 ## [1.0.0] - 2026-12-13
 
 首个正式版本。x-lang 是一门 Python 风格、图灵完备的动态脚本语言，`xen` 是其编译器 / 虚拟机 / JIT 一体化实现。

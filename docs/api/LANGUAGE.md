@@ -10,7 +10,7 @@
 # 单行注释，直到行尾
 
 if True:
-    print("缩进用一个 tab 或若干空格表示")
+    print("缩进用若干空格表示（不支持 tab）")
     if True:
         print("同一代码块内的缩进必须一致")
 ```
@@ -87,7 +87,7 @@ obj = Object { name: "test", nested: [1, 2] }
 | `bytearray` | 字节数组（可变，元素 `0..255`） | `bytearray(8)`、`bytearray("hi")` |
 | `bytes` | 字节序列（不可变） | `bytes([65, 66])` |
 
-用 `type(x)` 获取类型名（返回 `"<class 'int'>"` 形式的字符串），`typeof(x)` 返回短名（`"int"`），`isinstance(x, T)` 判断类型。
+用 `type(x)` 获取类型对象（`str(type(x))` 形如 `"<class 'int'>"`，`type(x).__name__` 为短名 `"int"`），`typeof x` 直接返回短名字符串（`"int"`），`isinstance(x, T)` 判断类型。
 
 ## 3. 运算符与优先级
 
@@ -597,12 +597,13 @@ raise MyError("自定义")           # 自定义异常类实例
 内建异常类（均可直接 `except` / `raise`）：
 
 ```
-Exception ├ ArithmeticError ├ ZeroDivisionError  └ OverflowError
-          ├ LookupError     ├ IndexError         └ KeyError
-          ├ TypeError  ValueError  NameError  AttributeError  AssertionError
-          ├ RuntimeError    ├ NotImplementedError └ RecursionError
-          └ OSError ├ IOError ├ ImportError ├ StopIteration
-                    ├ KeyboardInterrupt └ SystemExit
+Exception ├ ArithmeticError ── ZeroDivisionError / OverflowError
+          ├ LookupError ────── IndexError / KeyError
+          ├ RuntimeError ───── NotImplementedError / RecursionError
+          ├ OSError ────────── IOError
+          └ TypeError / ValueError / NameError / AttributeError /
+            AssertionError / ImportError / StopIteration /
+            KeyboardInterrupt / SystemExit
 ```
 
 异常对象接口：`str(e)` → 消息、`repr(e)` → `ValueError('坏值')`、

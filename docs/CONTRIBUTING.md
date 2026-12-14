@@ -43,7 +43,7 @@ sh tests/pkg_e2e.sh
 
 # 调试选项
 ./build/native/xen run --trace tests/full_test.x
-LAX_JIT_TRACE=1 ./build/native/xen run tests/full_test.x
+LAX_JIT_STATS=1 ./build/native/xen run tests/full_test.x   # JIT 编译成功/失败统计
 LAX_JIT_DUMP=1 ./build/native/xen run tests/full_test.x    # JIT 编译诊断
 LAX_SAMPLE=1 ./build/native/xen run tests/full_test.x      # 1ms 采样剖析
 LAX_JIT_DENY=OP_LOAD_ATTR ./build/native/xen run tests/jit_semantics.x  # 二分定位
@@ -76,7 +76,7 @@ JIT 三模式一致性比对是硬性门禁。
 | `src/ext_api.cpp`、`abi.h` | 扩展 ABI（含全局注册指令 `lax_register_command`） |
 | `src/pkg.{h,cpp}` | 包机制：清单读写、`.xe` 容器、`_x_` 缓存、C++ 扩展编译、路径解析 |
 | `src/sqlmod.cpp` | `sql` 模块（内嵌 SQLite）与 `registry` 模块（类 Windows 注册表） |
-| `src/main.cpp` | xen CLI（run/ast/build/init/pack/install/update/cmd）与动态派发 |
+| `src/main.cpp` | xen CLI（run/ast/build/init/pack/install/add/search/info/publish/unpublish/update/cmd）与动态派发 |
 | `third_party/sqlite/` | vendored SQLite amalgamation（公有领域，**必须按 C 编译**） |
 
 架构细节见 [架构文档](ARCHITECTURE.md)。

@@ -215,7 +215,7 @@ Exception
 | JIT | 基于内嵌 SLJIT；x86-64 / x86-32 / arm64 / arm32 单后端（全平台可 JIT；32 位标量运算回退助手）；循环函数首调即编译、其余阈值可配（默认 8）；支持调用、全局读写、属性读写、下标、容器、迭代、整数/浮点运算与比较的本地代码生成（属性/全局读走单态 IC，引用计数内联）；三模式语义一致性测试 |
 | IR 序列化 | 二进制格式 `LAXIR\0` + 版本（当前 v4）+ 常量池/名字池/函数表等；v4 新增导出面、注册表种子、包名/版本、内嵌包段 |
 | 独立打包 | `xen build` 将自身可执行文件 + IR + `LAXTRAIL` trailer 拼接；项目模式内嵌依赖与注册表种子 |
-| 包管理（xen） | `xen init/pack/install`：x.json / x.mod.json / x.lock.json 清单（npm 式 scripts/dependencies/registry）、`.xe` 二进制容器（元信息 + `.e` + 各平台 C++ 扩展按 arch 标记）、全局 `~/.x/module/` 安装、sha256 integrity 锁定 |
+| 包管理（xen） | `xen init/pack/install/add/search/info/publish/unpublish`：x.json / x.mod.json / x.lock.json 清单（npm 式 scripts/dependencies/registry）、`.xe` 二进制容器（元信息 + `.e` + 各平台 C++ 扩展按 arch 标记）、全局 `~/.x/module/` 安装、sha256 integrity 锁定、`.xgit/` 本地版本历史 |
 | import 2 | `from m import a, b` 精确导入；`src/export.x` 导出面支持函数/类/接口/boxing/常量；命名冲突（导出重名 / 导入与作用域冲突）直接编译报错；解析顺序：内置模块 → 内嵌包 → 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/` |
 | `_x_` 缓存 | 编译产物缓存在源码旁 `_x_/<entry>.e`（指纹 = 路径+mtime+size），全命中直接复用 |
 | SQL API | `sql` 模块（SQLite 3.49 内嵌单文件）：Connection/Statement、exec/query/prepare/bind/step |
@@ -223,7 +223,7 @@ Exception
 | 扩展 CLI | `lax_register_command` 注册全局指令，`xen cmd` 管理，`xen <name>` dlopen 派发 `lax_cmd_main` |
 | 发行版 | `x.install.sh` 一键安装（多镜像 + sha256）、`xen update` 自更新、CI 六平台自动发布 release（含 `latest.json` 清单） |
 | 错误诊断 | 带文件/行/列的 `XError`，运行时错误附调用回溯 |
-| 调试 | `--trace` 执行跟踪、`LAX_JIT_TRACE` JIT 跟踪、`--jit-threshold N` 阈值调节、`LAX_JIT_DUMP` 编译诊断、`LAX_SAMPLE=1` 采样剖析、`LAX_PROF=1` 指令频次统计 |
+| 调试 | `--trace` 执行跟踪、`LAX_JIT_STATS=1` 编译统计（成功/失败原因）、`--jit-threshold N` 阈值调节、`LAX_JIT_DUMP` 编译诊断、`LAX_SAMPLE=1` 采样剖析、`LAX_PROF=1` 指令频次统计 |
 
 详见 [架构文档](ARCHITECTURE.md)。
 

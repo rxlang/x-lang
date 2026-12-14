@@ -51,7 +51,7 @@
 | [VM 实现](Achieve/VM.md) | 执行帧、主循环、调用链、异常传播与回溯、生成器 |
 | [JIT 实现](Achieve/JIT.md) | 热点探测、指令子集、IC、慢速路径助手、异常通道 |
 | [对象模型实现](Achieve/OBJECTS.md) | 值表示与哨兵、引用计数、隐藏类、字典/全局表布局 |
-| [标准库实现](Achieve/STDLIB.md) | 单文件库选型、模块接入、25 模块实现要点 |
+| [标准库实现](Achieve/STDLIB.md) | 单文件库选型、模块接入、23 模块实现要点 |
 | [SQL 与注册表实现](Achieve/SQL_REGISTRY.md) | SQLite 接入、句柄与实例、注册表键值模型、WAL、项目注册表播种 |
 | [并发实现](Achieve/CONCURRENCY.md) | `go`、`chan`、`select`、`await`、`defer` 的运行时支撑 |
 | [打包与扩展实现](Achieve/PACKAGING.md) | IR 序列化、`xen build` 自拼接、`.so` 加载与内嵌、`.xe` 容器、清单与锁、`_x_/` 缓存 |

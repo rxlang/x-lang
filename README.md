@@ -16,7 +16,7 @@
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，**30 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，以及 `sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表）；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
-- **工程能力**：IR 可序列化为二进制（v4），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
+- **工程能力**：IR 可序列化为二进制（v4），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`add`/`search`/`info`/`publish`/`unpublish`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
 
@@ -88,15 +88,20 @@ xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）
 | `xen ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
 | `xen build <file.x\|.> [-o out] [--ext e.cpp]` | 打包为独立可执行文件；项目目录可整包（含内嵌依赖） |
 | `xen init <name> [--module]` | 创建应用项目（x.json）/ 模块（x.mod.json）脚手架 |
-| `xen pack build [path] [-o out.xe]` | 构建模块并打包为 `.xe`（元信息 + .e + 各平台 C++ 扩展） |
-| `xen install <file.xe> [--local]` | 安装 `.xe` 包（默认全局 `~/.x/module/`，`--local` 装项目 `.x/`） |
+| `xen pack build [path] [-o out.xe] [--targets ...]` | 构建模块并打包为 `.xe`（元信息 + .e + 各平台 C++ 扩展） |
+| `xen install [file.xe] [--local]` | 安装 `.xe` 包（默认全局 `~/.x/module/`，`--local` 装项目 `.x/`）；无参数则解析项目 `x.json`/`x.mod.json` 的 `dependencies` 逐个安装并生成 `x.lock.json` |
+| `xen add @scope/name[@ver] [--local]` | 从 registry 下载并安装包（GitHub 源自动走镜像） |
+| `xen search <关键词>` | 搜索 registry 中的包 |
+| `xen info @scope/name [@ver]` | 查看包 / 版本详情 |
+| `xen publish [dir] [--to github,gitee] [--ci\|--local] [--force\|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]` | 打包并发 release + 提交 registry |
+| `xen unpublish @scope/name [@ver]` | 从 registry 删除版本 / 整包（需二次确认） |
 | `xen update` | 更新 x 语言到最新 release（多镜像 + sha256 校验） |
 | `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（`xen <name>` 派发扩展 CLI） |
 | `xen version` | 版本、构建 commit 与平台信息 |
 
-`run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
+`run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。registry 相关环境变量：`XEN_REGISTRY_URL`（API 地址）、`XEN_REGISTRY_TOKEN`（publish/unpublish 鉴权）、`XEN_GITHUB_TOKEN` / `XEN_GITEE_TOKEN`（发 release）、`XEN_MIRRORS`（下载镜像前缀）。详细接口见 [CLI 文档](docs/api/CLI.md)。
 
-**包机制**：`x.json`（应用清单，含 npm 式 `scripts`/`dependencies`/`registry`）与 `x.mod.json`（模块清单，`export`/`cxx`/`deps`）声明项目，`x.lock.json` 锁定依赖版本。模块的 `src/export.x` 声明导出面（函数/类/接口/boxing/常量），import 2 支持 `from m import a, b` 精确导入，命名冲突直接编译报错。运行时解析顺序：内置模块 → 内嵌包（`xen build .` 焊入）→ 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`。编译产物缓存在源码旁 `_x_/` 目录（`.e`），源码不变直接复用。
+**包机制**：`x.json`（应用清单，含 npm 式 `scripts`/`dependencies`/`registry`）与 `x.mod.json`（模块清单，`export`/`cxx`/`deps`）声明项目，`x.lock.json` 锁定依赖版本。模块的 `src/export.x` 声明导出面（函数/类/接口/boxing/常量），import 2 支持 `from m import a, b` 精确导入，命名冲突直接编译报错。运行时解析顺序：内置模块 → 内嵌包（`xen build .` 焊入）→ 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`。编译产物缓存在源码旁 `_x_/` 目录（`.e`），源码不变直接复用；`add`/`install`/`publish` 会把版本历史记到项目根 `.xgit/`（`index.json` + `history.jsonl`，不上传）。
 
 ## 预编译构建与自动更新
 

@@ -35,6 +35,7 @@ mymod/
 ├── src/
 │   ├── main.x      # 自测入口（不导出）
 │   └── export.x    # 导出面（x.mod.json 的 export）
+├── .github/workflows/publish.yml  # push tag v<ver> 自动 pack 全平台 + publish
 └── .c++/           # 可选的 C++ 扩展（纯 .x 模块可整个删掉）
     ├── demo.cpp
     └── x86_64/demo.so
@@ -71,7 +72,7 @@ mymod/
 |------|------|
 | `entry` | 默认入口脚本；`xen run`（无参数）与该目录下 `xen build .` 使用 |
 | `scripts` | **npm 式自定义指令**：`xen <名字>` 直接触发。值为 `.x` 路径时用 VM 直接跑；否则交给 `sh -c`（可再带参数） |
-| `dependencies` | 依赖的模块名 → 版本；`xen build .` 会把对应包的 `export.e` 焊进产物 |
+| `dependencies` / `deps` | 依赖键 → 版本；键支持 `name`、`scope/name`、`@scope/name[@ver]`（值以数字开头为精确版本，否则取 latest）。`xen build .` 会把对应包的 `export.e` 焊进产物；无参数 `xen install` 会从 registry 逐个安装并写 `x.lock.json` |
 | `registry` | 项目级注册表初始内容；编译期焊入 IR，运行时首次打开 `registry.open("project")` 时播种 |
 
 ### `x.mod.json`（模块）
@@ -163,7 +164,7 @@ import demo                      # 也可整模块导入，用 demo.hello(...)
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- **arch**：`ANY` / `x86_64` / `x86` / `aarch64` / `armv7`（C++ 产物按平台区分，`.e` 与元信息为 `ANY`）
+- **arch**：`ANY` / `x86_64` / `x86` / `aarch64` / `armv7` / `aarch64-bionic` / `armv7-bionic`（C++ 产物按平台区分，`.e` 与元信息为 `ANY`；`*-bionic` 用于 Android/Termux）
 - **kind**：`module.e` / `export.e` / `so` / `meta` / `other`
 
 单文件、可自描述、按平台筛选，无需解压即可读取清单——这是不用 zip 的原因。
@@ -173,6 +174,7 @@ import demo                      # 也可整模块导入，用 demo.hello(...)
 ```bash
 xen install demo.xe            # 全局：$X_HOME（默认 ~/.x）
 xen install demo.xe --local    # 项目本地：./.x
+xen install                    # 无参数：解析清单 deps，从 registry 逐个安装并生成 x.lock.json
 ```
 
 ```
@@ -213,7 +215,32 @@ $X_HOME/
 全部命中才复用，任一变化即重编译。删掉 `_x_/` 目录就强制重编。
 缓存只影响启动耗时，不改变语义。
 
-## 7. 完整工作流
+## 7. registry 源缓存与 `.xgit`
+
+`xen add` 下载的包按 `source_hash` 缓存复用：
+
+```
+$X_HOME/
+└── cache/
+    └── <scope>/
+        └── <name>/
+            ├── 1.2.0-<source_hash 前16位>.xe
+            └── 1.2.0-<...>.xe.meta   # source_hash / sha256 / size / cached_at
+```
+
+命中条件：`.meta` 里的 `source_hash` 与服务端一致，且本地 `.xe` 的 sha256 等于服务端 `sha256`；命中则跳过下载。GitHub 源下载前自动套 `XEN_MIRRORS` 镜像前缀，镜像全失败再回退原站。
+
+项目根目录的 `.xgit/` 是本地版本账本（与 `.git` 对应）：
+
+```
+.xgit/
+├── index.json       # 当前已安装版本：@scope/name → {version, source_hash, op}
+└── history.jsonl    # 逐条追加 add / install / publish 记录
+```
+
+每条记录含 `op`、`package`、`version`、`source_hash`、`at` 以及当时的 `git_head`。`xen add` / `xen install` / `xen publish` 成功后都会写入。
+
+## 8. 完整工作流
 
 ```bash
 # 1. 写模块
@@ -243,7 +270,7 @@ xen run src/main.x
 xen build . -o app
 ```
 
-## 8. 与 npm 的对照
+## 9. 与 npm 的对照
 
 | npm | xen | 说明 |
 |-----|-----|------|
@@ -253,11 +280,15 @@ xen build . -o app
 | `npm run <script>` | `xen <script>` | 无需 `run` 前缀 |
 | `npm pack` | `xen pack build` | 产物为 `.xe` 容器 |
 | `npm install <tgz>` | `xen install <xe>` | 默认全局，`--local` 装项目 |
+| `npm install`（无参） | `xen install` | 解析清单 deps，从 registry 安装并写 `x.lock.json` |
+| `npm i @scope/name` | `xen add @scope/name` | 从 registry 下载，命中源缓存则跳过下载 |
 | `npm i -g` | `xen install`（默认） | `$X_HOME/module/` 全局可 `import` |
+| `npm search` / `npm view` | `xen search` / `xen info` | registry 查询包 / 版本详情 |
+| `npm publish` / `npm unpublish` | `xen publish` / `xen unpublish` | 发 release + 提交 / 删除 registry 版本 |
 | `npx` | `xen <name>` | 全局注册指令由 `xen cmd` 管理 |
 | `node` | `xen run` | 同一二进制 |
 
-## 9. 与注册表的关系
+## 10. 与注册表的关系
 
 包可以携带**初始注册表内容**：应用在 `x.json` 的 `registry` 段声明键值，`xen run` 与
 `xen build .` 都会把它焊进 IR（`IRProgram::registrySeed`）；程序里首次

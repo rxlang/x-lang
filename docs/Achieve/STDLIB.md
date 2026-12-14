@@ -4,7 +4,7 @@
 
 ## 1. 设计动机
 
-初版标准库是"能跑就行"的简化实现：手写 JSON 解析（转义不全、无缩进）、math 仅 14 个函数、os 仅 4 个函数、无 hashlib/base64/uuid 等常见模块。本轮按"满血版"目标重构：**复用成熟单文件 C++ 库 + C++17 标准库快速包装**，把标准库扩展到 25 个满血模块（与内核模块及 `sql`/`registry` 合计 30 个可导入模块），同时保持 JIT 无关、四平台可编译、JIT/解释器语义一致。
+初版标准库是"能跑就行"的简化实现：手写 JSON 解析（转义不全、无缩进）、math 仅 14 个函数、os 仅 4 个函数、无 hashlib/base64/uuid 等常见模块。本轮按"满血版"目标重构：**复用成熟单文件 C++ 库 + C++17 标准库快速包装**，把标准库扩展到 23 个满血模块（与内核模块 `sys`/`argparse`/`ast`/`tokenize`/`re` 及 `sql`/`registry` 合计 30 个可导入模块），同时保持 JIT 无关、四平台可编译、JIT/解释器语义一致。
 
 ## 2. 单文件库选型
 
@@ -37,7 +37,7 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
 }
 ```
 
-`createExtendedModule`（stdlib.cpp）按名字分派到 25 个 `modXxx(vm)` 创建函数，每个函数用 `vm.registerBuiltinInModule(m, name, fn)` 注册 native 函数。`VM::builtinModule` 负责惰性创建与缓存（引用计数 + 模块表）。
+`createExtendedModule`（stdlib.cpp）按名字分派到 23 个 `modXxx(vm)` 创建函数，每个函数用 `vm.registerBuiltinInModule(m, name, fn)` 注册 native 函数。`VM::builtinModule` 负责惰性创建与缓存（引用计数 + 模块表）。
 
 编译器侧 `isBuiltinModuleName` 维护内置模块名清单，`import urllib.parse` 走 `IRMOD_BUILTIN`；`urllib.parse` 绑定名为 `urllib`，故 `modUrllib` 返回的模块暴露 `.parse` 子模块属性。
 
@@ -100,7 +100,7 @@ inst->attrs["method"] = Value(fn);
 
 ## 6. 测试与验证
 
-- `tests/stdlib.x`：约 170 条断言覆盖全部 24 模块，确定性输出（随机只测范围/长度，不测具体值）。
+- `tests/stdlib.x`：约 170 条断言覆盖全部 23 模块，确定性输出（随机只测范围/长度，不测具体值）。
 - 已接入 `make test`（功能测试 + JIT 三模式一致性）与 `make test-cross`（arm/arm64/x86-32 的 qemu JIT 一致性）。
 - 结果：`make test` 全绿；`make test-cross` 三平台 × 三测试文件全部 JIT 一致。
 - xhash 算法正确性由标准测试向量在独立小程序中验证（见本文 §2）。

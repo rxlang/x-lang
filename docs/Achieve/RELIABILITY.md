@@ -15,7 +15,7 @@
 
 | 问题 | 修复 |
 |------|------|
-| `Obj::refcount` 为非原子 `uint32_t`，goroutine 共享对象时 TSAN 报竞态 | 改为 `std::atomic<uint32_t>`，`incref/decref` 用 `fetch_add/fetch_sub(acq_rel)` |
+| `Obj::refcount` 为非原子 `uint32_t`，goroutine 共享对象时 TSAN 报竞态 | 改为 `std::atomic<uint32_t>`；单线程仍走非原子快路径（与 CPython 同成本），`go` 创建线程前置位 `g_sharedRefs`，此后 `incref/decref` 统一走 `fetch_add/fetch_sub(acq_rel)` 原子路径且不回退 |
 | `VM::inGoroutine` 为普通成员，跨线程读写本身即竞态，且子线程会误读主线程值而错误启用 JIT | 改为 `static thread_local bool`，子线程入口置 `true` |
 | `JitEngine` 的 `counts/cache/disabled/regions` 无锁，TSAN 报哈希桶竞态 | 加 `std::mutex mu`，`lookup/recordCall/allocExec/析构` 全部加锁；编译在锁外执行 |
 | `ModuleObj::attrs` 全局读写无锁，goroutine 导入/赋值与主线程 rehash 竞态 | 加 `mu` 与 `getGlobal/setGlobal` 线程安全方法 |

@@ -52,8 +52,9 @@ struct Value { uint64_t tag; union { bool b; int64_t i; double d; Obj* obj; } u;
 | x86-32 | 12 | 7 | **越界**：S5=7 与 R6=7 冲突 |
 | arm32 | 12 | 8 | **越界** |
 
-→ 32 位目标 `sljit_sw` 只有 32 位，无法承载 64 位整数载荷，**JIT 在 32 位目标上根本不可用**。
-处理：`createAssembler()` 在 `sizeof(sljit_sw) < 8` 时返回 `nullptr`，JIT 自动降级为纯解释器。
+→ 这是审计初期的结论，后来已被推翻：32 位目标虽无法用单个 `sljit_sw` 承载 64 位载荷，但
+通过寄存器预算收缩、8 字节位级搬运与标量运算回退 C 助手，**32 位 JIT 已重新启用**。
+`createAssembler()` 现在始终返回 `SljitAssembler`，不再降级为纯解释器；详见本文 §6、§7。
 
 ---
 
@@ -107,7 +108,7 @@ struct Value { uint64_t tag; union { bool b; int64_t i; double d; Obj* obj; } u;
 
 ## 5. 交叉编译实测（2026-12-09）
 
-- `make arm64` 成功：产物 `build/arm64/lax` 为 `ELF 64-bit LSB pie executable, ARM aarch64`，
+- `make arm64` 成功：产物 `build/arm64/xen` 为 `ELF 64-bit LSB pie executable, ARM aarch64`，
   使用 `aarch64-linux-gnu-g++ -march=armv8-a`，SLJIT 的 ARM64 后端随 `sljitLir.c` 一并编译。
 - 编译时仅有既有的 `-Wswitch` / `-Wparentheses` 警告，无错误。
 - `make arm` 成功：产物为 `ELF 32-bit LSB pie executable, ARM, EABI5`，qemu-arm 下运行

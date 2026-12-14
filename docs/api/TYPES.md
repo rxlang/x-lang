@@ -164,7 +164,7 @@ shared.n = shared.n + 1
 lock.release()
 ```
 
-> x-lang 目前没有 `try` / `finally` 语法，共享状态需自行确保 `release()` 被调用。
+> x-lang 支持 `try` / `except` / `finally`（见 [语言参考](LANGUAGE.md)），共享状态可用 `try/finally` 确保 `release()` 被调用。
 
 ## 8. 数值
 

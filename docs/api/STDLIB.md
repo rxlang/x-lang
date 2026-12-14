@@ -4,8 +4,8 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 
 | 来源 | 模块 |
 |------|------|
-| C++17 标准库直接包装 | `sys` `os` `time` `random` `math` `re` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil` |
-| header-only 单文件库 | `json`（[nlohmann/json v3.11.3]）、`hashlib` `base64` `binascii`（[xhash.h]，自写单文件，MD5/SHA1/SHA256/SHA512/CRC32） |
+| C++17 标准库直接包装 | `sys` `os` `time` `random` `math` `re` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil` `uuid` `urllib.parse` |
+| header-only 单文件库 | `json`（[nlohmann/json v3.11.3]）、`hashlib` `base64` `binascii`（[xhash.h]，自写单文件，MD5/SHA1/SHA256/SHA512/CRC32）、`sql` `registry`（SQLite amalgamation，WAL；registry 为类 Windows 注册表） |
 | 语言内核 | `argparse` `ast` `tokenize` |
 
 > 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
@@ -116,7 +116,7 @@ assert h.hexdigest() == "90015098...f72"
 
 ## 10. `uuid` — UUID
 
-`uuid4()`（随机，版本 4）、`uuid1()`（简化）、`uuid5(ns,name)` / `uuid3(ns,name)`（基于 SHA1）；常量 `NAMESPACE_DNS` `NAMESPACE_URL`。
+`uuid4()`（随机，版本 4）、`uuid1()`（简化）、`uuid5(ns,name)`（基于 SHA1）；常量 `NAMESPACE_DNS` `NAMESPACE_URL`。
 
 ## 11. `urllib.parse` — URL 编码
 

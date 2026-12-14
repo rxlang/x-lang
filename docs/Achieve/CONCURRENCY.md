@@ -5,7 +5,8 @@
 x-lang 的并发由五个特性组成：`go`、`chan`、`select`、`await`、`defer`，另有同步原语 `Lock`。它们共享一套指令扩展，但实现机制各不相同。
 
 **线程安全基线**（改造后，经 TSAN 验证无 data race）：
-- `Obj::refcount` 为 `std::atomic<uint32_t>`，`incref/decref` 用 `fetch_add/fetch_sub(acq_rel)`；
+- `Obj::refcount` 为 `std::atomic<uint32_t>`；`incref/decref` 默认走非原子快路径，第一个
+  `go` 创建线程前把 `g_sharedRefs` 置位，此后统一切到 `fetch_add/fetch_sub` 原子路径，且永不回退；
 - `ModuleObj::attrs` 由 `std::mutex` 保护，全局读写走 `getGlobal/setGlobal`；
 - `VM::callStack` 与 `VM::inGoroutine` 均为 `thread_local`；
 - `JitEngine` 状态由互斥锁保护，goroutine 内禁用 JIT。
@@ -170,7 +171,7 @@ class Counter:
 |------|------|
 | `thread_local callStack` | 每个线程独立回溯栈，避免并发执行时帧指针串扰 |
 | `thread_local inGoroutine` | 子线程独立标志，禁用 JIT；避免普通成员跨线程读写竞态 |
-| `std::atomic refcount` | 对象引用计数原子化，`incref/decref` 用 `fetch_add/fetch_sub(acq_rel)` |
+| `std::atomic refcount` | 引用计数字段为原子类型；单线程走非原子快路径，`go` 置位 `g_sharedRefs` 后切到 `fetch_add/fetch_sub(acq_rel)` 原子路径 |
 | `ModuleObj::mu` | 全局命名空间 `attrs` 加锁，`getGlobal/setGlobal` 线程安全 |
 | `JitEngine::mu` | JIT 引擎 `counts/cache/disabled/regions` 加锁 |
 | `modMutex` | 模块加载/创建加锁，避免重复创建 |
