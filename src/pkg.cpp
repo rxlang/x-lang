@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
+#include <dirent.h>
 
 namespace lax {
 
@@ -212,6 +213,35 @@ bool pkgFindInstalledExport(const std::string& name, std::vector<uint8_t>& out,
     return false;
 }
 
+bool pkgFindInstalledSo(const std::string& name, std::string* soPath) {
+    // 原生包：模块目录下的 c++/<当前arch>/*.so，先项目本地后全局。
+    // 一个原生包可能含多个 .so，取第一个（扩展入口自行注册模块/函数）。
+    std::string roots[2] = {
+        pathJoin(pkgModuleDir(name, true), "c++"),
+        pathJoin(pkgModuleDir(name, false), "c++"),
+    };
+    std::string arch = pkgArchName(pkgCurrentArch());
+    for (auto& root : roots) {
+        std::string dir = pathJoin(root, arch);
+        DIR* d = opendir(dir.c_str());
+        if (!d) continue;
+        std::string found;
+        while (struct dirent* e = readdir(d)) {
+            std::string fn = e->d_name;
+            if (fn.size() > 3 && fn.substr(fn.size() - 3) == ".so") {
+                found = pathJoin(dir, fn);
+                break;
+            }
+        }
+        closedir(d);
+        if (!found.empty()) {
+            if (soPath) *soPath = found;
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------- 哈希
 std::string pkgSha256Hex(const std::string& data) {
     xhash::detail::SHA256 h;
@@ -250,6 +280,7 @@ bool pkgLoadManifest(const std::string& dir, PkgManifest& out, std::string* err)
     }
     out.dir = dir;
     out.rawJson = j.dump(2);
+    out.isNative = j.value("native", false);
     out.name = j.value("name", "");
     out.version = j.value("version", "0.0.0");
     if (out.name.empty()) {

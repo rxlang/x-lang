@@ -6,6 +6,8 @@
 
 ### 2026-12-14
 
+- **原生包机制**：`x.mod.json` 支持 `native: true` —— API 由 `c++/<arch>/*.so` 提供，`xen pack` 不生成 `export.e`；`import` 时 VM 自动 dlopen 已安装包的平台 `.so` 并取回扩展注册的模块（`pkgFindInstalledSo` + `builtinModule`），安装后无需 `--ext` 即可 import。首个实战包 `@rxlang/flsdk`（C++17，15 模块前缀/153 函数）。
+- **CLI**：帮助文本重构为内置数据表（`src/cli_text.h`），`xen help` 分页 + `xen help <命令>` 详情；终端颜色（`src/cli_style.h`，错误/警告/提示/成功/运行时错误着色，`NO_COLOR`/非 TTY 自动降级）；修复 `cmdAdd` 读 `XEN_REGISTRY` 与 `cmdPack` 不解析 `--local`。
 - **registry 增强**：源缓存/多分类/README 展示页（`publish.README.md`）/版本历史；`xen install` 支持无参数解析 `x.json` 依赖并生成 `x.lock.json`；`add`/`install`/`publish` 记录 `source_hash`，版本历史落盘到项目根 `.xgit/`（`index.json` + `history.jsonl`）。
 - **CLI**：补全 registry 子命令 `search` / `info` / `publish` / `unpublish`；`pack` 支持 `--targets`，`publish` 支持 `--ci` 真实发版，`init` 生成 CI 模板；x86 交叉编译改用 `i686-linux-gnu-g++`。
 - **CI**：Gitee 异步同步、下载源改为 GitHub 优先；Gitee release 同步走海外加速器；release 任务串行化避免附件竞争；仅构建相关文件变更才触发构建。

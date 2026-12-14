@@ -145,6 +145,29 @@ import demo                      # 也可整模块导入，用 demo.hello(...)
 作用域规则与语言一致：函数/类/接口体开新作用域（形参先入集合），`if`/`try`/`for`/`while`/
 `with`/`match` 子块与所在作用域同级。
 
+### 原生包（`native: true`）
+
+API 由 C++ 扩展 `.so` 提供、没有 `.x` 导出面的包，称**原生包**。清单里标记：
+
+```json
+{
+  "name": "flsdk", "version": "5.2.0", "entry": "src/main.x",
+  "cxx": ["flsdk"], "native": true, "deps": {}
+}
+```
+
+- `xen pack` 遇到 `native: true` **不生成 `export.e`**，只把 `c++/<arch>/*.so` 原样收进 `.xe`。
+- 用户 `xen add/install` 后，`.so` 落地到 `$X_HOME/module/<name>/c++/<arch>/`。
+- `import <name>` 时：`builtinModule` 在内置模块与 `export.e` 都未命中后，自动查找并 dlopen 该 `.so`；扩展的 `lax_extension_register` 通过 `lax_register_function(vm, "<name>", ...)` 注册模块与函数，VM 取回该模块。
+- 因此原生包**安装后直接 `import`，无需 `xen run --ext`**。`xen build` 时同样可用（构建期内嵌或运行时加载均可）。
+
+原生包约束：
+- `.so` 需导出 `lax_extension_register`（以及可选的 `lax_set_api`），用 `src/abi.h` 的稳定 ABI。
+- 按平台提供 `c++/<arch>/*.so`；安装端只落地当前 arch，缺当前平台产物会在 `xen add` 时报错。
+- `.so` 内若依赖第三方动态库（如 zlib），目标机器需有对应运行库；尽量静态链接或仅依赖系统常见库。
+- x 扩展 ABI 仅标量（int/float/bool/string）：复杂值用 JSON 字符串跨边界，x 侧用 `json.loads` 解析；C++ 异常转成带 `__error__` 的 JSON 字符串返回。
+- 参考实现与首个实战包：`@rxlang/flsdk`（15 模块前缀 / 153 函数）。
+
 ## 4. `.xe` 容器
 
 `xen pack build` 的产物是**自定义二进制容器**（不是 zip/tar）：

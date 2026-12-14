@@ -1980,6 +1980,7 @@ ModuleObj* VM::builtinModule(const std::string& name) {
         return it->second.as<ModuleObj>();
     }
     ModuleObj* mod = createBuiltinModule(*this, name);
+    bool fromNativePkg = false;  // .so 加载路径：模块已由 register_function 缓存，勿重复接管
     if (!mod) {
         // import 2：内置未命中 → 查内嵌包（xen build 焊进来的）→ 查已安装包
         std::vector<uint8_t> irBytes;
@@ -1993,11 +1994,31 @@ ModuleObj* VM::builtinModule(const std::string& name) {
             if (pkgFindInstalledExport(name, irBytes, &path)) { /* 已填充 irBytes */ }
         }
         if (!irBytes.empty()) mod = loadPkgModule(name, irBytes);
+        // 原生包：export.e 未命中时，查已安装包的当前平台 .so 并 dlopen。
+        // 扩展的 lax_extension_register 会通过 register_function 把模块注册进
+        // builtinModules[name]，这里取回。多平台 .so 由安装端按 arch 落地。
+        if (!mod) {
+            std::string soPath;
+            if (pkgFindInstalledSo(name, &soPath)) {
+                loadExtension(soPath);
+                auto reg2 = builtinModules.find(name);
+                if (reg2 != builtinModules.end()) {
+                    mod = reg2->second.as<ModuleObj>();
+                    fromNativePkg = true;
+                }
+            }
+        }
     }
     if (!mod) throw RuntimeError(strfmt("ImportError: 未知模块 '", name, "'"));
     mod->setGlobal("__name__", Value(makeStr(name)));   // 内置模块同样可自省
-    builtinModules[name] = Value(mod);   // 缓存持有 refcount=1
-    mod->incref();                       // 调用方持有独立引用
+    if (fromNativePkg) {
+        // 模块已由 register_function 存入 builtinModules（Value 接管语义），
+        // 这里只需给调用方一份独立引用，不可再次写入 map（否则旧 Value 析构会 decref 掉 map 的那份）。
+        mod->incref();
+    } else {
+        builtinModules[name] = Value(mod);   // 缓存持有 refcount=1
+        mod->incref();                       // 调用方持有独立引用
+    }
     return mod;
 }
 

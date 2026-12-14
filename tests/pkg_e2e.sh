@@ -121,6 +121,33 @@ check "xen mycmd 派发（rc=7）" $([ $? -eq 0 ] && [ $rc -eq 7 ]; echo $?)
 "$XEN" cmd remove mycmd >/dev/null 2>&1
 check "cmd remove" $?
 
+# ---- 10. 原生包：native:true 的 .xe 安装后 import 自动加载 c++/<arch>/*.so ----
+# 编译一个把函数注册到模块 nativepkg 的扩展。
+NP_ARCH="$("$XEN" version >/dev/null 2>&1; uname -m)"
+[ "$NP_ARCH" = "aarch64" ] && NP_ARCH=aarch64
+[ "$NP_ARCH" = "armv7l" ] && NP_ARCH=armv7
+mkdir -p "np/.c++/$NP_ARCH"
+cat > np_ext.cpp <<'EOF'
+#include "abi.h"
+static LaxValue* answer(LaxVM*, LaxValue**, int, void*) { return lax_value_int(42); }
+extern "C" void lax_extension_register(LaxVM* vm) {
+    lax_register_function(vm, "nativepkg", "answer", answer, nullptr);
+}
+EOF
+g++ -shared -fPIC -O2 -std=c++17 -I"$SRC" -o "np/.c++/$NP_ARCH/np.so" np_ext.cpp
+mkdir -p np/src
+printf 'def placeholder():\n    return 0\n' > np/src/main.x
+cat > np/x.mod.json <<'EOF'
+{"name":"nativepkg","version":"1.0.0","entry":"src/main.x","cxx":["np"],"native":true,"deps":{}}
+EOF
+"$XEN" pack np -o np.xe >/dev/null 2>&1
+check "native 包 pack（无 export.e）" $?
+"$XEN" install np.xe >/dev/null 2>&1
+check "native 包 install" $?
+out="$(printf 'from nativepkg import answer\nprint(answer())\n' > np_test.x; "$XEN" run np_test.x 2>&1)"
+echo "$out" | grep -q '^42$'
+check "native 包 import 自动加载 .so" $?
+
 if [ "$fail" = 0 ]; then
     echo "PKG E2E ALL PASSED"
 else

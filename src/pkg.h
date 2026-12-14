@@ -33,6 +33,10 @@ std::string pkgModuleDir(const std::string& name, bool local);
 // 查已安装包的导出面：先项目 .x/module/，再全局 ~/.x/module/
 bool pkgFindInstalledExport(const std::string& name, std::vector<uint8_t>& out,
                             std::string* pathOut = nullptr);
+// 原生包机制：查已安装包中当前平台的 C++ 扩展 .so
+// （<module>/<name>/c++/<arch>/*.so，先项目 .x/module/ 再全局 ~/.x/module/）。
+// 找到返回 true 并写入 soPath。import 未命中内置模块/export.e 时由 VM 加载。
+bool pkgFindInstalledSo(const std::string& name, std::string* soPath = nullptr);
 bool pkgReadFile(const std::string& path, std::vector<uint8_t>& out);
 bool pkgWriteFile(const std::string& path, const void* data, size_t n);
 bool pkgMkdirs(const std::string& path);
@@ -52,6 +56,7 @@ struct PkgManifest {
     std::string entry = "src/main.x";        // 入口源码
     std::string exportFile;                  // 导出面（模块包默认 src/export.x）
     bool isModule = false;
+    bool isNative = false;                   // 纯原生包：API 全由 c++/<arch>/*.so 提供，无 export.e
     std::vector<std::string> cxx;            // .c++/<名>.cpp 扩展列表
     std::map<std::string, std::string> deps; // 依赖名 → 版本约束
     std::map<std::string, std::string> scripts;  // x.json 自定义指令（npm 式）

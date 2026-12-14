@@ -698,7 +698,9 @@ static int cmdPack(int argc, char** argv) {
     pkg.manifestJson = m.rawJson;
 
     // 1) 导出面 export.x → export.e（严格模式：重名导出报错）
-    {
+    //    纯原生包（native:true）API 全由 c++/<arch>/*.so 提供，不生成 export.e，
+    //    这样 import 会直接走原生扩展加载路径（VM.builtinModule）。
+    if (!m.isNative) {
         IRProgram p;
         compileOrDie(dir + "/" + m.exportFile, noOpt, true, p);
         p.pkgName = m.name;
@@ -710,6 +712,8 @@ static int cmdPack(int argc, char** argv) {
         f.data = serializeIR(p);
         pkg.files.push_back(std::move(f));
         printf("  export.e  导出 %zu 项\n", p.exports.size());
+    } else {
+        printf("  (native 包：跳过 export.e，API 由 C++ 扩展提供)\n");
     }
     // 2) 入口与其余 src/*.x → module/<名>.e
     {

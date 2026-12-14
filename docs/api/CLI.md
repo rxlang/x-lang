@@ -160,6 +160,8 @@ xen init <name> --module     # 模块：x.mod.json + x.lock.json + src/main.x + 
 
 `xen <脚本名>` 直接触发 `scripts` 里的命令。模块清单 `x.mod.json` 声明 `export`（导出入口，默认 `src/export.x`）、`cxx`（C++ 扩展产物）、`deps`。纯 `.x` 模块可删除 `.c++/` 目录。模块脚手架还会生成 `.github/workflows/publish.yml`：push tag `v<版本>` 时自动 `xen pack build . --targets ...` 全平台打包并 `xen publish --ci`。
 
+字段 `native: true` 表示**原生包**：API 全由 `c++/<arch>/*.so` 提供，`xen pack` 不生成 `export.e`；安装后 `import` 会自动加载 `.so`，无需 `--ext`（详见 [PACKAGES.md §3 原生包](PACKAGES.md)）。
+
 ## 5. `xen pack build`
 
 ```bash
