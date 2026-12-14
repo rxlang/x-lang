@@ -50,7 +50,12 @@ static const char* USAGE =
     "  xen init <name> [--module|--mod]                创建项目 / 模块脚手架\n"
     "  xen pack [build] [path] [-o out.xe]             构建模块并打包为 .xe\n"
     "  xen install <file.xe> [--local]                 安装 .xe 包（默认全局 ~/.x）\n"
-    "  xen add @scope/name[@ver] [--local]             从 registry 下载并安装包\n"
+    "  xen add @scope/name[@ver] [--local]             从 registry 下载并安装包（GitHub 源自动走镜像）\n"
+    "  xen search <关键词>                             搜索 registry 中的包\n"
+    "  xen info @scope/name [@ver]                     查看包 / 版本详情\n"
+    "  xen publish [dir] [--to github,gitee] [--ci|--local]  打包并发 release + 提交 registry\n"
+    "                 [--force|--republish] [--url U] [--scope S] [--repo O/R]\n"
+    "  xen unpublish @scope/name [@ver]                从 registry 删除版本 / 整包（需二次确认）\n"
     "  xen update                                      更新 x 语言到最新 release\n"
     "  xen cmd list|register <name> <so>|remove <name>  管理全局注册指令\n"
     "  xen version                                     版本信息\n"
@@ -67,7 +72,14 @@ static const char* USAGE =
     "  x.json / x.mod.json 清单，x.lock.json 依赖锁；.xe 是自定义二进制容器\n"
     "  （元信息 + .e IR + 各平台 C++ 扩展，按 arch 标记）。安装到 $X_HOME/module/。\n"
     "  运行时 import 解析：内置模块 → 内嵌包 → 项目源码 → 项目 .x/module/ → 全局 $X_HOME/module/。\n"
-    "  编译产物缓存在源码旁的 _x_/ 目录（.e），源码不变直接复用。\n";
+    "  编译产物缓存在源码旁的 _x_/ 目录（.e），源码不变直接复用。\n"
+    "\n"
+    "registry 环境变量:\n"
+    "  XEN_REGISTRY_URL      registry API 地址（默认 https://api.rtcnnavext.de5.net）\n"
+    "  XEN_REGISTRY_TOKEN    CLI token，publish/unpublish 鉴权，绑定 scope\n"
+    "  XEN_GITHUB_TOKEN      发 GitHub release（publish --to github）\n"
+    "  XEN_GITEE_TOKEN       发 Gitee release（publish --to gitee）\n"
+    "  XEN_MIRRORS           GitHub 下载镜像前缀（add/update 用，默认 ghfast/gh-proxy/ghproxy）\n";
 
 static std::string readFileOrDie(const std::string& path) {
     FILE* f = fopen(path.c_str(), "rb");
@@ -844,12 +856,27 @@ static int cmdAdd(int argc, char** argv) {
     auto urls = vj.value("urls", nlohmann::json::array());
     if (sha.empty() || urls.empty()) { fprintf(stderr, "错误: 版本信息缺 sha256/urls\n"); return 1; }
 
-    // 逐源尝试下载（本地无平台偏好，谁先通就用谁；sha256 相同故等价）
-    std::string xe = tmp + "/pkg.xe";
-    bool got = false;
+    // GitHub 源自动走镜像（国内直连常失败）：镜像前缀 + 原 URL；镜像全失败再回退原站。
+    // Gitee 源直连。sha256 对所有源同一 .xe 生效，故先通者即可。
+    const char* envMir = getenv("XEN_MIRRORS");
+    std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
+    std::vector<std::string> candidates;
     for (auto& u : urls) {
         std::string url = u.value("url", "");
         if (url.empty()) continue;
+        if (url.find("github.com") != std::string::npos) {
+            std::istringstream ss(mirrors);
+            std::string m;
+            while (ss >> m) {
+                if (m.back() != '/') m += '/';
+                candidates.push_back(m + url);
+            }
+        }
+        candidates.push_back(url);  // 原站兜底
+    }
+    std::string xe = tmp + "/pkg.xe";
+    bool got = false;
+    for (auto& url : candidates) {
         fprintf(stderr, "下载 %s\n", url.c_str());
         std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + xe + "' '" + url + "' 2>/dev/null";
         if (system(cmd.c_str()) == 0 && access(xe.c_str(), R_OK) == 0) { got = true; break; }
@@ -881,6 +908,417 @@ static int cmdAdd(int argc, char** argv) {
     }
     unlink(xe.c_str());
     return rc;
+}
+
+// ---------------------------------------------------------------- registry CLI 公共 helper
+// registry 地址：协议用 XEN_REGISTRY_URL，兼容旧的 XEN_REGISTRY
+static std::string xenRegistryBase() {
+    const char* e = getenv("XEN_REGISTRY_URL");
+    if (!e) e = getenv("XEN_REGISTRY");
+    std::string b = e ? e : "https://api.rtcnnavext.de5.net";
+    while (!b.empty() && b.back() == '/') b.pop_back();
+    return b;
+}
+
+static std::string urlEncode(const std::string& s) {
+    std::string o;
+    static const char* hex = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+        else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+    }
+    return o;
+}
+
+// 解析 @scope/name[@ver]
+static bool xenParseSpec(const std::string& spec, std::string& scope, std::string& name, std::string& ver) {
+    std::string s = spec;
+    if (!s.empty() && s[0] == '@') s.erase(s.begin());
+    ver.clear();
+    auto at = s.rfind('@');
+    if (at != std::string::npos) { ver = s.substr(at + 1); s = s.substr(0, at); }
+    auto slash = s.find('/');
+    if (s.empty() || slash == std::string::npos || slash == 0 || slash + 1 >= s.size()) return false;
+    scope = s.substr(0, slash);
+    name = s.substr(slash + 1);
+    return true;
+}
+
+// curl GET 到文件
+static bool xenHttpGet(const std::string& url, const std::string& out, int timeout = 60) {
+    std::string cmd = "curl -fsSL --connect-timeout 6 --max-time " + std::to_string(timeout)
+                    + " -o '" + out + "' '" + url + "' 2>/dev/null";
+    return system(cmd.c_str()) == 0 && access(out.c_str(), R_OK) == 0;
+}
+
+// 带 Bearer token 的请求，响应写文件，body 可选回传
+static bool xenHttpAuth(const std::string& method, const std::string& url, const std::string& token,
+                        const std::string& out, std::string* bodyOut = nullptr) {
+    std::string cmd = "curl -sS -X " + method + " --connect-timeout 6 --max-time 60"
+                    + " -H 'Authorization: Bearer " + token + "'"
+                    + " -o '" + out + "' '" + url + "' 2>/dev/null";
+    bool ok = system(cmd.c_str()) == 0;
+    if (bodyOut) *bodyOut = readSmallFile(out);
+    return ok;
+}
+
+static std::string xenErrMsg(const std::string& body) {
+    try {
+        auto j = nlohmann::json::parse(body);
+        if (j.contains("error")) return j["error"].value("message", "registry 返回错误");
+    } catch (...) {}
+    return body.empty() ? "未知错误" : body;
+}
+
+// xen search <kw>
+static int cmdSearch(int argc, char** argv) {
+    if (argc < 3) { fprintf(stderr, "用法: xen search <关键词>\n"); return 2; }
+    std::string kw;
+    for (int i = 2; i < argc; i++) { if (!kw.empty()) kw += ' '; kw += argv[i]; }
+    std::string tpl = tmpDir() + "/xen_search_XXXXXX";
+    std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
+    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    std::string file = std::string(buf.data()) + "/r";
+    std::string url = xenRegistryBase() + "/v1/search?q=" + urlEncode(kw) + "&limit=50";
+    if (!xenHttpGet(url, file)) { fprintf(stderr, "错误: 搜索失败（检查网络或 XEN_REGISTRY_URL）\n"); return 1; }
+    nlohmann::json j;
+    try { j = nlohmann::json::parse(readSmallFile(file)); }
+    catch (...) { fprintf(stderr, "错误: 搜索结果解析失败\n"); return 1; }
+    auto items = j.value("items", nlohmann::json::array());
+    if (items.empty()) { printf("没有找到匹配 \"%s\" 的包\n", kw.c_str()); return 0; }
+    printf("找到 %d 个包（关键词: %s）:\n", j.value("total", (int)items.size()), kw.c_str());
+    for (auto& it : items) {
+        printf("  @%s/%s  %-10s  %s\n",
+               it.value("scope", "").c_str(), it.value("name", "").c_str(),
+               it.value("latest", "-").c_str(),
+               it.value("description", "").c_str());
+    }
+    return 0;
+}
+
+// xen info @scope/name [@ver]
+static int cmdInfo(int argc, char** argv) {
+    if (argc < 3) { fprintf(stderr, "用法: xen info @scope/name [@version]\n"); return 2; }
+    std::string scope, name, ver;
+    if (!xenParseSpec(argv[2], scope, name, ver)) {
+        fprintf(stderr, "用法: xen info @scope/name [@version]\n"); return 2;
+    }
+    for (int i = 3; i < argc; i++) if (ver.empty()) ver = argv[i];
+    std::string tpl = tmpDir() + "/xen_info_XXXXXX";
+    std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
+    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    std::string file = std::string(buf.data()) + "/r";
+    std::string url = xenRegistryBase() + "/v1/pkgs/" + scope + "/" + name + (ver.empty() ? "" : "/" + ver);
+    if (!xenHttpGet(url, file)) { fprintf(stderr, "错误: 查询失败（包不存在或网络错误）\n"); return 1; }
+    nlohmann::json j;
+    try { j = nlohmann::json::parse(readSmallFile(file)); }
+    catch (...) { fprintf(stderr, "错误: 结果解析失败\n"); return 1; }
+    if (j.contains("error")) { fprintf(stderr, "错误: %s\n", xenErrMsg(j.dump()).c_str()); return 1; }
+    printf("@%s/%s\n", scope.c_str(), name.c_str());
+    if (ver.empty()) {
+        printf("  描述:     %s\n", j.value("description", "").c_str());
+        printf("  license:  %s\n", j.value("license", "-").c_str());
+        printf("  tags:     %s\n", j.value("tags", nlohmann::json::array()).dump().c_str());
+        printf("  repository: %s\n", j.value("repository", "-").c_str());
+        auto vs = j.value("versions", nlohmann::json::array());
+        printf("  版本(%zu):", vs.size());
+        for (auto& v : vs) printf(" %s", v.get<std::string>().c_str());
+        printf("\n");
+    } else {
+        printf("  版本:     %s\n", j.value("version", ver).c_str());
+        printf("  sha256:   %s\n", j.value("sha256", "-").c_str());
+        printf("  size:     %lld 字节\n", (long long)j.value("size", (long long)0));
+        printf("  deps:     %s\n", j.value("deps", nlohmann::json::object()).dump().c_str());
+        printf("  下载源:\n");
+        for (auto& u : j.value("urls", nlohmann::json::array()))
+            printf("    [%s] %s\n", u.value("platform", "?").c_str(), u.value("url", "").c_str());
+    }
+    return 0;
+}
+
+// xen unpublish @scope/name[@ver]
+static int cmdUnpublish(int argc, char** argv) {
+    if (argc < 3) { fprintf(stderr, "用法: xen unpublish @scope/name[@version]\n"); return 2; }
+    std::string scope, name, ver;
+    if (!xenParseSpec(argv[2], scope, name, ver)) {
+        fprintf(stderr, "用法: xen unpublish @scope/name[@version]\n"); return 2;
+    }
+    for (int i = 3; i < argc; i++) if (ver.empty()) ver = argv[i];
+    const char* tok = getenv("XEN_REGISTRY_TOKEN");
+    if (!tok || !*tok) { fprintf(stderr, "错误: 未设置 XEN_REGISTRY_TOKEN（在 Web UI 创建 token）\n"); return 1; }
+    std::string target = "@" + scope + "/" + name + (ver.empty() ? "（整包）" : "@" + ver);
+    fprintf(stderr, "确认从 registry 删除 %s？此操作写 24h 墓碑且不可立即重发。[y/N] ", target.c_str());
+    char ans[16] = {0};
+    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("已取消\n"); return 0; }
+    std::string tpl = tmpDir() + "/xen_unpub_XXXXXX";
+    std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
+    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    std::string file = std::string(buf.data()) + "/r";
+    std::string url = xenRegistryBase() + "/v1/pkgs/" + scope + "/" + name + (ver.empty() ? "" : "/" + ver);
+    std::string body;
+    xenHttpAuth("DELETE", url, tok, file, &body);
+    if (body.find("\"ok\"") != std::string::npos) { printf("已删除 %s\n", target.c_str()); return 0; }
+    fprintf(stderr, "错误: %s\n", xenErrMsg(body).c_str());
+    return 1;
+}
+
+// ---------------------------------------------------------------- publish helper
+static std::string jget(const nlohmann::json& j, const char* k, const std::string& d = "") {
+    if (j.contains(k) && j[k].is_string()) return j[k].get<std::string>();
+    return d;
+}
+
+// 运行 shell 命令并把 stdout 存入临时文件，返回 body
+static std::string xenShellJson(const std::string& cmd, const std::string& tmp, const char* tag) {
+    std::string f = tmp + "/" + tag;
+    system((cmd + " > '" + f + "' 2>/dev/null").c_str());
+    return readSmallFile(f);
+}
+
+static bool parseRepoUrl(const std::string& url, std::string& owner, std::string& repo) {
+    std::string s = url;
+    auto p = s.find("://");
+    if (p != std::string::npos) s = s.substr(p + 3);
+    auto slash = s.find('/');
+    if (slash == std::string::npos) return false;
+    s = s.substr(slash + 1);
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    if (s.size() >= 4 && s.substr(s.size() - 4) == ".git") s = s.substr(0, s.size() - 4);
+    slash = s.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= s.size()) return false;
+    owner = s.substr(0, slash); repo = s.substr(slash + 1);
+    return true;
+}
+
+static std::string platformFromUrl(const std::string& u) {
+    if (u.find("github") != std::string::npos) return "github";
+    if (u.find("gitee") != std::string::npos) return "gitee";
+    return "url";
+}
+
+static bool fileShaSize(const std::string& path, std::string& sha, long long& sz) {
+    std::vector<uint8_t> b;
+    if (!pkgReadFile(path, b)) return false;
+    sha = pkgSha256Hex(std::string(b.begin(), b.end()));
+    sz = (long long)b.size();
+    return true;
+}
+
+// 发布 .xe 到 GitHub release，返回下载 URL
+static bool ghReleaseUpload(const std::string& repoFull, const std::string& tag, const std::string& token,
+                            const std::string& xePath, bool delOld, const std::string& tmp,
+                            std::string& outUrl, std::string& outErr) {
+    std::string api = "https://api.github.com/repos/" + repoFull;
+    std::string asset = xePath.substr(xePath.find_last_of('/') + 1);
+    auto auth = "-H 'Authorization: Bearer " + token + "' -H 'Accept: application/vnd.github+json'";
+    if (delOld) {
+        std::string old = xenShellJson("curl -fsS " + auth + " '" + api + "/releases/tags/" + tag + "'", tmp, "gh_old");
+        try {
+            int id = nlohmann::json::parse(old).value("id", 0);
+            if (id) system(("curl -fsS -X DELETE " + auth + " '" + api + "/releases/" + std::to_string(id) + "' >/dev/null 2>&1").c_str());
+        } catch (...) {}
+        system(("curl -fsS -X DELETE " + auth + " '" + api + "/git/refs/tags/" + tag + "' >/dev/null 2>&1").c_str());
+    }
+    std::string body = xenShellJson("curl -fsS " + auth + " '" + api + "/releases/tags/" + tag + "'", tmp, "gh_tag");
+    int rid = 0;
+    try { rid = nlohmann::json::parse(body).value("id", 0); } catch (...) {}
+    if (!rid) {
+        std::string payload = "{\"tag_name\":\"" + tag + "\",\"name\":\"" + tag + "\"}";
+        body = xenShellJson("curl -fsS -X POST " + auth + " -H 'Content-Type: application/json' -d '" + payload + "' '" + api + "/releases'", tmp, "gh_new");
+        try { rid = nlohmann::json::parse(body).value("id", 0); } catch (...) {}
+    }
+    if (!rid) { outErr = "无法创建/获取 GitHub release（检查 token/repo）"; return false; }
+    // 删同名旧 asset（避免 422）
+    std::string assets = xenShellJson("curl -fsS " + auth + " '" + api + "/releases/" + std::to_string(rid) + "/assets'", tmp, "gh_assets");
+    try {
+        for (auto& a : nlohmann::json::parse(assets)) {
+            if (jget(a, "name") == asset) {
+                int aid = a.value("id", 0);
+                if (aid) system(("curl -fsS -X DELETE " + auth + " '" + api + "/releases/assets/" + std::to_string(aid) + "' >/dev/null 2>&1").c_str());
+            }
+        }
+    } catch (...) {}
+    body = xenShellJson("curl -fsS -X POST " + auth + " -H 'Content-Type: application/octet-stream' --data-binary @'" + xePath +
+                        "' 'https://uploads.github.com/repos/" + repoFull + "/releases/" + std::to_string(rid) + "/assets?name=" + urlEncode(asset) + "'", tmp, "gh_upload");
+    try {
+        auto j = nlohmann::json::parse(body);
+        outUrl = jget(j, "browser_download_url");
+        if (!outUrl.empty()) return true;
+        outErr = jget(j, "message", "上传响应缺 browser_download_url");
+    } catch (...) { outErr = "上传响应解析失败"; }
+    return false;
+}
+
+// 发布 .xe 到 Gitee release，返回下载 URL
+static bool giteeReleaseUpload(const std::string& repoFull, const std::string& tag, const std::string& token,
+                               const std::string& xePath, bool delOld, const std::string& tmp,
+                               std::string& outUrl, std::string& outErr) {
+    std::string api = "https://gitee.com/api/v5/repos/" + repoFull;
+    std::string asset = xePath.substr(xePath.find_last_of('/') + 1);
+    if (delOld) {
+        std::string old = xenShellJson("curl -fsS '" + api + "/releases/tags/" + tag + "?access_token=" + token + "'", tmp, "ge_old");
+        try {
+            int id = nlohmann::json::parse(old).value("id", 0);
+            if (id) system(("curl -fsS -X DELETE '" + api + "/releases/" + std::to_string(id) + "?access_token=" + token + "' >/dev/null 2>&1").c_str());
+        } catch (...) {}
+    }
+    std::string body = xenShellJson("curl -fsS '" + api + "/releases/tags/" + tag + "?access_token=" + token + "'", tmp, "ge_tag");
+    int rid = 0;
+    try { rid = nlohmann::json::parse(body).value("id", 0); } catch (...) {}
+    if (!rid) {
+        body = xenShellJson("curl -fsS -X POST '" + api + "/releases' -d 'access_token=" + token + "' -d 'tag_name=" + tag +
+                            "' -d 'name=" + tag + "'", tmp, "ge_new");
+        try { rid = nlohmann::json::parse(body).value("id", 0); } catch (...) {}
+    }
+    if (!rid) { outErr = "无法创建/获取 Gitee release（检查 token/repo）"; return false; }
+    xenShellJson("curl -fsS -X POST '" + api + "/releases/" + std::to_string(rid) + "/attach_files' -F 'access_token=" + token +
+                 "' -F 'file=@" + xePath + "'", tmp, "ge_upload");
+    std::string files = xenShellJson("curl -fsS '" + api + "/releases/" + std::to_string(rid) + "/attach_files?access_token=" + token + "'", tmp, "ge_files");
+    if (files.find(asset) == std::string::npos) { outErr = "Gitee 附件上传未确认"; return false; }
+    outUrl = "https://gitee.com/" + repoFull + "/releases/download/" + tag + "/" + asset;
+    return true;
+}
+
+// xen publish [--to github,gitee] [--ci|--local] [--force|--republish] [--url U] [--scope S] [--repo O/R] [dir]
+static int cmdPublish(int argc, char** argv) {
+    std::string dir = ".", to, url, scope, repoFull;
+    bool force = false, republish = false, ci = false, local = false;
+    (void)ci; (void)local;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--force") force = true;
+        else if (a == "--republish") republish = true;
+        else if (a == "--ci") ci = true;
+        else if (a == "--local") local = true;
+        else if (a == "build") continue;
+        else if (a == "--to" && i + 1 < argc) to = argv[++i];
+        else if (a == "--url" && i + 1 < argc) url = argv[++i];
+        else if (a == "--scope" && i + 1 < argc) scope = argv[++i];
+        else if (a == "--repo" && i + 1 < argc) repoFull = argv[++i];
+        else if (!a.empty() && a[0] != '-') dir = a;
+    }
+    if (force && republish) { fprintf(stderr, "错误: --force 与 --republish 互斥\n"); return 2; }
+
+    PkgManifest m;
+    std::string err;
+    if (!pkgLoadManifest(dir, m, &err)) { fprintf(stderr, "错误: %s\n", err.c_str()); return 1; }
+    if (!m.isModule) { fprintf(stderr, "错误: 发布需要模块包（x.mod.json）\n"); return 1; }
+
+    std::string description, license, repository;
+    std::vector<std::string> tags, targets;
+    try {
+        auto j = nlohmann::json::parse(m.rawJson);
+        description = jget(j, "description");
+        license = jget(j, "license");
+        repository = jget(j, "repository");
+        if (scope.empty()) scope = jget(j, "scope");
+        if (j.contains("tags") && j["tags"].is_array())
+            for (auto& t : j["tags"]) if (t.is_string()) tags.push_back(t.get<std::string>());
+        if (j.contains("publish") && j["publish"].is_object()) {
+            auto& p = j["publish"];
+            if (p.contains("targets") && p["targets"].is_array())
+                for (auto& t : p["targets"]) if (t.is_string()) targets.push_back(t.get<std::string>());
+        }
+    } catch (...) {}
+
+    if (!to.empty()) {
+        targets.clear();
+        std::istringstream ss(to); std::string t;
+        while (std::getline(ss, t, ',')) if (!t.empty()) targets.push_back(t);
+    }
+    if (targets.empty()) targets.push_back("github");
+    for (auto& t : targets) if (t != "github" && t != "gitee") {
+        fprintf(stderr, "错误: 未知发布目标 '%s'（可选 github/gitee）\n", t.c_str()); return 2;
+    }
+
+    std::string owner, repo;
+    if (!repository.empty()) parseRepoUrl(repository, owner, repo);
+    if (repoFull.empty() && !owner.empty()) repoFull = owner + "/" + repo;
+    if (repoFull.empty()) { fprintf(stderr, "错误: 无法从 repository 推断 repo，请用 --repo owner/name\n"); return 2; }
+    if (scope.empty()) scope = owner;
+    if (scope.empty()) scope = repoFull.substr(0, repoFull.find('/'));
+    if (scope.empty()) { fprintf(stderr, "错误: 无法确定 scope，请用 --scope\n"); return 2; }
+
+    const char* xr = getenv("XEN_REGISTRY_TOKEN");
+    if (!xr || !*xr) { fprintf(stderr, "错误: 未设置 XEN_REGISTRY_TOKEN（Web UI 创建时绑定 scope=%s）\n", scope.c_str()); return 1; }
+
+    std::string tpl = tmpDir() + "/xen_pub_XXXXXX";
+    std::vector<char> buf(tpl.begin(), tpl.end()); buf.push_back('\0');
+    if (!mkdtemp(buf.data())) { fprintf(stderr, "错误: 无法创建临时目录\n"); return 1; }
+    std::string tmp = buf.data();
+
+    std::string sha; long long sz = 0;
+    nlohmann::json urls = nlohmann::json::array();
+
+    if (!url.empty()) {
+        // 第三方兜底：只提交元信息，从 url 下载算摘要
+        std::string localXe = tmp + "/pkg.xe";
+        if (!xenHttpGet(url, localXe, 120) || !fileShaSize(localXe, sha, sz)) {
+            fprintf(stderr, "错误: 无法从 --url 下载 .xe 计算摘要\n"); return 1;
+        }
+        urls.push_back({{"platform", platformFromUrl(url)}, {"url", url}});
+    } else if (force) {
+        // force 只改非二进制字段：从库取现有 sha256/size/urls 回填
+        std::string vf = tmp + "/v";
+        if (!xenHttpGet(xenRegistryBase() + "/v1/pkgs/" + scope + "/" + m.name + "/" + m.version, vf)) {
+            fprintf(stderr, "错误: force 需先读取现有版本元信息\n"); return 1;
+        }
+        auto vj = nlohmann::json::parse(readSmallFile(vf));
+        sha = jget(vj, "sha256"); sz = vj.value("size", (long long)0);
+        urls = vj.value("urls", nlohmann::json::array());
+    } else {
+        // 正常/republish：先校验各平台 token，再 pack，发 release
+        for (auto& t : targets) {
+            const char* tk = getenv(t == "github" ? "XEN_GITHUB_TOKEN" : "XEN_GITEE_TOKEN");
+            if (!tk || !*tk) { fprintf(stderr, "错误: %s 发布需要 XEN_%s_TOKEN\n", t.c_str(), t == "github" ? "GITHUB" : "GITEE"); return 1; }
+        }
+        std::string xe = tmp + "/" + m.name + "-" + m.version + ".xe";
+        char* av[] = { (char*)"xen", (char*)"pack", (char*)dir.c_str(), (char*)"-o", (char*)xe.c_str() };
+        if (cmdPack(5, av) != 0) { fprintf(stderr, "错误: 打包失败\n"); return 1; }
+        if (!fileShaSize(xe, sha, sz)) { fprintf(stderr, "错误: 摘要计算失败\n"); return 1; }
+        std::string tag = "v" + m.version;
+        for (auto& t : targets) {
+            const char* tk = getenv(t == "github" ? "XEN_GITHUB_TOKEN" : "XEN_GITEE_TOKEN");
+            std::string u, e;
+            bool ok = t == "github"
+                ? ghReleaseUpload(repoFull, tag, tk, xe, republish, tmp, u, e)
+                : giteeReleaseUpload(repoFull, tag, tk, xe, republish, tmp, u, e);
+            if (!ok) {
+                fprintf(stderr, "错误: %s 发布失败: %s\n", t.c_str(), e.c_str());
+                if (republish) fprintf(stderr, "提示: release 可能已删除但 registry 未更新，请修复后重跑 --republish\n");
+                return 1;
+            }
+            urls.push_back({{"platform", t}, {"url", u}});
+            printf("已上传 %s: %s\n", t.c_str(), u.c_str());
+        }
+    }
+
+    nlohmann::json deps = nlohmann::json::object();
+    for (auto& kv : m.deps) deps[kv.first] = kv.second;
+    nlohmann::json body = {
+        {"scope", scope}, {"name", m.name}, {"version", m.version},
+        {"description", description}, {"tags", tags}, {"license", license},
+        {"repository", repository}, {"deps", deps}, {"sha256", sha}, {"size", sz},
+        {"urls", urls}, {"force", force}, {"republish", republish}
+    };
+    std::string bs = body.dump();
+    std::string bf = tmp + "/body";
+    pkgWriteFile(bf, bs.data(), bs.size());
+    std::string rf = tmp + "/resp";
+    std::string cmd = "curl -sS -X POST -H 'Authorization: Bearer " + std::string(xr) +
+                      "' -H 'Content-Type: application/json' --data-binary @'" + bf + "' -o '" + rf +
+                      "' '" + xenRegistryBase() + "/v1/publish' 2>/dev/null";
+    system(cmd.c_str());
+    std::string resp = readSmallFile(rf);
+    try {
+        auto j = nlohmann::json::parse(resp);
+        if (j.contains("version") || j.contains("url")) {
+            printf("已发布 @%s/%s@%s\n", scope.c_str(), m.name.c_str(), m.version.c_str());
+            return 0;
+        }
+        fprintf(stderr, "错误: %s\n", xenErrMsg(resp).c_str());
+    } catch (...) { fprintf(stderr, "错误: 发布响应解析失败: %s\n", resp.substr(0, 160).c_str()); }
+    return 1;
 }
 
 // ---------------------------------------------------------------- cmd（全局注册指令）
@@ -1187,6 +1625,10 @@ int main(int argc, char** argv) {
     if (cmd == "pack") return cmdPack(argc, argv);
     if (cmd == "install") return cmdInstall(argc, argv);
     if (cmd == "add") return cmdAdd(argc, argv);
+    if (cmd == "search") return cmdSearch(argc, argv);
+    if (cmd == "info") return cmdInfo(argc, argv);
+    if (cmd == "publish") return cmdPublish(argc, argv);
+    if (cmd == "unpublish") return cmdUnpublish(argc, argv);
     if (cmd == "update") return cmdUpdate(argc, argv);
     if (cmd == "cmd") return cmdCmd(argc, argv);
 
