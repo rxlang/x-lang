@@ -467,7 +467,7 @@ bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::st
     std::string extra;
     switch (arch) {
         case XE_ARCH_X86_64:    cxx = "g++"; break;
-        case XE_ARCH_X86:       cxx = "g++"; extra = " -m32"; break;
+        case XE_ARCH_X86:       cxx = "i686-linux-gnu-g++"; break;  // 独立交叉编译器，无需 multilib
         case XE_ARCH_AARCH64:   cxx = "aarch64-linux-gnu-g++"; break;
         case XE_ARCH_ARMV7:     cxx = "arm-linux-gnueabihf-g++"; break;
         case XE_ARCH_AARCH64_BIONIC:
