@@ -17,6 +17,7 @@
 #include <fstream>
 #include <new>
 #include <exception>
+#include <set>
 #include <dirent.h>
 
 using namespace lax;
@@ -54,7 +55,7 @@ static const char* USAGE =
     "  xen search <关键词>                             搜索 registry 中的包\n"
     "  xen info @scope/name [@ver]                     查看包 / 版本详情\n"
     "  xen publish [dir] [--to github,gitee] [--ci|--local]  打包并发 release + 提交 registry\n"
-    "                 [--force|--republish] [--url U] [--scope S] [--repo O/R]\n"
+    "                 [--force|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]\n"
     "  xen unpublish @scope/name [@ver]                从 registry 删除版本 / 整包（需二次确认）\n"
     "  xen update                                      更新 x 语言到最新 release\n"
     "  xen cmd list|register <name> <so>|remove <name>  管理全局注册指令\n"
@@ -488,6 +489,38 @@ static bool writeNewFile(const std::string& path, const std::string& content) {
     return true;
 }
 
+// 模块脚手架的 CI 发布模板（push tag v* → pack 全平台 → publish --ci）
+static std::string xenPublishWorkflow(const std::string& name) {
+    return
+    "name: publish\n"
+    "\n"
+    "# push tag v<version> 触发：交叉编译全平台 .so → 打包 .xe → 发 release → 提交 registry\n"
+    "# 需在仓库 Settings → Secrets and variables → Actions 配置：\n"
+    "#   XEN_REGISTRY_TOKEN  Web UI 创建的 CLI token（绑定该包 scope）\n"
+    "#   XEN_GITHUB_TOKEN    有 contents:write 的 PAT 或沿用 GITHUB_TOKEN\n"
+    "on:\n"
+    "  push:\n"
+    "    tags: ['v*']\n"
+    "  workflow_dispatch:\n"
+    "\n"
+    "permissions:\n"
+    "  contents: write\n"
+    "\n"
+    "jobs:\n"
+    "  publish:\n"
+    "    runs-on: ubuntu-24.04   # 交叉 g++ 在 26.04 起不可用，勿改 ubuntu-latest\n"
+    "    steps:\n"
+    "      - uses: actions/checkout@v4\n"
+    "      - uses: rxlang/xen-setup@v1   # 装 xen + 全套交叉 g++ + 缓存 Android NDK r27c\n"
+    "      - name: Pack all targets\n"
+    "        run: xen pack build . --targets x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic -o " + name + ".xe\n"
+    "      - name: Publish\n"
+    "        env:\n"
+    "          XEN_REGISTRY_TOKEN: ${{ secrets.XEN_REGISTRY_TOKEN }}\n"
+    "          XEN_GITHUB_TOKEN: ${{ secrets.XEN_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}\n"
+    "        run: xen publish --ci --xe " + name + ".xe\n";
+}
+
 static int cmdInit(int argc, char** argv) {
     std::string name;
     bool asModule = false;
@@ -507,6 +540,7 @@ static int cmdInit(int argc, char** argv) {
         pkgMkdirs(root + "/.c++");
         ok &= writeNewFile(root + "/x.mod.json", pkgMakeModJson(name));
         ok &= writeNewFile(root + "/x.lock.json", pkgMakeLockJson());
+        ok &= writeNewFile(root + "/.github/workflows/publish.yml", xenPublishWorkflow(name));
         ok &= writeNewFile(root + "/src/main.x",
                            "# " + name + " 模块实现\n"
                            "\n"
@@ -545,11 +579,15 @@ static int cmdInit(int argc, char** argv) {
     }
     if (!ok) return 1;
     printf("已创建%s %s/\n", asModule ? "模块" : "项目", root.c_str());
-    printf("  %s\n  %s\n  %s\n",
-           asModule ? "x.mod.json" : "x.json", "x.lock.json",
-           asModule ? "src/main.x + src/export.x + .c++/" : "src/main.x");
+    if (asModule)
+        printf("  x.mod.json\n  x.lock.json\n  src/main.x + src/export.x + .c++/\n"
+               "  .github/workflows/publish.yml (push tag v<ver> 自动发布)\n");
+    else
+        printf("  x.json\n  x.lock.json\n  src/main.x\n");
     printf("下一步: cd %s && %s\n", root.c_str(),
            asModule ? "xen pack build ." : "xen run");
+    if (asModule)
+        printf("发布: 配置仓库 Secrets XEN_REGISTRY_TOKEN / XEN_GITHUB_TOKEN 后 git tag v<ver> && git push --tags\n");
     return 0;
 }
 
@@ -562,7 +600,7 @@ static std::string readSmallFile(const std::string& path) {
 
 static int cmdPack(int argc, char** argv) {
     std::string dir = ".";
-    std::string outPath;
+    std::string outPath, targetsArg;
     bool noOpt = false;
     // 兼容 "xen pack build ." 的写法：build 是动作关键字
     bool sawPath = false;
@@ -571,7 +609,27 @@ static int cmdPack(int argc, char** argv) {
         if (a == "build") continue;
         if (a == "-o" && i + 1 < argc) { outPath = argv[++i]; continue; }
         if (a == "--no-opt") { noOpt = true; continue; }
+        if (a == "--targets" && i + 1 < argc) { targetsArg = argv[++i]; continue; }
         if (!sawPath) { dir = a; sawPath = true; }
+    }
+    // 解析 --targets：x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic
+    std::vector<uint8_t> targetArches;
+    if (!targetsArg.empty()) {
+        std::istringstream ss(targetsArg); std::string t;
+        while (std::getline(ss, t, ',')) {
+            if (t.empty()) continue;
+            bool ok = false;
+            uint8_t a = pkgArchFromName(t, &ok);
+            if (!ok || a == XE_ARCH_ANY) {
+                fprintf(stderr, "错误: 未知目标 '%s'（可选 x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic）\n", t.c_str());
+                return 2;
+            }
+            targetArches.push_back(a);
+        }
+        if (targetArches.empty()) { fprintf(stderr, "错误: --targets 列表为空\n"); return 2; }
+        // 去重
+        std::sort(targetArches.begin(), targetArches.end());
+        targetArches.erase(std::unique(targetArches.begin(), targetArches.end()), targetArches.end());
     }
     PkgManifest m;
     std::string err;
@@ -643,53 +701,65 @@ static int cmdPack(int argc, char** argv) {
             closedir(d);
         }
     }
+    // 编译目标：--targets 指定则用之，否则沿用当前平台（向后兼容）
+    std::vector<uint8_t> buildArches = targetArches.empty()
+        ? std::vector<uint8_t>{pkgCurrentArch()} : targetArches;
+    std::set<std::string> seenPaths;
+    auto addSo = [&](uint8_t a, const std::string& cn, std::vector<uint8_t> data) {
+        std::string path = std::string("c++/") + pkgArchName(a) + "/" + cn + ".so";
+        if (!seenPaths.insert(path).second) return;
+        XeFile f;
+        f.path = path; f.kind = 2; f.arch = a; f.data = std::move(data);
+        pkg.files.push_back(std::move(f));
+        printf("  c++/%s/%s.so\n", pkgArchName(a), cn.c_str());
+    };
     for (auto& cn : cxxNames) {
-        std::vector<uint8_t> so;
-        std::string preCur = dir + "/.c++/" + std::string(pkgArchName(pkgCurrentArch())) + "/" + cn + ".so";
-        std::string preFlat = dir + "/.c++/" + cn + ".so";
         std::string srcPath = dir + "/.c++/" + cn + ".cpp";
-        if (pkgReadFile(preCur, so)) {
-            // 已有当前平台产物
-        } else if (pkgReadFile(preFlat, so)) {
-            // 平铺的 .so 视为当前平台产物
-        } else if (access(srcPath.c_str(), R_OK) == 0) {
+        bool haveSrc = access(srcPath.c_str(), R_OK) == 0;
+        // 1) 先收目录里所有现成的预编译产物（含 bionic），按 arch 目录名识别
+        {
+            DIR* d = opendir((dir + "/.c++").c_str());
+            if (d) {
+                while (struct dirent* e = readdir(d)) {
+                    std::string sub = e->d_name;
+                    if (sub == "." || sub == "..") continue;
+                    bool ok = false;
+                    uint8_t a = pkgArchFromName(sub, &ok);
+                    if (!ok || a == XE_ARCH_ANY) continue;  // 只认 <arch>/ 目录
+                    std::vector<uint8_t> b;
+                    if (pkgReadFile(dir + "/.c++/" + sub + "/" + cn + ".so", b))
+                        addSo(a, cn, std::move(b));
+                }
+                closedir(d);
+            }
+        }
+        // 2) 对未在目录中预置产物的目标，从 .cpp 交叉编译
+        for (uint8_t a : buildArches) {
+            std::string path = std::string("c++/") + pkgArchName(a) + "/" + cn + ".so";
+            if (seenPaths.count(path)) continue;
+            // 平铺 .so 视为当前平台产物（仅旧布局兼容）
+            if (a == pkgCurrentArch()) {
+                std::vector<uint8_t> flat;
+                if (pkgReadFile(dir + "/.c++/" + cn + ".so", flat)) { addSo(a, cn, std::move(flat)); continue; }
+            }
+            if (!haveSrc) {
+                fprintf(stderr, "错误: 目标 %s 缺预编译 .so，且 .c++/%s.cpp 不存在\n",
+                        pkgArchName(a), cn.c_str());
+                return 1;
+            }
             std::string tmpSo = tmpDir() + "/xen_pack_XXXXXX.so";
             if (mkstemps(&tmpSo[0], 3) < 0) { fprintf(stderr, "错误: 临时文件创建失败\n"); return 1; }
             std::string cerr;
-            if (!pkgCompileCxx(srcPath, tmpSo, &cerr)) {
-                fprintf(stderr, "%s\n", cerr.c_str());
+            if (!pkgCompileCxx(srcPath, tmpSo, &cerr, a)) {
+                fprintf(stderr, "错误: 交叉编译 %s 失败: %s\n", pkgArchName(a), cerr.c_str());
                 unlink(tmpSo.c_str());
                 return 1;
             }
+            std::vector<uint8_t> so;
             pkgReadFile(tmpSo, so);
             unlink(tmpSo.c_str());
-        } else {
-            fprintf(stderr, "错误: 模块声明了 C++ 扩展 '%s'，但 .c++/%s.{cpp,so} 都不存在\n",
-                    cn.c_str(), cn.c_str());
-            return 1;
+            addSo(a, cn, std::move(so));
         }
-        XeFile f;
-        f.path = std::string("c++/") + pkgArchName(pkgCurrentArch()) + "/" + cn + ".so";
-        f.kind = 2;
-        f.arch = pkgCurrentArch();
-        f.data = std::move(so);
-        pkg.files.push_back(std::move(f));
-        // 其他平台的预编译产物（.c++/<arch>/<name>.so）一并收进容器
-        static const uint8_t kArches[] = {XE_ARCH_X86_64, XE_ARCH_X86, XE_ARCH_AARCH64, XE_ARCH_ARMV7};
-        for (uint8_t a : kArches) {
-            if (a == pkgCurrentArch()) continue;
-            std::string other = dir + "/.c++/" + std::string(pkgArchName(a)) + "/" + cn + ".so";
-            std::vector<uint8_t> b;
-            if (pkgReadFile(other, b)) {
-                XeFile g;
-                g.path = std::string("c++/") + pkgArchName(a) + "/" + cn + ".so";
-                g.kind = 2;
-                g.arch = a;
-                g.data = std::move(b);
-                pkg.files.push_back(std::move(g));
-            }
-        }
-        printf("  c++/<%s>/%s.so\n", pkgArchName(pkgCurrentArch()), cn.c_str());
     }
 
     auto blob = xeWrite(pkg);
@@ -1179,11 +1249,12 @@ static bool giteeReleaseUpload(const std::string& repoFull, const std::string& t
     return true;
 }
 
-// xen publish [--to github,gitee] [--ci|--local] [--force|--republish] [--url U] [--scope S] [--repo O/R] [dir]
+// xen publish [--to github,gitee] [--ci|--local] [--force|--republish] [--url U]
+//             [--scope S] [--repo O/R] [--xe PATH] [dir]
 static int cmdPublish(int argc, char** argv) {
-    std::string dir = ".", to, url, scope, repoFull;
+    std::string dir = ".", to, url, scope, repoFull, xePath;
     bool force = false, republish = false, ci = false, local = false;
-    (void)ci; (void)local;
+    bool scopeFromCli = false, toFromCli = false;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--force") force = true;
@@ -1191,13 +1262,15 @@ static int cmdPublish(int argc, char** argv) {
         else if (a == "--ci") ci = true;
         else if (a == "--local") local = true;
         else if (a == "build") continue;
-        else if (a == "--to" && i + 1 < argc) to = argv[++i];
+        else if (a == "--to" && i + 1 < argc) { to = argv[++i]; toFromCli = true; }
         else if (a == "--url" && i + 1 < argc) url = argv[++i];
-        else if (a == "--scope" && i + 1 < argc) scope = argv[++i];
+        else if (a == "--scope" && i + 1 < argc) { scope = argv[++i]; scopeFromCli = true; }
         else if (a == "--repo" && i + 1 < argc) repoFull = argv[++i];
+        else if (a == "--xe" && i + 1 < argc) xePath = argv[++i];
         else if (!a.empty() && a[0] != '-') dir = a;
     }
     if (force && republish) { fprintf(stderr, "错误: --force 与 --republish 互斥\n"); return 2; }
+    if (ci && local) { fprintf(stderr, "错误: --ci 与 --local 互斥\n"); return 2; }
 
     PkgManifest m;
     std::string err;
@@ -1226,6 +1299,29 @@ static int cmdPublish(int argc, char** argv) {
         std::istringstream ss(to); std::string t;
         while (std::getline(ss, t, ',')) if (!t.empty()) targets.push_back(t);
     }
+    // CI 模式：从 GitHub Actions 环境变量推断 repo / tag / scope，非交互
+    std::string ciTag;
+    if (ci) {
+        const char* gr = getenv("GITHUB_REPOSITORY");
+        if (gr && *gr && repoFull.empty()) repoFull = gr;
+        const char* ref = getenv("GITHUB_REF");            // refs/tags/v1.2.3
+        if (ref && std::string(ref).rfind("refs/tags/", 0) == 0) {
+            ciTag = std::string(ref).substr(strlen("refs/tags/"));
+            if (!ciTag.empty() && ciTag[0] == 'v') ciTag.erase(ciTag.begin());
+        }
+        if (ciTag.empty()) {
+            const char* rn = getenv("GITHUB_REF_NAME");    // v1.2.3
+            if (rn && *rn) { ciTag = rn; if (!ciTag.empty() && ciTag[0] == 'v') ciTag.erase(ciTag.begin()); }
+        }
+        if (!ciTag.empty() && ciTag != m.version) {
+            fprintf(stderr, "错误: tag 版本 %s 与清单版本 %s 不一致\n", ciTag.c_str(), m.version.c_str());
+            return 2;
+        }
+        if (!ciTag.empty()) {
+            if (targets.empty()) targets.push_back("github");  // CI 默认发 GitHub（tag 所在平台）
+        }
+    }
+
     if (targets.empty()) targets.push_back("github");
     for (auto& t : targets) if (t != "github" && t != "gitee") {
         fprintf(stderr, "错误: 未知发布目标 '%s'（可选 github/gitee）\n", t.c_str()); return 2;
@@ -1234,8 +1330,14 @@ static int cmdPublish(int argc, char** argv) {
     std::string owner, repo;
     if (!repository.empty()) parseRepoUrl(repository, owner, repo);
     if (repoFull.empty() && !owner.empty()) repoFull = owner + "/" + repo;
-    if (repoFull.empty()) { fprintf(stderr, "错误: 无法从 repository 推断 repo，请用 --repo owner/name\n"); return 2; }
-    if (scope.empty()) scope = owner;
+    if (repoFull.empty()) { fprintf(stderr, "错误: 无法从 repository / GITHUB_REPOSITORY 推断 repo，请用 --repo owner/name\n"); return 2; }
+    if (!scopeFromCli) {
+        // CI 下优先 GITHUB_REPOSITORY 的 owner，其次清单 repository，最后 repoFull
+        const char* gr = getenv("GITHUB_REPOSITORY");
+        std::string src = (ci && gr && *gr) ? std::string(gr) : repository;
+        std::string o, r;
+        if (!src.empty() && parseRepoUrl(src, o, r)) scope = o;
+    }
     if (scope.empty()) scope = repoFull.substr(0, repoFull.find('/'));
     if (scope.empty()) { fprintf(stderr, "错误: 无法确定 scope，请用 --scope\n"); return 2; }
 
@@ -1273,8 +1375,19 @@ static int cmdPublish(int argc, char** argv) {
             if (!tk || !*tk) { fprintf(stderr, "错误: %s 发布需要 XEN_%s_TOKEN\n", t.c_str(), t == "github" ? "GITHUB" : "GITEE"); return 1; }
         }
         std::string xe = tmp + "/" + m.name + "-" + m.version + ".xe";
-        char* av[] = { (char*)"xen", (char*)"pack", (char*)dir.c_str(), (char*)"-o", (char*)xe.c_str() };
-        if (cmdPack(5, av) != 0) { fprintf(stderr, "错误: 打包失败\n"); return 1; }
+        // 优先复用 --xe 指定的已打包产物（CI 里先 pack --targets 生成多平台包）
+        std::string srcXe = xePath;
+        if (srcXe.empty() && ci) srcXe = dir + "/" + m.name + "-" + m.version + ".xe";
+        if (!srcXe.empty()) {
+            std::vector<uint8_t> b;
+            if (!pkgReadFile(srcXe, b) || !pkgWriteFile(xe, b.data(), b.size())) {
+                fprintf(stderr, "错误: 无法读取 --xe 产物 '%s'\n", srcXe.c_str()); return 1;
+            }
+            printf("复用已打包产物 %s\n", srcXe.c_str());
+        } else {
+            char* av[] = { (char*)"xen", (char*)"pack", (char*)dir.c_str(), (char*)"-o", (char*)xe.c_str() };
+            if (cmdPack(5, av) != 0) { fprintf(stderr, "错误: 打包失败\n"); return 1; }
+        }
         if (!fileShaSize(xe, sha, sz)) { fprintf(stderr, "错误: 摘要计算失败\n"); return 1; }
         std::string tag = "v" + m.version;
         for (auto& t : targets) {

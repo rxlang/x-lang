@@ -17,9 +17,14 @@ enum : uint8_t {
     XE_ARCH_X86 = 2,
     XE_ARCH_AARCH64 = 3,
     XE_ARCH_ARMV7 = 4,
+    XE_ARCH_AARCH64_BIONIC = 5,  // Android/Termux (bionic libc), aarch64
+    XE_ARCH_ARMV7_BIONIC = 6,    // Android/Termux (bionic libc), armv7
 };
 uint8_t pkgCurrentArch();
 const char* pkgArchName(uint8_t a);
+// "x86_64" / "x86" / "aarch64" / "armv7" / "aarch64-bionic" / "armv7-bionic"
+// / "any" → arch id；无法识别返回 XE_ARCH_ANY 且 ok=false
+uint8_t pkgArchFromName(const std::string& name, bool* ok = nullptr);
 
 // ---------------------------------------------------------------- 路径
 std::string pkgHome();                       // $X_HOME，默认 ~/.x
@@ -80,6 +85,9 @@ void xcacheStore(const std::string& entryPath, const std::vector<uint8_t>& irByt
                  const std::vector<std::string>& sources);
 
 // ---------------------------------------------------------------- C++ 扩展
-bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::string* err);
+// targetArch = XE_ARCH_ANY 表示当前平台；其余按目标架构交叉编译
+// （bionic 目标需环境变量 ANDROID_NDK 指向 NDK 根目录）。
+bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::string* err,
+                   uint8_t targetArch = XE_ARCH_ANY);
 
 } // namespace lax

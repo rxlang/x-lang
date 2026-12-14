@@ -27,6 +27,13 @@ void putU64(std::vector<uint8_t>& b, uint64_t v) {
 }
 void putI64(std::vector<uint8_t>& b, int64_t v) { putU64(b, (uint64_t)v); }
 
+// 临时目录：优先 TMPDIR（Termux 没有 /tmp），回退 /tmp
+std::string pkgTmpDir() {
+    const char* t = getenv("TMPDIR");
+    if (t && *t) return std::string(t);
+    return "/tmp";
+}
+
 struct ByteReader {
     const uint8_t* p;
     size_t n, off = 0;
@@ -92,14 +99,16 @@ std::string baseNameNoExt(const std::string& path) {
 
 // ---------------------------------------------------------------- 架构
 uint8_t pkgCurrentArch() {
+    // Android/Termux 用 bionic libc，与 glibc 的 .so 不通用，须区分。
+    bool bionic = (access("/system/bin", F_OK) == 0);
 #if defined(__x86_64__) || defined(_M_X64)
     return XE_ARCH_X86_64;
 #elif defined(__i386__) || defined(_M_IX86)
     return XE_ARCH_X86;
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    return XE_ARCH_AARCH64;
+    return bionic ? XE_ARCH_AARCH64_BIONIC : XE_ARCH_AARCH64;
 #elif defined(__arm__)
-    return XE_ARCH_ARMV7;
+    return bionic ? XE_ARCH_ARMV7_BIONIC : XE_ARCH_ARMV7;
 #else
     return XE_ARCH_ANY;
 #endif
@@ -110,8 +119,22 @@ const char* pkgArchName(uint8_t a) {
         case XE_ARCH_X86: return "x86";
         case XE_ARCH_AARCH64: return "aarch64";
         case XE_ARCH_ARMV7: return "armv7";
+        case XE_ARCH_AARCH64_BIONIC: return "aarch64-bionic";
+        case XE_ARCH_ARMV7_BIONIC: return "armv7-bionic";
         default: return "any";
     }
+}
+uint8_t pkgArchFromName(const std::string& name, bool* ok) {
+    if (ok) *ok = true;
+    if (name == "x86_64") return XE_ARCH_X86_64;
+    if (name == "x86" || name == "i686" || name == "i386") return XE_ARCH_X86;
+    if (name == "aarch64" || name == "arm64") return XE_ARCH_AARCH64;
+    if (name == "armv7" || name == "armv7l" || name == "armv8l") return XE_ARCH_ARMV7;
+    if (name == "aarch64-bionic") return XE_ARCH_AARCH64_BIONIC;
+    if (name == "armv7-bionic") return XE_ARCH_ARMV7_BIONIC;
+    if (name == "any") return XE_ARCH_ANY;
+    if (ok) *ok = false;
+    return XE_ARCH_ANY;
 }
 
 // ---------------------------------------------------------------- 路径
@@ -410,35 +433,72 @@ void xcacheStore(const std::string& entryPath, const std::vector<uint8_t>& irByt
 // ---------------------------------------------------------------- C++ 扩展编译
 const char* embeddedAbiHeader();   // ext_api.cpp（build --ext 用的 abi.h 文本）
 
-bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::string* err) {
-    std::string abiDir = "/tmp/xen_abi_XXXXXX";
+bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::string* err,
+                   uint8_t targetArch) {
+    std::string abiDir = pkgTmpDir() + "/xen_abi_XXXXXX";
     if (mkdtemp(&abiDir[0]) == nullptr) {
-        if (err) *err = "无法创建临时目录";
+        if (err) *err = "无法创建临时目录（TMPDIR=" + pkgTmpDir() + "）";
         return false;
     }
     std::string abiPath = abiDir + "/abi.h";
     FILE* f = fopen(abiPath.c_str(), "wb");
     if (!f) {
         if (err) *err = "无法写入临时 abi.h";
+        rmdir(abiDir.c_str());
         return false;
     }
     fputs(embeddedAbiHeader(), f);
     fclose(f);
-    // 按 xen 自身的目标平台选择扩展编译器（交叉编译产物用交叉编译器）
+
+    // 按目标架构选择编译器。targetArch=ANY 表示沿用 xen 自身平台（旧行为）。
+    uint8_t arch = targetArch;
+    if (arch == XE_ARCH_ANY) {
 #if defined(__aarch64__)
-    const char* cxx = "aarch64-linux-gnu-g++";
+        arch = XE_ARCH_AARCH64;
 #elif defined(__arm__)
-    const char* cxx = "arm-linux-gnueabihf-g++";
+        arch = XE_ARCH_ARMV7;
 #elif defined(__i386__)
-    const char* cxx = "g++ -m32";
+        arch = XE_ARCH_X86;
 #else
-    const char* cxx = "g++";
+        arch = XE_ARCH_X86_64;
 #endif
-    std::string cmd = std::string(cxx) + " -shared -fPIC -O2 -std=c++17 -I'" + abiDir + "' '" +
+    }
+    std::string cxx;
+    std::string extra;
+    switch (arch) {
+        case XE_ARCH_X86_64:    cxx = "g++"; break;
+        case XE_ARCH_X86:       cxx = "g++"; extra = " -m32"; break;
+        case XE_ARCH_AARCH64:   cxx = "aarch64-linux-gnu-g++"; break;
+        case XE_ARCH_ARMV7:     cxx = "arm-linux-gnueabihf-g++"; break;
+        case XE_ARCH_AARCH64_BIONIC:
+        case XE_ARCH_ARMV7_BIONIC: {
+            const char* ndk = getenv("ANDROID_NDK");
+            if (!ndk || !*ndk) {
+                if (err) *err = "编译 bionic 扩展需设置 ANDROID_NDK（指向 NDK 根目录，如 ~/android-ndk-r27c）";
+                unlink(abiPath.c_str()); rmdir(abiDir.c_str());
+                return false;
+            }
+            std::string tc = std::string(ndk) + "/toolchains/llvm/prebuilt/linux-x86_64/bin/";
+            if (arch == XE_ARCH_AARCH64_BIONIC) {
+                cxx = tc + "aarch64-linux-android24-clang++";
+                extra = " -march=armv8-a";
+            } else {
+                cxx = tc + "armv7a-linux-androideabi24-clang++";
+                extra = " -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3";
+            }
+            break;
+        }
+        default:
+            if (err) *err = "不支持的编译目标架构";
+            unlink(abiPath.c_str()); rmdir(abiDir.c_str());
+            return false;
+    }
+    std::string cmd = cxx + " -shared -fPIC -O2 -std=c++17" + extra + " -I'" + abiDir + "' '" +
                       srcPath + "' -o '" + outSo + "' 2>&1";
     FILE* p = popen(cmd.c_str(), "r");
     if (!p) {
-        if (err) *err = "无法调用 g++";
+        if (err) *err = "无法调用编译器 '" + cxx + "'";
+        unlink(abiPath.c_str()); rmdir(abiDir.c_str());
         return false;
     }
     std::string out;
