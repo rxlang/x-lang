@@ -119,48 +119,54 @@ registry 段焊入 registrySeed —— 产物在无 ~/.x 的机器上也能独�
     // ---- 第 2 页：项目与包管理 ----
     {
         "init",
-        "xen init <name> [--module|--mod]",
-        "创建项目 / 模块脚手架",
+        "xen init <name> [--module|--mod|--cpp]",
+        "创建项目 / 模块 / 纯 C++ 脚手架",
         2,
-        R"HELP(xen init — 创建项目或模块脚手架
+        R"HELP(xen init — 创建项目、模块或纯 C++ 扩展脚手架
 
 用法:
-  xen init <name> [--module|--mod]
+  xen init <name> [--module|--mod|--cpp]
 
 参数:
-  --module / --mod   创建模块脚手架（x.mod.json），否则创建应用项目（x.json）
+  --module / --mod   模块脚手架（x.mod.json + export.x + .c++/）
+  --cpp / -cpp       纯 C++ 扩展（x.mod.json native:true,cpp:true；写普通函数自动导出）
+  无选项             应用项目（x.json + src/main.x）
 
-生成: 应用项目含 x.json、src/main.x、.gitignore；模块额外含 export.x、.c++/、
-.github/workflows/publish.yml（push tag v* 自动 pack 全平台并 publish --ci）。
+生成: 应用项目含 x.json、src/main.x；模块额外含 export.x、.c++/、publish.yml；
+纯 C++ 项目含 .c++/<name>.cpp 与 publish.yml（push tag v* 自动 pack 并 publish）。
 
 示例:
   xen init hello
-  xen init mylib --module)HELP"
+  xen init mylib --module
+  xen init mylib --cpp)HELP"
     },
     {
         "pack",
-        "xen pack [build] [path] [-o out.xe] [--targets arch,...] [--no-opt] [--local]",
+        "xen pack [build] [path] [-o out.xe] [--targets arch,...] [-m Makefile] [--no-opt]",
         "构建模块并打包为 .xe",
         2,
         R"HELP(xen pack — 构建模块并打包为 .xe
 
 用法:
-  xen pack [build] [path] [-o out.xe] [--targets x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic] [--no-opt] [--local]
+  xen pack [build] [path] [-o out.xe] [--targets x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic] [-m Makefile] [--no-opt] [--local]
 
 参数:
   path            模块目录（含 x.mod.json），默认当前目录；build 是兼容关键字
   -o <out.xe>     输出包，默认 <模块名>.xe
   --targets ...   目标平台列表；省略则沿用当前平台。纯 .x 平台无关，C++ 扩展需
                   各平台 .so（x86 走交叉 g++，bionic 走 Android NDK）
+  -m / --makefile 纯 C++ 项目用自定义 Makefile（优先于清单 makefile 字段）；
+                  Makefile 接收 CXX/CXXFLAGS/OUT/ABI_DIR/SRC 变量
   --no-opt        关闭编译优化
   --local         兼容选项（保留）
 
 产物: export.x → export.e、src/*.x → module/*.e、C++ 扩展按 arch 编为 c++/<arch>/*.so，
-写入 integrity sha256。
+写入 integrity sha256。纯 C++ 项目（cpp:true）无 .x 产物，自动扫描函数并导出。
 
 示例:
   xen pack build . -o mylib.xe
-  xen pack . --targets x86_64,aarch64 -o mylib.xe)HELP"
+  xen pack . --targets x86_64,aarch64 -o mylib.xe
+  xen pack build . -m .c++/mylib/Makefile -o mylib.xe)HELP"
     },
     {
         "install",

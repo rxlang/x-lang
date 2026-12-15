@@ -15,8 +15,8 @@ xen <command> [options] [arguments]
 | `xen run <file.x\|脚本名> [args...]` | 编译并运行脚本（VM + JIT）；支持项目入口与 x.json scripts |
 | `xen ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
 | `xen build <file.x\|.> [-o out] [--ext e.cpp]` | 打包为独立可执行文件；项目目录可整包（含内嵌依赖与注册表种子） |
-| `xen init <name> [--module\|--mod]` | 创建应用项目 / 模块脚手架 |
-| `xen pack [build] [path] [-o out.xe] [--targets ...]` | 构建模块并打包为 `.xe`，支持多平台交叉编译 |
+| `xen init <name> [--module\|--mod\|--cpp]` | 创建应用项目 / 模块 / 纯 C++ 扩展项目脚手架 |
+| `xen pack [build] [path] [-o out.xe] [--targets ...] [-m Makefile]` | 构建模块并打包为 `.xe`，支持多平台交叉编译与自定义 Makefile（`--makefile` 同义） |
 | `xen install [file.xe] [--local]` | 安装 `.xe`；无参数则解析 `x.json` / `x.mod.json` 的 `deps` 从 registry 安装并生成 `x.lock.json` |
 | `xen add @scope/name[@ver] [--local]` | 从 registry 下载并安装包（GitHub 源自动走镜像） |
 | `xen search <关键词>` | 搜索 registry 中的包 |
@@ -145,6 +145,7 @@ xen build . -o myapp                               # 项目整包（依赖内嵌
 ```bash
 xen init <name>              # 应用项目：src/main.x + x.json + x.lock.json
 xen init <name> --module     # 模块：x.mod.json + x.lock.json + src/main.x + src/export.x + .c++/ + .github/workflows/publish.yml
+xen init <name> --cpp        # 纯 C++ 扩展：x.mod.json (native:true,cpp:true) + .c++/<name>.cpp + publish.yml
 ```
 
 应用清单 `x.json` 支持 npm 式自定义指令：
@@ -160,7 +161,7 @@ xen init <name> --module     # 模块：x.mod.json + x.lock.json + src/main.x + 
 
 `xen <脚本名>` 直接触发 `scripts` 里的命令。模块清单 `x.mod.json` 声明 `export`（导出入口，默认 `src/export.x`）、`cxx`（C++ 扩展产物）、`deps`。纯 `.x` 模块可删除 `.c++/` 目录。模块脚手架还会生成 `.github/workflows/publish.yml`：push tag `v<版本>` 时自动 `xen pack build . --targets ...` 全平台打包并 `xen publish --ci`。
 
-字段 `native: true` 表示**原生包**：API 全由 `c++/<arch>/*.so` 提供，`xen pack` 不生成 `export.e`；安装后 `import` 会自动加载 `.so`，无需 `--ext`（详见 [PACKAGES.md §3 原生包](PACKAGES.md)）。
+字段 `native: true` 表示**原生包**：API 全由 `c++/<arch>/*.so` 提供，`xen pack` 不生成 `export.e`；安装后 `import` 会自动加载 `.so`，无需 `--ext`。再加 `cpp: true` 即**纯 C++ 项目**：无 `export.x` 与 `.x` 入口，写普通 C++ 函数，`xen pack` 用 ABI 2 自动扫描导出（详见 [EXTENSION.md §7](EXTENSION.md)、[PACKAGES.md §3](PACKAGES.md)）。
 
 ## 5. `xen pack build`
 
@@ -174,6 +175,7 @@ xen pack build . [-o out.xe] [--targets x86_64,i686,aarch64,armv7,aarch64-bionic
 | `[path]` | 模块目录，默认 `.`（须有 `x.mod.json`） |
 | `-o <out.xe>` | 输出路径，默认 `<模块名>.xe` |
 | `--targets ...` | 逗号分隔的目标平台，支持 `x86_64,i686,aarch64,armv7,aarch64-bionic,armv7-bionic`；未指定则只编当前平台 |
+| `-m <Makefile>` / `--makefile` | 纯 C++ 项目用自定义 Makefile 编译（优先于清单 `makefile` 字段）；变量约定见 [EXTENSION.md §8](EXTENSION.md) |
 | `--no-opt` | 关闭编译优化 |
 
 把模块整合为 `.xe` 自定义二进制容器（**非 zip**）：

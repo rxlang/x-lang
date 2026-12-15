@@ -1,190 +1,230 @@
 # 扩展 ABI
 
-x-lang 允许用 C/C++ 编写动态扩展库（`.so`），向运行时注册全局函数或模块函数。本文档描述对外 ABI 与使用流程，不含内部实现。
+x-lang 允许用 C/C++ 编写动态扩展库（`.so`），向运行时注册函数或模块。本文档描述对外 ABI 与使用流程，不含内部实现。
 
-> **ABI 实现方式**：扩展通过**函数指针表**与 VM 通信。`abi.h` 把 `lax_value_int` 等自由函数名重定向为函数指针调用，VM 加载 `.so` 时注入这张表。因此扩展 `.so` **不依赖宿主程序的任何符号**，静态链接的 `xen` 也能加载扩展。扩展源码写法不变，用新版 `abi.h` 重新编译即可。
+> **ABI 实现方式**：扩展通过**函数指针表**与 VM 通信。`abi.h` 把 `lax_value_int` 等自由函数名重定向为函数指针调用，VM 加载 `.so` 时注入这张表。因此扩展 `.so` **不依赖宿主程序的任何符号**，静态链接的 `xen` 也能加载。源码写法不变，用新版头文件重新编译即可。
 
-## 1. 头文件
+- **ABI 1**：标量构造与读取（表前 14 项，布局永久固定）。
+- **ABI 2**（`#define LAX_ABI_VERSION 2`）：追加容器 / 字节 / 可调用类型、类型谓词、调用回调 / 迭代 / 异常扩展点、引用管理与 JSON。所有新字段追加在 `LaxApi` 末尾，v1 扩展只访问前缀，二进制兼容。头文件 `src/abi.h`（ABI 2）、`src/abi2.h`（自动导出助手）。
 
-扩展源码 `#include "abi.h"`。该头文件随项目提供在 `src/abi.h`，`xen build --ext` 会自动生成一份等价的内嵌头文件供编译使用。
+## 1. 头文件与两种写法
+
+```cpp
+#include "abi.h"    // ABI 2 函数指针表 + 全部 lax_* 宏
+#include "abi2.h"   // 可选：XenABI 自动导出模板 + XEN_EXPORT_FN 宏
+```
+
+- **传统写法**：手写 `LaxValue* fn(LaxVM*, LaxValue** args, int argc, void*)`，用 `lax_register_function` 注册（§4）。适合完全控制参数解析。
+- **自动导出**（ABI 2）：写**普通 C++ 函数**（`int add(int,int)`、`std::string f(std::string)` …），用 `XEN_EXPORT_FN` 一行导出，无需写任何 `LaxValue*` 包装（§5）。纯 C++ 项目由 `xen pack` 自动扫描导出（§6）。
 
 ## 2. ABI 类型
 
 ```c
-typedef struct LaxVM    LaxVM;
-typedef struct LaxValue LaxValue;
-
-typedef LaxValue* (*LaxNativeFn)(LaxVM* vm, LaxValue** args, int argc, void* userdata);
-
-enum { LAX_T_NONE = 0, LAX_T_BOOL = 1, LAX_T_INT = 2, LAX_T_FLOAT = 3, LAX_T_OBJ = 4 };
+#define LAX_ABI_VERSION 2
+enum {
+    LAX_T_NONE=0, LAX_T_BOOL=1, LAX_T_INT=2, LAX_T_FLOAT=3, LAX_T_OBJ=4,
+    LAX_T_LIST=5, LAX_T_DICT=6, LAX_T_TUPLE=7, LAX_T_SET=8,
+    LAX_T_BYTES=9, LAX_T_FUNC=10
+};
+typedef LaxValue* (*LaxNativeFn)(LaxVM*, LaxValue** args, int argc, void* userdata);
 ```
 
-`LaxValue` 是不透明指针，只能通过 ABI 函数创建与读取。
+`LaxValue` 是不透明指针，只能通过 ABI 函数创建与读取。`lax_value_type` 返回精确标签（`LAX_T_LIST` 等）。
 
 ## 3. 值构造与读取
 
-| 函数 | 说明 |
+### 标量（ABI 1）
+
+| 构造 | 说明 |
 |------|------|
-| `LaxValue* lax_value_none(void)` | 构造 `None` |
-| `LaxValue* lax_value_int(int64_t v)` | 构造整数 |
-| `LaxValue* lax_value_float(double v)` | 构造浮点数 |
-| `LaxValue* lax_value_bool(int v)` | 构造布尔（非 0 为真） |
-| `LaxValue* lax_value_string(const char* s)` | 构造字符串（以 `\0` 结尾） |
-| `LaxValue* lax_value_string_len(const char* s, int len)` | 构造指定长度字符串 |
+| `LaxValue* lax_value_none(void)` | `None` |
+| `LaxValue* lax_value_int(int64_t)` / `_float(double)` / `_bool(int)` | 标量 |
+| `LaxValue* lax_value_string(const char*)` / `_string_len(const char*, int)` | 字符串 |
+
+| 读取 | 说明 |
+|------|------|
+| `int lax_value_type(LaxValue*)` | `LAX_T_*` 标签 |
+| `int64_t lax_value_as_int` / `double lax_value_as_float` / `int lax_value_truthy` | 标量读取（bool/float 会转换） |
+| `const char* lax_value_string_data(LaxValue*, int* len)` | 字符串数据与长度 |
+| `const char* lax_value_type_name(LaxValue*)` | 类型名（线程局部缓冲，尽快复制） |
+
+### 容器（ABI 2）
+
+| 构造 | 说明 |
+|------|------|
+| `lax_value_list()` / `lax_value_dict()` / `lax_value_set()` | 空容器 |
+| `lax_value_tuple(LaxValue** items, int n)` | 元组（接管 items） |
+| `lax_value_bytes(const uint8_t*, int len)` | 字节数组 |
+
+| 读取 | 说明 |
+|------|------|
+| `lax_list_len(v)` / `lax_list_get(v, i)` / `lax_list_append(v, item)` | 列表（`get` 返回新引用，`append` 接管） |
+| `lax_dict_len(v)` / `lax_dict_get(v, key)` / `lax_dict_set(v, key, val)` / `lax_dict_keys(v)` | 字典（字符串键） |
+| `lax_tuple_len(v)` / `lax_tuple_get(v, i)` | 元组 |
+| `lax_set_len(v)` / `lax_set_contains(v, item)` / `lax_set_add(v, item)` | 集合 |
+| `lax_bytes_len(v)` / `lax_bytes_data(v, &len)` | 字节（`data` 借用，生命周期随 v） |
+
+> `*_get` 返回**新引用**（`new Value`），用完须 `lax_value_release`；`*_append/set/add` **接管**传入的 `LaxValue*`。
+
+### 类型谓词（ABI 2）
+
+`lax_is_none / is_bool / is_int / is_float / is_string / is_callable(LaxValue*)` 返回 1/0。
+
+### JSON（ABI 2）
 
 | 函数 | 说明 |
 |------|------|
-| `int lax_value_type(LaxValue* v)` | 返回 `LAX_T_*` 标签 |
-| `int64_t lax_value_as_int(LaxValue* v)` | 按整数读取（bool/float 会转换） |
-| `double lax_value_as_float(LaxValue* v)` | 按浮点读取 |
-| `int lax_value_truthy(LaxValue* v)` | 真值判断 |
-| `const char* lax_value_string_data(LaxValue* v, int* len)` | 读取字符串数据与长度；非字符串返回空串 |
-| `const char* lax_value_type_name(LaxValue* v)` | 类型名（线程局部缓冲，尽快复制） |
+| `LaxValue* lax_value_from_json(const char* s, int len)` | JSON 文本 → Value（对象→dict、数组→list、标量→对应类型）；`len=-1` 表示 `\0` 结尾；解析失败→None |
+| `const char* lax_value_to_json(LaxValue* v, int* len)` | Value → JSON 文本（线程局部缓冲，尽快复制） |
 
-## 4. 注册函数
+支持嵌套 list/dict/tuple/set/bytes 与全部标量，语义与 x 的 `json` 模块一致。
+
+## 4. 注册函数（传统写法）
 
 ```c
 void lax_register_function(LaxVM* vm, const char* module, const char* name,
                            LaxNativeFn fn, void* userdata);
 ```
 
-- `module`：`NULL` 或空串表示注册为全局函数；否则注册到该名字的模块（不存在则创建）。
-- `name`：函数名。
-- `fn`：实现函数，签名 `LaxValue* fn(LaxVM*, LaxValue** args, int argc, void* userdata)`。
-- `userdata`：透传给 `fn` 的指针。
+- `module`：`NULL`/空串 → 全局函数；否则注册到该名字的模块（不存在则创建）。
+- `fn`：签名 `LaxValue* fn(LaxVM*, LaxValue** args, int argc, void*)`。
+- **返回值**：返回新建的 `LaxValue*`（所有权转移给 VM）；`NULL` → `None`。参数数组中的值由 VM 拥有，返回后释放，扩展不得长期持有（需持有用 `lax_value_incref`/`release`）。
 
-**返回值约定**：`fn` 返回一个新建的 `LaxValue*`（所有权转移给 VM）；返回 `NULL` 视为 `None`。参数数组中的 `LaxValue*` 由 VM 临时创建，`fn` 返回后释放，扩展不得长期持有。
-
-## 5. 注册全局 CLI 指令
-
-扩展可以把自己注册成 `xen` 的子命令（`xen <name> [args...]`）：
-
-```c
-typedef int (*LaxCommandFn)(LaxVM* vm, int argc, const char** argv, void* userdata);
-
-void lax_register_command(LaxVM* vm, const char* name, const char* help,
-                          LaxCommandFn fn, void* userdata);
-```
-
-- `name`：命令名（`xen <name>` 派发）。
-- `help`：`xen cmd list` 显示的一行说明。
-- `fn`：命令实现；返回进程退出码。
-- 注册信息由 **xen 统一持久化**：`.so` 复制到 `$X_HOME/cmds/<name>.so`，`$X_HOME/cmds.json`
-  记 `{so, help}`。之后任意目录执行 `xen <name>` 都能用。
-
-派发时 xen 会 `dlopen` 该 `.so`，注入 API 表、调 `lax_extension_register`，然后查找固定入口：
-
-```c
-extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv);
-```
-
-`argv[0]` 是命令名，不做 shell 解析。返回值即退出码（`xen mycmd` 返回 42 则进程退出码 42）。
-
-```cpp
-#include "abi.h"
-#include <cstdio>
-
-extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv) {
-    printf("argc=%d name=%s\n", argc, argc > 0 ? argv[0] : "");
-    return 0;
-}
-
-extern "C" void lax_extension_register(LaxVM* vm) {
-    lax_register_command(vm, "mycmd", "示例指令", nullptr, nullptr);
-    // 也可以同时注册函数：lax_register_function(vm, "mathx", "sqr", sqr, nullptr);
-}
-```
-
-> **注意**：派发 `xen <name>` 时扩展的 `lax_extension_register` 会**再次执行**，此时
-> `soPath` 指向已被 `dlopen` 映射的那个文件。任何「原地截断重写该 `.so`」的操作都会
-> 破坏内存映射并导致段错误——xen 内部实现已改为同文件跳过拷贝 + 临时文件 `rename`
-> 原子替换，扩展侧不需要关心，但不要自己 `open(O_TRUNC)` 这个文件。
-
-## 6. 扩展入口
-
-每个扩展库必须导出：
+扩展必须导出入口：
 
 ```c
 extern "C" void lax_extension_register(LaxVM* vm);
 ```
 
-VM 加载 `.so` 后调用该函数完成注册。
+## 5. 一键导出普通 C++ 函数（ABI 2 推荐）
 
-## 7. 完整示例
+`abi2.h` 的 `XEN_EXPORT_FN(module, name)` 从 `&name` 自动推导函数签名，生成 `LaxValue*` 包装并注册——**无需手写包装**。
 
 ```cpp
-// mathx.cpp
-#include "abi.h"
+#include "abi2.h"
 #include <string>
 
-static LaxValue* sqr(LaxVM*, LaxValue** args, int argc, void*) {
-    int64_t v = argc >= 1 ? lax_value_as_int(args[0]) : 0;
-    return lax_value_int(v * v);
-}
+int add(int a, int b) { return a + b; }
+double half(double x) { return x / 2.0; }
+std::string greet(std::string who) { return "hello, " + who; }
+bool isPositive(double x) { return x > 0; }
 
-static LaxValue* greet(LaxVM*, LaxValue** args, int argc, void*) {
-    int len = 0;
-    const char* name = argc >= 1 ? lax_value_string_data(args[0], &len) : "world";
-    std::string s = std::string("Hello, ") + name + "!";
-    return lax_value_string_len(s.c_str(), (int)s.size());
+// 用 LaxValue* 收发容器/JSON：
+int sumList(LaxValue* lst) {
+    int n = lax_list_len(lst), s = 0;
+    for (int i = 0; i < n; i++) {
+        LaxValue* e = lax_list_get(lst, i);
+        s += lax_value_as_int(e);
+        lax_value_release(e);
+    }
+    return s;
 }
+LaxValue* parseObj() { return lax_value_from_json("{\"a\":1}", -1); }
 
 extern "C" void lax_extension_register(LaxVM* vm) {
-    lax_register_function(vm, "mathx", "sqr", sqr, nullptr);
-    lax_register_function(vm, "mathx", "greet", greet, nullptr);
+    XEN_EXPORT_FN("mathx", add)
+    XEN_EXPORT_FN("mathx", half)
+    XEN_EXPORT_FN("mathx", greet)
+    XEN_EXPORT_FN("mathx", isPositive)
+    XEN_EXPORT_FN("mathx", sumList)
+    XEN_EXPORT_FN("mathx", parseObj)
 }
 ```
 
-## 8. 编译与使用
-
-**方式一：运行时加载**
-
-```bash
-g++ -shared -fPIC -O2 -std=c++17 -I<项目>/src -o mathx.so mathx.cpp
-xen run --ext mathx.so app.x
-```
-
-> 编译扩展时要用与目标 `xen` **同架构**的编译器（如 aarch64 目标用 `aarch64-linux-gnu-g++`）。因为函数指针表 ABI 不依赖宿主符号，交叉编译的**静态版** `xen` 也能正常加载用对应工具链编译的扩展。
-
-脚本中：
+x 侧直接调用：
 
 ```python
-from mathx import sqr, greet
-print(sqr(5), greet("x-lang"))    # 25 Hello, x-lang!
+from mathx import add, greet, sumList, parseObj
+print(add(2, 3), greet("x"), sumList([1,2,3]), parseObj()["a"])
 ```
 
-`--ext` 可重复指定，加载多个扩展。
+**自动映射的类型**：
 
-**方式二：打包时内嵌**
+| C++ | 参数来源 | 返回构造 |
+|-----|----------|----------|
+| 所有整型（`int`/`long`/`int64_t`/…） | `lax_value_as_int` | `lax_value_int` |
+| `float` / `double` | `lax_value_as_float` | `lax_value_float` |
+| `bool` | `lax_value_truthy` | `lax_value_bool` |
+| `std::string` / `const char*` | `lax_value_string_data` | `lax_value_string_len` |
+| `LaxValue*` | 原样（容器/JSON/任意值） | 原样（转移所有权） |
+| `void` 返回 | — | `None` |
+
+首参为 `LaxVM*` 时自动注入 VM（其余参数仍来自调用），用于 `lax_call`/`lax_raise` 等扩展点：
+
+```cpp
+LaxValue* apply(LaxVM* vm, LaxValue* fn, LaxValue* x) {
+    const char* err = nullptr;
+    LaxValue* args[1] = { x };
+    LaxValue* r = lax_call(vm, fn, args, 1, &err);
+    if (!r && err) lax_raise(vm, "CallError", err);
+    return r;
+}
+```
+
+## 6. 扩展点：调用 / 迭代 / 异常 / 引用（ABI 2）
+
+| 函数 | 说明 |
+|------|------|
+| `LaxValue* lax_call(vm, fn, args, argc, const char** err)` | 调用 x 函数/可调用对象；失败返回 NULL 并置 `err` |
+| `LaxValue* lax_value_iter(vm, iterable)` | 创建迭代器（新引用，须 release） |
+| `LaxValue* lax_iter_next(vm, iter, const char** err)` | 推进一步，返回新引用；迭代结束返回 NULL；就地推进游标 |
+| `void lax_raise(vm, type, message)` | 抛 x 异常（改用自定义类型名，可被 `except` 捕获） |
+| `void lax_value_incref(v)` / `lax_value_release(v)` | 引用管理（长期持有 / 释放） |
+
+## 7. 纯 C++ 扩展项目
 
 ```bash
-xen build app.x --ext mathx.cpp -o app
-./app
+xen init mylib --cpp
+cd mylib && xen pack build .            # 自动扫描 .c++/*.cpp 顶层函数，生成注册桩并编译
 ```
 
-`xen build` 会用与当前 xen 目标平台匹配的 C++ 编译器（例如 aarch64 目标用 `aarch64-linux-gnu-g++`）编译扩展，把 `.so` 字节写入 IR 的扩展表。运行独立程序时，内嵌扩展被写入临时文件、加载后立即删除，脚本无需 `--ext` 即可使用。
+- 清单 `x.mod.json`：`native:true`、`cpp:true`（无 `.x` 入口/导出面）。
+- `xen pack` 自动扫描所有 `.c++/*.cpp` 的顶层函数（跳过 `static`/关键字/`lax_*`/`main`），生成 `lax_extension_register`，把普通函数全部导出到模块 `<包名>`。用户不写注册入口。
+- 需要手动控制导出面时，用普通 `native:true` 模块（不加 `cpp:true`），在 `.cpp` 里手写 `lax_extension_register` + `XEN_EXPORT_FN` 逐个导出（见 §5）。
+- 安装后 `import mylib` 直接可用，无需 `--ext`。
 
-**方式三：注册为 xen 子命令**
+## 8. 自定义 Makefile 编译
 
-```bash
-g++ -shared -fPIC -O2 -std=c++17 -I<项目>/src -o mycmd.so mycmd.cpp
-xen cmd register mycmd ./mycmd.so     # 复制到 $X_HOME/cmds/ 并写 cmds.json
-xen mycmd foo bar                     # 派发，退出码即 lax_cmd_main 返回值
-xen cmd list
-xen cmd remove mycmd
+默认由匹配目标平台的 C++ 编译器（x86-64 `g++`、i686 `i686-linux-gnu-g++`、aarch64/armv7 交叉 `*-g++`、bionic NDK clang++）一次编译全部 `.cpp`。要用自定义构建（额外链接库、编译选项等）：
+
+**方式一**：清单加字段，或 `xen pack ... -m <path>`（命令行优先）：
+
+```json
+{ "makefile": ".c++/mylib/Makefile" }
 ```
 
-扩展也可以在自身初始化时调用 `lax_register_command(...)` 自动完成上述注册——
-`xen run --ext mycmd.so app.x` 跑完后，`xen mycmd` 就已经可用。
+**Makefile 约定**（变量由 xen 通过命令行传入）：
 
-打包到 `.xe` 里分发时：把 `.cpp` 放到模块的 `.c++/` 目录，`xen pack build` 会自动编译
-当前平台并打包 `<arch>/*.so`；`xen install` 只解出目标平台的产物。详见 [包机制](PACKAGES.md)。
+```makefile
+# CXX        目标平台编译器
+# CXXFLAGS   -shared -fPIC -O2 -std=c++17 [+ 架构参数]
+# OUT        输出 .so 路径
+# ABI_DIR    临时头文件目录（含 abi.h / abi2.h）
+# SRC        xen 生成的合并源（#include 全部 .cpp + 自动导出桩）
+$(OUT):
+	$(CXX) $(CXXFLAGS) -I$(ABI_DIR) $(SRC) -o $(OUT)
+	# 可再加 -lz 等自定义链接库
+```
 
-## 9. 注意事项
+`bionic` 目标需 `ANDROID_NDK` 指向 NDK 根目录。
 
-- ABI 只覆盖标量构造与基础读取；复杂容器需在扩展内自行通过其他途径处理，现阶段建议以标量接口为主。
-- 扩展函数名不要与内置函数重名，否则会覆盖全局注册。
-- 返回的字符串数据由 `lax_value_string_len` 复制到 VM 管理的对象，扩展可释放自己的缓冲区。
-- 在 goroutine 中调用扩展函数时，注意扩展自身的线程安全性。
+## 9. 注册为 xen 子命令
 
-内部加载机制见 [打包与扩展实现](../Achieve/PACKAGING.md)。
+```c
+void lax_register_command(LaxVM* vm, const char* name, const char* help,
+                          LaxCommandFn fn, void* userdata);
+extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv);
+```
+
+注册信息由 xen 持久化到 `$X_HOME/cmds.json` + `.so` 副本，`xen <name>` 即可派发（退出码即 `lax_cmd_main` 返回值）。注意派发时扩展的 `lax_extension_register` 会再次执行，不要原地截断重写自身 `.so`（xen 内部已做同文件跳过 + 原子替换）。
+
+## 10. 注意事项
+
+- ABI 只通过函数指针表通信；扩展不引用宿主符号，静态版 xen 也能加载。
+- 编译扩展须用与目标 xen **同架构**的编译器。
+- `*_get`/`value_from_json`/`value_iter` 等返回新引用，用完 `lax_value_release`；`*_append/set/add`、`value_tuple` 接管传入值。
+- 返回的字符串/JSON 用 `lax_value_string_len`/`lax_value_from_json` 复制到 VM 管理的对象，扩展可释放自己的缓冲区。
+- goroutine 中调用扩展函数时注意扩展自身线程安全。
+- 旧式 `native:true` 手写扩展（ABI 1）继续可用；ABI 2 字段追加在末尾，两者二进制兼容。
+
+内部实现见 [打包与扩展实现](../Achieve/PACKAGING.md)。

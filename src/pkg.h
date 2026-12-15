@@ -57,6 +57,8 @@ struct PkgManifest {
     std::string exportFile;                  // 导出面（模块包默认 src/export.x）
     bool isModule = false;
     bool isNative = false;                   // 纯原生包：API 全由 c++/<arch>/*.so 提供，无 export.e
+    bool isCpp = false;                      // 纯 C++ 项目：无 .x 入口/导出面，函数自动导出
+    std::string makefile;                    // 自定义 Makefile 路径（清单 makefile 字段）
     std::vector<std::string> cxx;            // .c++/<名>.cpp 扩展列表
     std::map<std::string, std::string> deps; // 依赖名 → 版本约束
     std::map<std::string, std::string> scripts;  // x.json 自定义指令（npm 式）
@@ -69,6 +71,7 @@ bool pkgLoadManifest(const std::string& dir, PkgManifest& out, std::string* err)
 // 生成模块/应用脚手架清单文本
 std::string pkgMakeAppJson(const std::string& name);
 std::string pkgMakeModJson(const std::string& name);
+std::string pkgMakeCppJson(const std::string& name);   // 纯 C++ 项目清单
 std::string pkgMakeLockJson();   // 空锁
 // 更新 dir 下的 x.lock.json：记录 name → version + integrity（npm lock 简化版）
 void pkgUpdateLockEntry(const std::string& dir, const std::string& name,
@@ -100,5 +103,14 @@ void xcacheStore(const std::string& entryPath, const std::vector<uint8_t>& irByt
 // （bionic 目标需环境变量 ANDROID_NDK 指向 NDK 根目录）。
 bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::string* err,
                    uint8_t targetArch = XE_ARCH_ANY);
+
+// 纯 C++ 扩展编译：扫描 .cpp 顶层函数生成自动导出桩，用 abi2.h 一起编译。
+// makefile 非空时改用 make -f <makefile>（传入 CXX/CXXFLAGS/OUT/ABI_DIR 变量）。
+bool pkgCompileCppExt(const std::string& cxxDir, const std::string& outSo, std::string* err,
+                      uint8_t targetArch, const std::string& makefile,
+                      const std::string& moduleName, bool autoExport);
+// 生成自动导出桩源码（供调试/自定义 Makefile 复用）：返回 C++ 源文本
+std::string pkgGenAutoExport(const std::string& cxxDir, const std::string& moduleName,
+                             std::vector<std::string>* fnNames);
 
 } // namespace lax

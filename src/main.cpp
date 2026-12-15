@@ -572,19 +572,41 @@ static std::string xenPublishWorkflow(const std::string& name) {
 static int cmdInit(int argc, char** argv) {
     std::string name;
     bool asModule = false;
+    bool asCpp = false;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--module" || a == "--mod" || a == "-mod") asModule = true;
+        else if (a == "--cpp" || a == "--c++" || a == "-cpp") asCpp = true;
         else if (name.empty()) name = a;
     }
-    if (name.empty()) {
+    if (name.empty() || (asModule && asCpp)) {
         printUsageError("init");
         return 2;
     }
     std::string root = name;
-    pkgMkdirs(root + "/src");
+    if (!asCpp) pkgMkdirs(root + "/src");
     bool ok = true;
-    if (asModule) {
+    if (asCpp) {
+        // 纯 C++ 扩展项目：无 .x 入口/导出面，普通函数由 xen pack 自动导出。
+        pkgMkdirs(root + "/.c++");
+        pkgMkdirs(root + "/.c++/x86_64");
+        ok &= writeNewFile(root + "/x.mod.json", pkgMakeCppJson(name));
+        ok &= writeNewFile(root + "/x.lock.json", pkgMakeLockJson());
+        ok &= writeNewFile(root + "/.github/workflows/publish.yml", xenPublishWorkflow(name));
+        ok &= writeNewFile(root + "/.c++/" + name + ".cpp",
+                           "// " + name + " 纯 C++ 扩展：写普通函数即可，无需 LaxValue* 包装。\n"
+                           "#include \"abi2.h\"\n"
+                           "#include <string>\n"
+                           "\n"
+                           "int add(int a, int b) { return a + b; }\n"
+                           "\n"
+                           "std::string greet(std::string who) { return \"hello, \" + who; }\n"
+                           "\n"
+                           "// 需要手动控制导出时，写 extern \"C\" void lax_extension_register(LaxVM* vm)\n"
+                           "// 并用 XEN_EXPORT_FN(\"" + name + "\", add) 逐个导出；否则由 pack 自动扫描导出。\n"
+                           "// 自定义编译：在 .c++/" + name + "/Makefile 中定义 CXX/CXXFLAGS/OUT/ABI_DIR，\n"
+                           "// 并在 x.mod.json 里加 \"makefile\": \".c++/" + name + "/Makefile\"。\n");
+    } else if (asModule) {
         pkgMkdirs(root + "/.c++");
         ok &= writeNewFile(root + "/x.mod.json", pkgMakeModJson(name));
         ok &= writeNewFile(root + "/x.lock.json", pkgMakeLockJson());
@@ -626,15 +648,22 @@ static int cmdInit(int argc, char** argv) {
                            "print(\"hello from " + name + "\")\n");
     }
     if (!ok) return 1;
-    cli_style::ok("已创建%s %s/\n", asModule ? "模块" : "项目", root.c_str());
-    if (asModule)
+    cli_style::ok("已创建%s %s/\n", asCpp ? "纯 C++ 扩展项目" : asModule ? "模块" : "项目", root.c_str());
+    if (asCpp)
+        printf("  x.mod.json (native:true, cpp:true)\n  x.lock.json\n"
+               "  .c++/%s.cpp (普通函数，自动导出)\n"
+               "  .github/workflows/publish.yml (push tag v<ver> 自动发布)\n"
+               "  函数导出: 写普通 C++ 函数即可；xen pack 自动扫描并生成 lax_extension_register\n"
+               "  自定义编译: 在 x.mod.json 加 \"makefile\": \"<path>\"，Makefile 用 CXX/CXXFLAGS/OUT/ABI_DIR 变量\n",
+               name.c_str());
+    else if (asModule)
         printf("  x.mod.json\n  x.lock.json\n  src/main.x + src/export.x + .c++/\n"
                "  .github/workflows/publish.yml (push tag v<ver> 自动发布)\n");
     else
         printf("  x.json\n  x.lock.json\n  src/main.x\n");
     printf("下一步: cd %s && %s\n", root.c_str(),
-           asModule ? "xen pack build ." : "xen run");
-    if (asModule)
+           (asModule || asCpp) ? "xen pack build ." : "xen run");
+    if (asModule || asCpp)
         printf("发布: 配置仓库 Secrets XEN_REGISTRY_TOKEN / XEN_GITHUB_TOKEN 后 git tag v<ver> && git push --tags\n");
     return 0;
 }
@@ -648,7 +677,7 @@ static std::string readSmallFile(const std::string& path) {
 
 static int cmdPack(int argc, char** argv) {
     std::string dir = ".";
-    std::string outPath, targetsArg;
+    std::string outPath, targetsArg, makefileArg;
     bool noOpt = false;
     // 兼容 "xen pack build ." 的写法：build 是动作关键字
     bool sawPath = false;
@@ -658,6 +687,9 @@ static int cmdPack(int argc, char** argv) {
         if (a == "-o" && i + 1 < argc) { outPath = argv[++i]; continue; }
         if (a == "--no-opt") { noOpt = true; continue; }
         if (a == "--targets" && i + 1 < argc) { targetsArg = argv[++i]; continue; }
+        if ((a == "-m" || a == "--makefile" || a == "--Makefile") && i + 1 < argc) {
+            makefileArg = argv[++i]; continue;
+        }
         // pack 本身就是就地打包成 .xe，不涉及安装目录；--local 作为兼容开关接受但不改变行为，
         // 避免被误当作路径参数（help 中把它列为通用选项）。
         if (a == "--local") continue;
@@ -696,6 +728,45 @@ static int cmdPack(int argc, char** argv) {
 
     XePkg pkg;
     pkg.manifestJson = m.rawJson;
+
+    // 纯 C++ 项目：无 .x 入口/导出面，整目录普通函数自动导出为一个 .so/架构。
+    if (m.isCpp) {
+        std::vector<uint8_t> buildArches = targetArches.empty()
+            ? std::vector<uint8_t>{pkgCurrentArch()} : targetArches;
+        std::string mk = makefileArg.empty() ? m.makefile : makefileArg;
+        if (!mk.empty() && mk.find('/') != 0 && mk.find(':') == std::string::npos)
+            mk = dir + "/" + mk;   // 相对清单目录
+        std::string cxxDir = dir + "/.c++";
+        for (uint8_t a : buildArches) {
+            std::string tmpSo = tmpDir() + "/xen_cpp_XXXXXX.so";
+            if (mkstemps(&tmpSo[0], 3) < 0) { cli_style::err("临时文件创建失败\n"); return 1; }
+            std::string cerr;
+            if (!pkgCompileCppExt(cxxDir, tmpSo, &cerr, a, mk, m.name, true)) {
+                cli_style::err("编译 %s C++ 扩展失败: %s\n", pkgArchName(a), cerr.c_str());
+                unlink(tmpSo.c_str());
+                return 1;
+            }
+            std::vector<uint8_t> so;
+            pkgReadFile(tmpSo, so);
+            unlink(tmpSo.c_str());
+            XeFile f;
+            f.path = std::string("c++/") + pkgArchName(a) + "/" + m.name + ".so";
+            f.kind = 2; f.arch = a;
+            size_t soSize = so.size();
+            f.data = std::move(so);
+            pkg.files.push_back(std::move(f));
+            printf("  %s  %zu 字节\n", f.path.c_str(), soSize);
+        }
+        auto blob = xeWrite(pkg);
+        if (outPath.empty()) outPath = m.name + ".xe";
+        if (!pkgWriteFile(outPath, blob.data(), blob.size())) {
+            cli_style::err("无法写入 '%s'\n", outPath.c_str()); return 1;
+        }
+        cli_style::ok("已打包纯 C++ 扩展 %s（%zu 字节，integrity sha256-%s）\n",
+               outPath.c_str(), blob.size(),
+               pkgSha256Hex(std::string(blob.begin(), blob.end())).c_str());
+        return 0;
+    }
 
     // 1) 导出面 export.x → export.e（严格模式：重名导出报错）
     //    纯原生包（native:true）API 全由 c++/<arch>/*.so 提供，不生成 export.e，

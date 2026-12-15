@@ -22,6 +22,21 @@ void registerGlobalCommand(const std::string& name, const std::string& help,
                            const std::string& soPath);
 }
 
+// ---- ABI 2：辅助（C++ 模板，须在 extern "C" 之外）----
+namespace {
+// 返回类型匹配的具体对象指针（用法：ListObj* l = objAs<ListObj>(v);）
+template <class T> T* objAs(LaxValue* v) {
+    if (!v || !((Value*)v)->isObj()) return nullptr;
+    Value* p = (Value*)v;
+    return p->isType<T>() ? p->as<T>() : nullptr;
+}
+Value takeVal(LaxValue* v) {           // 接管并释放包装
+    Value x = v ? std::move(*(Value*)v) : Value();
+    delete (Value*)v;
+    return x;
+}
+} // namespace
+
 // ---------------------------------------------------------------- C 值接口
 extern "C" {
 
@@ -73,6 +88,241 @@ const char* lax_value_type_name(LaxValue* v) {
     if (!v) return "none";
     static thread_local std::string buf;
     buf = typeNameOf(*(Value*)v);
+    return buf.c_str();
+}
+
+// ---- ABI 2：容器构造 ----
+LaxValue* lax_value_list(void) { return (LaxValue*)new Value(new ListObj()); }
+LaxValue* lax_value_dict(void) { return (LaxValue*)new Value(new DictObj()); }
+LaxValue* lax_value_set(void) { return (LaxValue*)new Value(new SetObj()); }
+LaxValue* lax_value_tuple(LaxValue** items, int n) {
+    auto* t = new TupleObj();
+    if (items) for (int i = 0; i < n; i++) t->items.push_back(takeVal(items[i]));
+    return (LaxValue*)new Value(t);
+}
+LaxValue* lax_value_bytes(const uint8_t* data, int len) {
+    auto* b = new ByteArrayObj();
+    if (data && len > 0) b->d.assign(data, data + len);
+    return (LaxValue*)new Value(b);
+}
+
+// ---- ABI 2：list ----
+int lax_list_len(LaxValue* v) {
+    ListObj* o = objAs<ListObj>(v);
+    return o ? (int)o->items.size() : 0;
+}
+LaxValue* lax_list_get(LaxValue* v, int i) {
+    ListObj* o = objAs<ListObj>(v);
+    if (!o) return nullptr;
+    auto& items = o->items;
+    return (i >= 0 && (size_t)i < items.size()) ? (LaxValue*)new Value(items[(size_t)i]) : nullptr;
+}
+void lax_list_append(LaxValue* v, LaxValue* item) {
+    if (ListObj* o = objAs<ListObj>(v)) o->items.push_back(takeVal(item));
+}
+
+// ---- ABI 2：dict ----
+int lax_dict_len(LaxValue* v) {
+    DictObj* o = objAs<DictObj>(v);
+    return o ? (int)o->size() : 0;
+}
+LaxValue* lax_dict_get(LaxValue* v, const char* key) {
+    DictObj* o = objAs<DictObj>(v);
+    if (!o || !key) return nullptr;
+    Value out;
+    return o->get(Value(new StrObj(key)), out) ? (LaxValue*)new Value(out) : nullptr;
+}
+void lax_dict_set(LaxValue* v, const char* key, LaxValue* val) {
+    if (DictObj* o = objAs<DictObj>(v))
+        if (key) o->set(Value(new StrObj(key)), takeVal(val));
+}
+LaxValue* lax_dict_keys(LaxValue* v) {
+    DictObj* o = objAs<DictObj>(v);
+    auto* l = new ListObj();
+    if (o) for (auto& [k, _] : o->entries) l->items.push_back(k);
+    return (LaxValue*)new Value(l);
+}
+
+// ---- ABI 2：tuple / set / bytes ----
+int lax_tuple_len(LaxValue* v) {
+    TupleObj* o = objAs<TupleObj>(v);
+    return o ? (int)o->items.size() : 0;
+}
+LaxValue* lax_tuple_get(LaxValue* v, int i) {
+    TupleObj* o = objAs<TupleObj>(v);
+    if (!o) return nullptr;
+    auto& items = o->items;
+    return (i >= 0 && (size_t)i < items.size()) ? (LaxValue*)new Value(items[(size_t)i]) : nullptr;
+}
+int lax_set_len(LaxValue* v) {
+    SetObj* o = objAs<SetObj>(v);
+    return o ? (int)o->items.size() : 0;
+}
+int lax_set_contains(LaxValue* v, LaxValue* item) {
+    SetObj* o = objAs<SetObj>(v);
+    return (o && item) ? (o->contains(*(Value*)item) ? 1 : 0) : 0;
+}
+void lax_set_add(LaxValue* v, LaxValue* item) {
+    if (SetObj* o = objAs<SetObj>(v)) o->add(takeVal(item));
+}
+int lax_bytes_len(LaxValue* v) {
+    ByteArrayObj* o = objAs<ByteArrayObj>(v);
+    return o ? (int)o->d.size() : 0;
+}
+const uint8_t* lax_bytes_data(LaxValue* v, int* len) {
+    ByteArrayObj* o = objAs<ByteArrayObj>(v);
+    if (!o) { if (len) *len = 0; return nullptr; }
+    auto& d = o->d;
+    if (len) *len = (int)d.size();
+    return d.empty() ? nullptr : d.data();
+}
+
+// ---- ABI 2：类型谓词 ----
+int lax_is_none(LaxValue* v) { return !v || ((Value*)v)->isNone() ? 1 : 0; }
+int lax_is_bool(LaxValue* v) { return v && ((Value*)v)->isBool() ? 1 : 0; }
+int lax_is_int(LaxValue* v) { return v && ((Value*)v)->isInt() ? 1 : 0; }
+int lax_is_float(LaxValue* v) { return v && ((Value*)v)->isFloat() ? 1 : 0; }
+int lax_is_string(LaxValue* v) { return objAs<StrObj>(v) ? 1 : 0; }
+int lax_is_callable(LaxValue* v) {
+    if (!v || !((Value*)v)->isObj()) return 0;
+    ObjType t = ((Value*)v)->u.obj->type;
+    return t == ObjType::Func || t == ObjType::NativeFunc ||
+           t == ObjType::Class || t == ObjType::BoundMethod ||
+           t == ObjType::BoundProperty ? 1 : 0;
+}
+
+// ---- ABI 2：引用管理 ----
+void lax_value_incref(LaxValue* v) { if (v && ((Value*)v)->tag == TAG_OBJ) ((Value*)v)->u.obj->incref(); }
+void lax_value_release(LaxValue* v) { delete (Value*)v; }
+
+// ---- ABI 2：调用回调 ----
+LaxValue* lax_call(LaxVM* vm, LaxValue* fn, LaxValue** args, int argc, const char** err) {
+    if (!vm || !fn) { if (err) *err = "call: fn 为空"; return nullptr; }
+    CallArgs ca;
+    for (int i = 0; i < argc; i++) ca.pos.push_back(args[i] ? *(Value*)args[i] : Value());
+    try {
+        Value r = ((VM*)vm)->callValue(*(Value*)fn, ca);
+        return (LaxValue*)new Value(std::move(r));
+    } catch (const std::exception& e) {
+        if (err) {
+            static thread_local std::string eb;
+            eb = e.what();
+            *err = eb.c_str();
+        }
+        return nullptr;
+    }
+}
+
+// ---- ABI 2：迭代 ----
+LaxValue* lax_value_iter(LaxVM* vm, LaxValue* iterable) {
+    if (!vm || !iterable) return nullptr;
+    try {
+        Value it = makeIterator(*(VM*)vm, *(Value*)iterable);
+        return (LaxValue*)new Value(std::move(it));
+    } catch (...) {
+        return nullptr;
+    }
+}
+LaxValue* lax_iter_next(LaxVM* vm, LaxValue* iter, const char** err) {
+    if (!vm || !iter) { if (err) *err = "iter_next: iter 为空"; return nullptr; }
+    try {
+        Value out; bool has = false;
+        // iterNext 就地推进迭代器对象内部游标；iter 指向的对象会被修改
+        iterNext(*(VM*)vm, *(Value*)iter, out, has);
+        return has ? (LaxValue*)new Value(std::move(out)) : nullptr;
+    } catch (const std::exception& e) {
+        if (err) {
+            static thread_local std::string eb;
+            eb = e.what();
+            *err = eb.c_str();
+        }
+        return nullptr;
+    }
+}
+
+// ---- ABI 2：异常 ----
+void lax_raise(LaxVM* vm, const char* type, const char* message) {
+    std::string t = type && *type ? type : "RuntimeError";
+    throw RuntimeError(strfmt(t, ": ", message ? message : ""));
+}
+
+// Value <-> nlohmann json（与 stdlib 的 json 模块语义一致）
+static nlohmann::ordered_json abiValueToJson(const Value& v, int depth = 0) {
+    using nlohmann::ordered_json;
+    if (depth > 128) return nullptr;
+    if (v.isNone()) return nullptr;
+    if (v.isBool()) return v.u.b;
+    if (v.isInt()) return v.u.i;
+    if (v.isFloat()) return v.u.d;
+    if (v.isObj()) {
+        switch (v.u.obj->type) {
+            case ObjType::Str: return ordered_json(v.as<StrObj>()->s);
+            case ObjType::List: {
+                ordered_json j = ordered_json::array();
+                for (auto& x : v.as<ListObj>()->items) j.push_back(abiValueToJson(x, depth + 1));
+                return j;
+            }
+            case ObjType::Dict: {
+                ordered_json j = ordered_json::object();
+                for (auto& [k, val] : v.as<DictObj>()->entries)
+                    j[strValue(k)] = abiValueToJson(val, depth + 1);
+                return j;
+            }
+            case ObjType::Tuple: {
+                ordered_json j = ordered_json::array();
+                for (auto& x : v.as<TupleObj>()->items) j.push_back(abiValueToJson(x, depth + 1));
+                return j;
+            }
+            case ObjType::Set: {
+                ordered_json j = ordered_json::array();
+                for (auto& x : v.as<SetObj>()->items) j.push_back(abiValueToJson(x, depth + 1));
+                return j;
+            }
+            case ObjType::ByteArray: {
+                auto& d = v.as<ByteArrayObj>()->d;
+                ordered_json j = ordered_json::array();
+                for (uint8_t b : d) j.push_back((int64_t)b);
+                return j;
+            }
+            default: break;
+        }
+    }
+    return ordered_json(strValue(v));
+}
+static Value abiJsonToValue(const nlohmann::json& j, int depth = 0) {
+    using nlohmann::json;
+    if (depth > 128) return Value();
+    if (j.is_null()) return Value();
+    if (j.is_boolean()) return Value(j.get<bool>());
+    if (j.is_number_integer()) return Value((int64_t)j.get<int64_t>());
+    if (j.is_number_unsigned()) return Value((int64_t)j.get<uint64_t>());
+    if (j.is_number_float()) return Value(j.get<double>());
+    if (j.is_string()) return Value(new StrObj(j.get<std::string>()));
+    if (j.is_array()) {
+        auto* l = new ListObj();
+        for (auto& x : j) l->items.push_back(abiJsonToValue(x, depth + 1));
+        return Value(l);
+    }
+    if (j.is_object()) {
+        auto* d = new DictObj();
+        for (auto it = j.begin(); it != j.end(); ++it)
+            d->set(Value(new StrObj(it.key())), abiJsonToValue(it.value(), depth + 1));
+        return Value(d);
+    }
+    return Value();
+}
+LaxValue* lax_value_from_json(const char* s, int len) {
+    try {
+        std::string text = s ? (len >= 0 ? std::string(s, (size_t)len) : std::string(s)) : "null";
+        return (LaxValue*)new Value(abiJsonToValue(nlohmann::json::parse(text)));
+    } catch (...) {
+        return (LaxValue*)new Value();   // 解析失败 → None
+    }
+}
+const char* lax_value_to_json(LaxValue* v, int* len) {
+    static thread_local std::string buf;
+    buf = v ? abiValueToJson(*(Value*)v).dump() : "null";
+    if (len) *len = (int)buf.size();
     return buf.c_str();
 }
 
@@ -146,7 +396,49 @@ static LaxApi g_extApi = {
     &lax_value_string_data,
     &lax_value_type_name,
     &lax_register_function,
-    &lax_register_command
+    &lax_register_command,
+    // ABI 2：容器构造
+    &lax_value_list,
+    &lax_value_dict,
+    &lax_value_tuple,
+    &lax_value_set,
+    &lax_value_bytes,
+    // list
+    &lax_list_len,
+    &lax_list_get,
+    &lax_list_append,
+    // dict
+    &lax_dict_len,
+    &lax_dict_get,
+    &lax_dict_set,
+    &lax_dict_keys,
+    // tuple
+    &lax_tuple_len,
+    &lax_tuple_get,
+    // set
+    &lax_set_len,
+    &lax_set_contains,
+    &lax_set_add,
+    // bytes
+    &lax_bytes_len,
+    &lax_bytes_data,
+    // 类型谓词
+    &lax_is_none,
+    &lax_is_bool,
+    &lax_is_int,
+    &lax_is_float,
+    &lax_is_string,
+    &lax_is_callable,
+    // 调用 / 迭代 / 异常 / 引用
+    &lax_call,
+    &lax_value_iter,
+    &lax_iter_next,
+    &lax_raise,
+    &lax_value_incref,
+    &lax_value_release,
+    // JSON
+    &lax_value_from_json,
+    &lax_value_to_json
 };
 
 void VM::loadExtension(const std::string& path) {
@@ -276,20 +568,68 @@ int runExtCommand(VM& vm, const std::string& soPath, int argc, const char** argv
     return rc;
 }
 
-// build 时使用的 abi.h 文本（自包含，无需外部头文件）
-// 与 src/abi.h 等价：函数指针表 ABI，扩展不引用宿主符号。
+// build/pack 时写入临时目录的 abi.h / abi2.h 文本（单一数据源：src/abi.h、src/abi2.h）。
+// 扩展不引用宿主符号；VM 加载时注入函数指针表。
 const char* embeddedAbiHeader() {
-    return R"LAXABI(#pragma once
+    return R"LAXABI(// abi.h - x-lang 扩展 ABI 2（稳定 C 接口，支持用 C/C++ 对 .x 扩展）
+//
+// 扩展通过「函数指针表」与 VM 通信：扩展源码保持老式写法（lax_value_int 等），
+// abi.h 用宏把这些名字重定向到 VM 加载时注入的函数指针表。因此扩展 .so 不引用
+// 宿主程序的任何符号 —— 静态链接的 lax 也能 dlopen 加载扩展。
+//
+// ABI 1（v1）：标量构造与读取（表前 14 项，布局永久固定）。
+// ABI 2（v2）：追加容器/字节/可调用类型、类型谓词、调用回调、迭代、异常与 JSON。
+//             所有新增字段追加在 LaxApi 末尾，v1 扩展只访问前缀，二进制兼容。
+//
+//   #include "abi.h"
+//   static LaxValue* my_fn(LaxVM* vm, LaxValue** args, int argc, void* ud) {
+//       return lax_value_int(42);
+//   }
+//   extern "C" void lax_extension_register(LaxVM* vm) {
+//       lax_register_function(vm, "mymod", "answer", my_fn, NULL);
+//   }
+//
+// 编译：g++ -shared -fPIC -O2 -std=c++17 -I<abi目录> -o mymod.so mymod.cpp
+#pragma once
 #include <stdint.h>
+
+#define LAX_ABI_VERSION 2
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// 不透明句柄
 typedef struct LaxVM LaxVM;
 typedef struct LaxValue LaxValue;
-enum { LAX_T_NONE = 0, LAX_T_BOOL = 1, LAX_T_INT = 2, LAX_T_FLOAT = 3, LAX_T_OBJ = 4 };
+
+// 值类型标签（与运行时标签一致；v1 只用前 5 个）
+enum {
+    LAX_T_NONE  = 0,
+    LAX_T_BOOL  = 1,
+    LAX_T_INT   = 2,
+    LAX_T_FLOAT = 3,
+    LAX_T_OBJ   = 4,   // 字符串等对象（v1）
+    // ABI 2 精确标签
+    LAX_T_LIST  = 5,
+    LAX_T_DICT  = 6,
+    LAX_T_TUPLE = 7,
+    LAX_T_SET   = 8,
+    LAX_T_BYTES = 9,
+    LAX_T_FUNC  = 10
+};
+
+// 扩展函数签名：args 为位置参数数组（VM 拥有，只读）；
+// 返回值：若返回非 NULL，VM 接管该值（转移引用）；返回 NULL 表示 None。
 typedef LaxValue* (*LaxNativeFn)(LaxVM* vm, LaxValue** args, int argc, void* userdata);
+
+// 扩展 CLI 指令签名（xen <name> 派发）。返回进程退出码。
 typedef int (*LaxCommandFn)(LaxVM* vm, int argc, const char** argv, void* userdata);
+
+// ---- API 函数指针表 ----
+// VM 加载扩展时通过 dlsym("lax_set_api") 把自己的 API 表注入进来。
 typedef struct LaxApi {
+    // ===== ABI 1：前 14 项，布局永久固定 =====
     LaxValue* (*value_none)(void);
     LaxValue* (*value_int)(int64_t v);
     LaxValue* (*value_float)(double v);
@@ -306,16 +646,68 @@ typedef struct LaxApi {
                               LaxNativeFn fn, void* userdata);
     void (*register_command)(LaxVM* vm, const char* name, const char* help,
                              LaxCommandFn fn, void* userdata);
+    // ===== ABI 2：追加，v1 前缀不变 =====
+    // 容器构造
+    LaxValue* (*value_list)(void);
+    LaxValue* (*value_dict)(void);
+    LaxValue* (*value_tuple)(LaxValue** items, int n);
+    LaxValue* (*value_set)(void);
+    LaxValue* (*value_bytes)(const uint8_t* data, int len);
+    // 容器读取（get 返回新引用，调用方用 value_release 释放；缺失返回 NULL）
+    int (*list_len)(LaxValue* v);
+    LaxValue* (*list_get)(LaxValue* v, int i);
+    void (*list_append)(LaxValue* v, LaxValue* item);        // 接管 item
+    int (*dict_len)(LaxValue* v);
+    LaxValue* (*dict_get)(LaxValue* v, const char* key);     // 新引用 / NULL
+    void (*dict_set)(LaxValue* v, const char* key, LaxValue* val); // 接管 val
+    LaxValue* (*dict_keys)(LaxValue* v);                     // 新引用：字符串 list
+    int (*tuple_len)(LaxValue* v);
+    LaxValue* (*tuple_get)(LaxValue* v, int i);              // 新引用
+    int (*set_len)(LaxValue* v);
+    int (*set_contains)(LaxValue* v, LaxValue* item);
+    void (*set_add)(LaxValue* v, LaxValue* item);            // 接管 item
+    int (*bytes_len)(LaxValue* v);
+    const uint8_t* (*bytes_data)(LaxValue* v, int* len);     // 借用，生命周期随 v
+    // 类型谓词
+    int (*is_none)(LaxValue* v);
+    int (*is_bool)(LaxValue* v);
+    int (*is_int)(LaxValue* v);
+    int (*is_float)(LaxValue* v);
+    int (*is_string)(LaxValue* v);
+    int (*is_callable)(LaxValue* v);
+    // 调用回调与迭代扩展点
+    // call: 调用一个 x 函数/可调用对象，返回新值；失败返回 NULL 并置 err（可 NULL）
+    LaxValue* (*call)(LaxVM* vm, LaxValue* fn, LaxValue** args, int argc, const char** err);
+    // value_iter: 为可迭代对象创建迭代器（新引用，调用方 release）；失败返回 NULL
+    LaxValue* (*value_iter)(LaxVM* vm, LaxValue* iterable);
+    // iter_next: 推进一步；iter 为 value_iter 返回的迭代器（内部游标就地推进）；
+    //           返回新引用，调用方释放；迭代结束返回 NULL
+    LaxValue* (*iter_next)(LaxVM* vm, LaxValue* iter, const char** err);
+    // 异常扩展点：在 x 侧抛出 RuntimeError（调用后不应继续返回）
+    void (*raise)(LaxVM* vm, const char* type, const char* message);
+    // 引用管理：扩展长期持有某值时 incref，释放时 decref
+    void (*value_incref)(LaxValue* v);
+    void (*value_release)(LaxValue* v);
+    // JSON
+    LaxValue* (*value_from_json)(const char* s, int len);    // JSON 文本 → Value
+    const char* (*value_to_json)(LaxValue* v, int* len);     // Value → JSON 文本（线程局部缓冲）
 } LaxApi;
+
+// 宿主（实现这些 API 的 VM 侧代码）在 include 前定义 LAX_ABI_HOST，
+// 以关闭下面的重定向宏，保留真实函数声明/定义。扩展侧默认启用重定向。
+#ifndef LAX_ABI_HOST
 #ifdef __cplusplus
 #if defined(__GNUC__)
 #define LAX_USED __attribute__((used))
 #else
 #define LAX_USED
 #endif
+// 扩展持有的 API 表指针；VM 通过 lax_set_api 注入。
 inline LAX_USED LaxApi* lax_api = nullptr;
 inline LAX_USED void lax_set_api(LaxApi* api) { lax_api = api; }
 #endif
+
+// ---- 兼容宏：自由函数名重定向到函数指针表 ----
 #define lax_value_none         (lax_api->value_none)
 #define lax_value_int          (lax_api->value_int)
 #define lax_value_float        (lax_api->value_float)
@@ -330,10 +722,185 @@ inline LAX_USED void lax_set_api(LaxApi* api) { lax_api = api; }
 #define lax_value_type_name    (lax_api->value_type_name)
 #define lax_register_function  (lax_api->register_function)
 #define lax_register_command   (lax_api->register_command)
+// ABI 2
+#define lax_value_list         (lax_api->value_list)
+#define lax_value_dict         (lax_api->value_dict)
+#define lax_value_tuple        (lax_api->value_tuple)
+#define lax_value_set          (lax_api->value_set)
+#define lax_value_bytes        (lax_api->value_bytes)
+#define lax_list_len           (lax_api->list_len)
+#define lax_list_get           (lax_api->list_get)
+#define lax_list_append        (lax_api->list_append)
+#define lax_dict_len           (lax_api->dict_len)
+#define lax_dict_get           (lax_api->dict_get)
+#define lax_dict_set           (lax_api->dict_set)
+#define lax_dict_keys          (lax_api->dict_keys)
+#define lax_tuple_len          (lax_api->tuple_len)
+#define lax_tuple_get          (lax_api->tuple_get)
+#define lax_set_len            (lax_api->set_len)
+#define lax_set_contains       (lax_api->set_contains)
+#define lax_set_add            (lax_api->set_add)
+#define lax_bytes_len          (lax_api->bytes_len)
+#define lax_bytes_data         (lax_api->bytes_data)
+#define lax_is_none            (lax_api->is_none)
+#define lax_is_bool            (lax_api->is_bool)
+#define lax_is_int             (lax_api->is_int)
+#define lax_is_float           (lax_api->is_float)
+#define lax_is_string          (lax_api->is_string)
+#define lax_is_callable        (lax_api->is_callable)
+#define lax_call               (lax_api->call)
+#define lax_value_iter         (lax_api->value_iter)
+#define lax_iter_next          (lax_api->iter_next)
+#define lax_raise              (lax_api->raise)
+#define lax_value_incref       (lax_api->value_incref)
+#define lax_value_release      (lax_api->value_release)
+#define lax_value_from_json    (lax_api->value_from_json)
+#define lax_value_to_json      (lax_api->value_to_json)
+#endif // !LAX_ABI_HOST
+
+// ---- 扩展入口（每个扩展必须导出）----
+// extern "C" void lax_extension_register(LaxVM* vm);
+
 #ifdef __cplusplus
-}
+} // extern "C"
 #endif
 )LAXABI";
+}
+const char* embeddedAbi2Header() {
+    return R"LAXABI2(// abi2.h - x-lang 扩展 ABI 2 高层助手：一键导出普通 C++ 函数
+//
+// 目标：写普通 C++ 函数，无需手写 LaxValue* 包装。编译器从 &fn 自动推导签名。
+//
+//   #include "abi2.h"
+//   int add(int a, int b) { return a + b; }
+//   std::string greet(std::string name) { return "hi " + name; }
+//   extern "C" void lax_extension_register(LaxVM* vm) {
+//       XEN_EXPORT_FN("mathx", add)
+//       XEN_EXPORT_FN("mathx", greet)
+//   }
+//
+// 纯 C++ 模块（x.mod.json: native:true, cpp:true）由 `xen pack` 自动扫描
+// .c++/*.cpp 的顶层函数并生成上面的注册桩，用户连 lax_extension_register 都不写。
+//
+// 自动映射类型：
+//   参数：整数 / 浮点 / bool / std::string / const char* / LaxValue*（原样，任意值/JSON）
+//   返回：上述标量、std::string、const char*、LaxValue*、void
+//   容器/JSON：用 LaxValue* 收发，配合 lax_list_get / lax_dict_get / lax_value_from_json。
+#pragma once
+#include "abi.h"
+
+#ifdef __cplusplus
+#include <string>
+#include <type_traits>
+#include <utility>
+
+namespace XenABI {
+
+// ---- 参数转换：LaxValue* → C++ 值（模板特化，规避整数类型别名冲突）----
+template <class T> struct From;
+template <> struct From<bool>    { static bool    get(LaxValue* v) { return lax_value_truthy(v) != 0; } };
+template <> struct From<float>  { static float   get(LaxValue* v) { return (float)lax_value_as_float(v); } };
+template <> struct From<double> { static double  get(LaxValue* v) { return lax_value_as_float(v); } };
+template <> struct From<std::string> {
+    static std::string get(LaxValue* v) {
+        int len = 0; const char* p = lax_value_string_data(v, &len);
+        return std::string(p ? p : "", len < 0 ? 0 : (size_t)len);
+    }
+};
+template <> struct From<const char*> {
+    static const char* get(LaxValue* v) {
+        static thread_local std::string buf;
+        int len = 0; const char* p = lax_value_string_data(v, &len);
+        buf = std::string(p ? p : "", len < 0 ? 0 : (size_t)len);
+        return buf.c_str();
+    }
+};
+template <> struct From<LaxValue*> { static LaxValue* get(LaxValue* v) { return v; } };
+// 所有整型（含 int/long/int64_t/short 等别名）统一走整数转换
+template <class T>
+struct FromInt { static T get(LaxValue* v) { return (T)lax_value_as_int(v); } };
+template <> struct From<int>          : FromInt<int> {};
+template <> struct From<unsigned>     : FromInt<unsigned> {};
+template <> struct From<long>          : FromInt<long> {};
+template <> struct From<unsigned long> : FromInt<unsigned long> {};
+template <> struct From<short>         : FromInt<short> {};
+template <> struct From<unsigned short>: FromInt<unsigned short> {};
+
+// ---- 返回转换：C++ 值 → 新建 LaxValue*（所有权交给 VM）----
+template <class T> struct To { static LaxValue* put(T v) { return lax_value_int((int64_t)v); } };
+template <> struct To<bool> { static LaxValue* put(bool v) { return lax_value_bool(v ? 1 : 0); } };
+template <> struct To<double> { static LaxValue* put(double v) { return lax_value_float(v); } };
+template <> struct To<float> { static LaxValue* put(float v) { return lax_value_float((double)v); } };
+template <> struct To<std::string> {
+    static LaxValue* put(const std::string& s) { return lax_value_string_len(s.c_str(), (int)s.size()); }
+};
+template <> struct To<const char*> { static LaxValue* put(const char* s) { return lax_value_string(s ? s : ""); } };
+template <> struct To<LaxValue*> { static LaxValue* put(LaxValue* v) { return v; } };
+// 移除引用/const 后取底层类型
+template <class T> using Bare = typename std::remove_cv<typename std::remove_reference<T>::type>::type;
+
+// ---- 通用包装：从函数指针类型推导参数/返回 ----
+template <class T> T argAt(LaxValue** args, int argc, size_t i) {
+    if (i >= (size_t)argc) return From<Bare<T>>::get(nullptr);
+    return From<Bare<T>>::get(args[i]);
+}
+
+// 调用辅助：R fn(Args...) —— 参数全部来自 x 调用
+template <class R, class... Args, size_t... I>
+LaxValue* invokePlain(R (*fn)(Args...), LaxVM*, LaxValue** args, int argc, std::index_sequence<I...>) {
+    if constexpr (std::is_void_v<R>) {
+        fn(argAt<Args>(args, argc, I)...);
+        return nullptr;
+    } else {
+        return To<Bare<R>>::put(fn(argAt<Args>(args, argc, I)...));
+    }
+}
+// 调用辅助：R fn(LaxVM*, Args...) —— 首参注入 VM，其余来自 x 调用
+template <class R, class... Args, size_t... I>
+LaxValue* invokeVm(R (*fn)(LaxVM*, Args...), LaxVM* vm, LaxValue** args, int argc, std::index_sequence<I...>) {
+    if constexpr (std::is_void_v<R>) {
+        fn(vm, argAt<Args>(args, argc, I)...);
+        return nullptr;
+    } else {
+        return To<Bare<R>>::put(fn(vm, argAt<Args>(args, argc, I)...));
+    }
+}
+
+// 包装器工厂：按函数首参是否为 LaxVM* 分派（部分特化，vm 版更特化）
+template <class F> struct WrapperMaker;
+template <class R, class... Args>
+struct WrapperMaker<R (*)(Args...)> {
+    static LaxNativeFn make(R (*fn)(Args...)) {
+        (void)fn;
+        return [](LaxVM* vm, LaxValue** args, int argc, void* ud) -> LaxValue* {
+            return invokePlain((R (*)(Args...))ud, vm, args, argc, std::index_sequence_for<Args...>{});
+        };
+    }
+};
+template <class R, class... Args>
+struct WrapperMaker<R (*)(LaxVM*, Args...)> {
+    static LaxNativeFn make(R (*fn)(LaxVM*, Args...)) {
+        (void)fn;
+        return [](LaxVM* vm, LaxValue** args, int argc, void* ud) -> LaxValue* {
+            return invokeVm((R (*)(LaxVM*, Args...))ud, vm, args, argc, std::index_sequence_for<Args...>{});
+        };
+    }
+};
+
+// 注册一个普通函数到模块（module 为空串 → 全局函数）
+template <class R, class... Args>
+void exportFn(LaxVM* vm, const char* module, const char* name, R (*fn)(Args...)) {
+    lax_register_function(vm, module, name, WrapperMaker<R (*)(Args...)>::make(fn), (void*)fn);
+}
+
+} // namespace XenABI
+
+// 显式导出一个普通函数（在函数所在 TU 的 lax_extension_register 内调用）
+#define XEN_EXPORT_FN(module, name) \
+    XenABI::exportFn(vm, (module), #name, &name);
+
+#endif // __cplusplus
+)LAXABI2";
 }
 
 } // namespace lax

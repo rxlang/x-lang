@@ -4,6 +4,13 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-15
+
+- **ABI 2**：扩展 ABI 从标量扩展为完整类型系统——list/dict/tuple/set/bytes、类型谓词、`lax_call` 调用回调、`lax_value_iter`/`lax_iter_next` 迭代、`lax_raise` 异常扩展点、`lax_value_incref/release` 引用管理与 JSON（`lax_value_from_json`/`to_json`）。新字段追加在 `LaxApi` 末尾，ABI 1 二进制兼容；`abi.h` 单一数据源生成内嵌头。
+- **一键导出**：新增 `abi2.h`（`XEN_EXPORT_FN` 模板，从 `&fn` 自动推导签名生成 `LaxValue*` 包装，支持标量/字符串/LaxValue*/VM 首参注入）。
+- **纯 C++ 项目**：`xen init <名> --cpp` 创建 `native:true,cpp:true` 项目，`xen pack` 自动扫描 `.c++/*.cpp` 顶层函数生成注册桩并编译，无需 `export.x` 与手写包装；`-m/--makefile`（或清单 `makefile` 字段）支持自定义 Makefile（CXX/CXXFLAGS/OUT/ABI_DIR/SRC 变量）。
+- **测试**：`tests/pkg_e2e.sh` 新增 ABI 2 类型/自动导出、纯 C++ 项目 pack/install/import、自定义 Makefile 共 8 项，全部通过。
+
 ### 2026-12-14
 
 - **原生包机制**：`x.mod.json` 支持 `native: true` —— API 由 `c++/<arch>/*.so` 提供，`xen pack` 不生成 `export.e`；`import` 时 VM 自动 dlopen 已安装包的平台 `.so` 并取回扩展注册的模块（`pkgFindInstalledSo` + `builtinModule`），安装后无需 `--ext` 即可 import。首个实战包 `@rxlang/flsdk`（C++17，15 模块前缀/153 函数）。

@@ -148,6 +148,61 @@ out="$(printf 'from nativepkg import answer\nprint(answer())\n' > np_test.x; "$X
 echo "$out" | grep -q '^42$'
 check "native 包 import 自动加载 .so" $?
 
+# ---- 11. ABI 2：完整类型 + 自动导出（无需手写 LaxValue* 包装）----
+mkdir -p abi2x
+cat > abi2x/ext.cpp <<'EOF'
+#include "abi2.h"
+#include <string>
+static int add(int a, int b) { return a + b; }
+static double half(double x) { return x / 2.0; }
+static std::string greet(std::string s) { return "hi " + s; }
+static int listsum(LaxValue* lst) {
+    int n = lax_list_len(lst), s = 0;
+    for (int i = 0; i < n; i++) { LaxValue* e = lax_list_get(lst, i); s += lax_value_as_int(e); lax_value_release(e); }
+    return s;
+}
+static LaxValue* makejson(void) { return lax_value_from_json("{\"a\":1,\"b\":[2,3]}", -1); }
+extern "C" void lax_extension_register(LaxVM* vm) {
+    XEN_EXPORT_FN("abi2x", add)
+    XEN_EXPORT_FN("abi2x", half)
+    XEN_EXPORT_FN("abi2x", greet)
+    XEN_EXPORT_FN("abi2x", listsum)
+    XEN_EXPORT_FN("abi2x", makejson)
+}
+EOF
+cp "$SRC/abi.h" "$SRC/abi2.h" abi2x/
+(cd abi2x && g++ -shared -fPIC -O2 -std=c++17 -I. -o ext.so ext.cpp) 2>/dev/null
+check "ABI 2 扩展编译（自动生成包装）" $?
+out="$(printf 'from abi2x import add,half,greet,listsum,makejson\nassert add(2,3)==5\nassert half(9.0)==4.5\nassert greet("x")=="hi x"\nassert listsum([1,2,3,4])==10\nassert makejson()["b"][1]==3\nprint("ABI2 OK")\n' > abi2t.x; "$XEN" run --ext abi2x/ext.so abi2t.x 2>&1)"
+echo "$out" | grep -q "ABI2 OK"
+check "ABI 2 类型（int/float/str/list/json）与自动导出" $?
+
+# ---- 12. 纯 C++ 项目：init --cpp → pack → install → import（函数一键导出）----
+"$XEN" init cpppkg --cpp >/dev/null 2>&1
+check "init --cpp 建纯 C++ 项目" $?
+(cd cpppkg && "$XEN" pack build . -o cpppkg.xe >/dev/null 2>&1)
+check "纯 C++ 项目 pack（自动扫描导出函数）" $?
+(cd cpppkg && "$XEN" install cpppkg.xe --local >/dev/null 2>&1)
+check "纯 C++ 项目 install" $?
+out="$(printf 'from cpppkg import add,greet\nassert add(5,6)==11\nassert greet("z")=="hello, z"\nprint("CPP OK")\n' > cppt.x; cd cpppkg && "$XEN" run ../cppt.x 2>&1)"
+echo "$out" | grep -q "CPP OK"
+check "纯 C++ 包 import 自动加载并调用" $?
+
+# ---- 13. 纯 C++ 项目 + 自定义 Makefile（-m）----
+"$XEN" init mkpkg --cpp >/dev/null 2>&1
+mkdir -p mkpkg/.c++/mkpkg
+cat > mkpkg/.c++/mkpkg/Makefile <<'EOF'
+$(OUT):
+	$(CXX) $(CXXFLAGS) -I$(ABI_DIR) $(SRC) -o $(OUT)
+EOF
+out="$(cd mkpkg && "$XEN" pack build . -m .c++/mkpkg/Makefile -o mkpkg.xe 2>&1; echo RC=$?)"
+echo "$out" | grep -q "RC=0"
+check "纯 C++ 项目 -m 自定义 Makefile 编译" $?
+(cd mkpkg && "$XEN" install mkpkg.xe --local >/dev/null 2>&1)
+out="$(printf 'from mkpkg import add\nassert add(4,4)==8\nprint("MK OK")\n' > mkt.x; cd mkpkg && "$XEN" run ../mkt.x 2>&1)"
+echo "$out" | grep -q "MK OK"
+check "自定义 Makefile 包 import 调用" $?
+
 if [ "$fail" = 0 ]; then
     echo "PKG E2E ALL PASSED"
 else

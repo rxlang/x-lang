@@ -281,6 +281,8 @@ bool pkgLoadManifest(const std::string& dir, PkgManifest& out, std::string* err)
     out.dir = dir;
     out.rawJson = j.dump(2);
     out.isNative = j.value("native", false);
+    out.isCpp = j.value("cpp", false);
+    out.makefile = j.value("makefile", "");
     out.name = j.value("name", "");
     out.version = j.value("version", "0.0.0");
     if (out.name.empty()) {
@@ -317,6 +319,12 @@ std::string pkgMakeModJson(const std::string& name) {
     return std::string("{\n  \"name\": \"") + name +
            "\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"src/main.x\",\n"
            "  \"export\": \"src/export.x\",\n  \"deps\": {},\n  \"cxx\": []\n}\n";
+}
+std::string pkgMakeCppJson(const std::string& name) {
+    return std::string("{\n  \"name\": \"") + name +
+           "\",\n  \"version\": \"0.1.0\",\n"
+           "  \"native\": true,\n  \"cpp\": true,\n"
+           "  \"deps\": {},\n  \"cxx\": []\n}\n";
 }
 std::string pkgMakeLockJson() {
     return "{\n  \"lockfileVersion\": 1,\n  \"packages\": {}\n}\n";
@@ -471,6 +479,50 @@ void xcacheStore(const std::string& entryPath, const std::vector<uint8_t>& irByt
 
 // ---------------------------------------------------------------- C++ 扩展编译
 const char* embeddedAbiHeader();   // ext_api.cpp（build --ext 用的 abi.h 文本）
+const char* embeddedAbi2Header();  // ext_api.cpp（abi2.h 文本：自动导出模板）
+
+// 按目标架构选择 C++ 编译器与额外参数。返回 false 表示目标不支持/缺工具链。
+static bool pkgCxxForArch(uint8_t arch, std::string& cxx, std::string& extra, std::string* err) {
+    if (arch == XE_ARCH_ANY) {
+#if defined(__aarch64__)
+        arch = XE_ARCH_AARCH64;
+#elif defined(__arm__)
+        arch = XE_ARCH_ARMV7;
+#elif defined(__i386__)
+        arch = XE_ARCH_X86;
+#else
+        arch = XE_ARCH_X86_64;
+#endif
+    }
+    extra.clear();
+    switch (arch) {
+        case XE_ARCH_X86_64:    cxx = "g++"; break;
+        case XE_ARCH_X86:       cxx = "i686-linux-gnu-g++"; break;
+        case XE_ARCH_AARCH64:   cxx = "aarch64-linux-gnu-g++"; break;
+        case XE_ARCH_ARMV7:     cxx = "arm-linux-gnueabihf-g++"; break;
+        case XE_ARCH_AARCH64_BIONIC:
+        case XE_ARCH_ARMV7_BIONIC: {
+            const char* ndk = getenv("ANDROID_NDK");
+            if (!ndk || !*ndk) {
+                if (err) *err = "编译 bionic 扩展需设置 ANDROID_NDK（指向 NDK 根目录，如 ~/android-ndk-r27c）";
+                return false;
+            }
+            std::string tc = std::string(ndk) + "/toolchains/llvm/prebuilt/linux-x86_64/bin/";
+            if (arch == XE_ARCH_AARCH64_BIONIC) {
+                cxx = tc + "aarch64-linux-android24-clang++";
+                extra = " -march=armv8-a";
+            } else {
+                cxx = tc + "armv7a-linux-androideabi24-clang++";
+                extra = " -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3";
+            }
+            break;
+        }
+        default:
+            if (err) *err = "不支持的编译目标架构";
+            return false;
+    }
+    return true;
+}
 
 bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::string* err,
                    uint8_t targetArch) {
@@ -489,48 +541,11 @@ bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::st
     fputs(embeddedAbiHeader(), f);
     fclose(f);
 
-    // 按目标架构选择编译器。targetArch=ANY 表示沿用 xen 自身平台（旧行为）。
-    uint8_t arch = targetArch;
-    if (arch == XE_ARCH_ANY) {
-#if defined(__aarch64__)
-        arch = XE_ARCH_AARCH64;
-#elif defined(__arm__)
-        arch = XE_ARCH_ARMV7;
-#elif defined(__i386__)
-        arch = XE_ARCH_X86;
-#else
-        arch = XE_ARCH_X86_64;
-#endif
-    }
-    std::string cxx;
-    std::string extra;
-    switch (arch) {
-        case XE_ARCH_X86_64:    cxx = "g++"; break;
-        case XE_ARCH_X86:       cxx = "i686-linux-gnu-g++"; break;  // 独立交叉编译器，无需 multilib
-        case XE_ARCH_AARCH64:   cxx = "aarch64-linux-gnu-g++"; break;
-        case XE_ARCH_ARMV7:     cxx = "arm-linux-gnueabihf-g++"; break;
-        case XE_ARCH_AARCH64_BIONIC:
-        case XE_ARCH_ARMV7_BIONIC: {
-            const char* ndk = getenv("ANDROID_NDK");
-            if (!ndk || !*ndk) {
-                if (err) *err = "编译 bionic 扩展需设置 ANDROID_NDK（指向 NDK 根目录，如 ~/android-ndk-r27c）";
-                unlink(abiPath.c_str()); rmdir(abiDir.c_str());
-                return false;
-            }
-            std::string tc = std::string(ndk) + "/toolchains/llvm/prebuilt/linux-x86_64/bin/";
-            if (arch == XE_ARCH_AARCH64_BIONIC) {
-                cxx = tc + "aarch64-linux-android24-clang++";
-                extra = " -march=armv8-a";
-            } else {
-                cxx = tc + "armv7a-linux-androideabi24-clang++";
-                extra = " -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3";
-            }
-            break;
-        }
-        default:
-            if (err) *err = "不支持的编译目标架构";
-            unlink(abiPath.c_str()); rmdir(abiDir.c_str());
-            return false;
+    // 按目标架构选择编译器（targetArch=ANY → 沿用 xen 自身平台）
+    std::string cxx, extra;
+    if (!pkgCxxForArch(targetArch, cxx, extra, err)) {
+        unlink(abiPath.c_str()); rmdir(abiDir.c_str());
+        return false;
     }
     std::string cmd = cxx + " -shared -fPIC -O2 -std=c++17" + extra + " -I'" + abiDir + "' '" +
                       srcPath + "' -o '" + outSo + "' 2>&1";
@@ -552,6 +567,156 @@ bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::st
         if (err) *err = "扩展编译失败:\n" + out;
         return false;
     }
+    return true;
+}
+
+// ---------------------------------------------------------------- 纯 C++ 自动导出
+// 扫描目录下 .cpp 里的顶层函数定义名（启发式）：匹配 "返回类型 函数名(args) {"。
+// 排除控制流关键字、static 声明、注释行、纯声明（末尾 ';'）。
+std::string pkgGenAutoExport(const std::string& cxxDir, const std::string& moduleName,
+                             std::vector<std::string>* fnNames) {
+    static const std::unordered_set<std::string> reserved = {
+        "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype",
+        "static", "class", "struct", "union", "enum", "namespace", "template",
+        "extern", "using", "typedef", "operator", "new", "delete", "throw",
+    };
+    std::vector<std::string> names;
+    DIR* d = opendir(cxxDir.c_str());
+    if (d) {
+        while (struct dirent* e = readdir(d)) {
+            std::string fn = e->d_name;
+            if (fn.size() < 5 || fn.substr(fn.size() - 4) != ".cpp") continue;
+            std::string full = pathJoin(cxxDir, fn);
+            std::vector<uint8_t> bytes;
+            if (!pkgReadFile(full, bytes)) continue;
+            std::string src(bytes.begin(), bytes.end());
+            std::istringstream ss(src);
+            std::string line;
+            while (std::getline(ss, line)) {
+                // 去注释/前导空白
+                auto cp = line.find("//");
+                if (cp != std::string::npos) line = line.substr(0, cp);
+                auto lp = line.find_first_not_of(" \t\r");
+                if (lp == std::string::npos) continue;
+                line = line.substr(lp);
+                if (line.empty() || line[0] == '#') continue;
+                // 模式：[static] 返回类型 空格 函数名 ( ... ) {   —— 只取简单顶层定义
+                std::string s = line;
+                if (s.rfind("static ", 0) == 0) s = s.substr(7);
+                size_t paren = s.find('(');
+                if (paren == std::string::npos || paren == 0) continue;
+                // 左花括号必须在 ')' 之后（函数定义而非调用/声明），且不是 ';'
+                size_t close = s.find(')', paren);
+                if (close == std::string::npos) continue;
+                size_t brace = s.find('{', close);
+                if (brace == std::string::npos) continue;
+                std::string head = s.substr(0, paren);
+                // 函数名 = head 最后一个 token；返回类型存在（head 至少两个 token）
+                std::istringstream hs(head);
+                std::string tok, last;
+                int n = 0;
+                while (hs >> tok) { last = tok; n++; }
+                if (n < 2 || last.empty()) continue;
+                // 函数名只能含标识符字符
+                bool ident = true;
+                for (char c : last) if (!(isalnum((unsigned char)c) || c == '_')) { ident = false; break; }
+                if (!ident || reserved.count(last)) continue;
+                // 排除 lax_extension_register / main 等入口
+                if (last == "main" || last.rfind("lax_", 0) == 0) continue;
+                if (std::find(names.begin(), names.end(), last) == names.end()) names.push_back(last);
+            }
+        }
+        closedir(d);
+    }
+    std::string out = "// 由 xen pack 自动生成：普通 C++ 函数一键导出（ABI 2）\n"
+                      "#include \"abi2.h\"\n"
+                      "extern \"C\" void lax_extension_register(LaxVM* vm) {\n";
+    for (auto& n : names)
+        out += "    XenABI::exportFn(vm, \"" + moduleName + "\", \"" + n + "\", &" + n + ");\n";
+    out += "}\n";
+    if (fnNames) *fnNames = names;
+    return out;
+}
+
+bool pkgCompileCppExt(const std::string& cxxDir, const std::string& outSo, std::string* err,
+                      uint8_t targetArch, const std::string& makefile,
+                      const std::string& moduleName, bool autoExport) {
+    // 收集 .cpp 源文件
+    std::vector<std::string> sources;
+    {
+        DIR* d = opendir(cxxDir.c_str());
+        if (d) {
+            while (struct dirent* e = readdir(d)) {
+                std::string fn = e->d_name;
+                if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".cpp")
+                    sources.push_back(pathJoin(cxxDir, fn));
+            }
+            closedir(d);
+        }
+    }
+    if (sources.empty()) { if (err) *err = "纯 C++ 项目 .c++/ 下没有 .cpp 源文件"; return false; }
+
+    // mkstemps 会预创建空文件；Makefile 模式下须删除，否则 make 视目标为最新而跳过编译
+    unlink(outSo.c_str());
+
+    std::string cxx, extra;
+    if (!pkgCxxForArch(targetArch, cxx, extra, err)) return false;
+
+    // 临时目录写 abi.h / abi2.h / 自动导出桩
+    std::string tmp = pkgTmpDir() + "/xen_cpp_XXXXXX";
+    if (mkdtemp(&tmp[0]) == nullptr) {
+        if (err) *err = "无法创建临时目录（TMPDIR=" + pkgTmpDir() + "）";
+        return false;
+    }
+    auto writeTmp = [&](const std::string& name, const std::string& content) -> bool {
+        FILE* f = fopen(pathJoin(tmp, name).c_str(), "wb");
+        if (!f) return false;
+        fwrite(content.data(), 1, content.size(), f);
+        fclose(f);
+        return true;
+    };
+    bool ok = writeTmp("abi.h", embeddedAbiHeader()) && writeTmp("abi2.h", embeddedAbi2Header());
+    // 生成合并源：#include 全部 .cpp + 自动导出桩，保证函数与桩同 TU。
+    // include 用绝对路径（combined.cpp 在临时目录，相对路径会解析失败）。
+    char cwdBuf[4096];
+    std::string absRoot = getcwd(cwdBuf, sizeof cwdBuf) ? cwdBuf : ".";
+    std::string combined = "// 由 xen 生成：合并所有 .cpp 以保证自动导出可见\n";
+    for (auto& s : sources) {
+        std::string abs = (s.find('/') == 0) ? s : pathJoin(absRoot, s);
+        combined += "#include \"" + abs + "\"\n";
+    }
+    combined += autoExport ? pkgGenAutoExport(cxxDir, moduleName, nullptr)
+                           : std::string("#include \"abi2.h\"\n// 用户自建 lax_extension_register\n");
+    ok &= writeTmp("combined.cpp", combined);
+    std::string genPath = pathJoin(tmp, "combined.cpp");
+
+    std::string cmd;
+    if (!makefile.empty()) {
+        // Makefile 模式：变量传入 CXX/CXXFLAGS/OUT/ABI_DIR/SRC，Makefile 用 $(SRC) 编译。
+        std::string mk = makefile;
+        std::string mkDir = mk.substr(0, mk.find_last_of('/'));
+        std::string mkFile = mk.substr(mk.find_last_of('/') + 1);
+        std::string absMkDir = (mkDir.empty() || mkDir == ".") ? absRoot
+                               : (mkDir.find('/') == 0 ? mkDir : pathJoin(absRoot, mkDir));
+        cmd = "make -C '" + absMkDir + "' -f '" + mkFile +
+              "' CXX='" + cxx + "' CXXFLAGS='-shared -fPIC -O2 -std=c++17" + extra +
+              "' OUT='" + outSo + "' ABI_DIR='" + tmp + "' SRC='" + genPath + "'";
+    } else {
+        cmd = cxx + " -shared -fPIC -O2 -std=c++17" + extra +
+              " -I'" + tmp + "' -I'" + cxxDir + "' '" + genPath + "' -o '" + outSo + "' 2>&1";
+    }
+    if (!ok) { if (err) *err = "无法写入临时头文件"; return false; }
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) { if (err) *err = "无法调用编译器/make"; return false; }
+    std::string out;
+    char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+    int rc = pclose(p);
+    // 清理临时目录（含生成文件）
+    for (auto& f : {"abi.h", "abi2.h", "auto_export.cpp", "combined.cpp"})
+        unlink(pathJoin(tmp, f).c_str());
+    rmdir(tmp.c_str());
+    if (rc != 0) { if (err) *err = "C++ 扩展编译失败:\n" + out; return false; }
     return true;
 }
 

@@ -165,7 +165,8 @@ API 由 C++ 扩展 `.so` 提供、没有 `.x` 导出面的包，称**原生包**
 - `.so` 需导出 `lax_extension_register`（以及可选的 `lax_set_api`），用 `src/abi.h` 的稳定 ABI。
 - 按平台提供 `c++/<arch>/*.so`；安装端只落地当前 arch，缺当前平台产物会在 `xen add` 时报错。
 - `.so` 内若依赖第三方动态库（如 zlib），目标机器需有对应运行库；尽量静态链接或仅依赖系统常见库。
-- x 扩展 ABI 仅标量（int/float/bool/string）：复杂值用 JSON 字符串跨边界，x 侧用 `json.loads` 解析；C++ 异常转成带 `__error__` 的 JSON 字符串返回。
+- **ABI 2**（`#define LAX_ABI_VERSION 2`）支持完整类型：list/dict/tuple/set/bytes、类型谓词、`lax_call`/迭代/`lax_raise` 扩展点、引用管理与 JSON（`lax_value_from_json`/`to_json`）；见 [EXTENSION.md](EXTENSION.md)。ABI 1 手写扩展（仅标量）继续可用，新字段追加在表末尾，二进制兼容。
+- **纯 C++ 项目**（`native:true, cpp:true`）：`xen init <名> --cpp` 创建，写普通 C++ 函数即可，`xen pack` 自动扫描导出，无需 `export.x` 与手写包装；支持 `-m/--makefile` 自定义构建（见 [EXTENSION.md §7–8](EXTENSION.md)）。
 - 参考实现与首个实战包：`@rxlang/flsdk`（15 模块前缀 / 153 函数）。
 
 ## 4. `.xe` 容器
