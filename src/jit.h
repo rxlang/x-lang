@@ -6,6 +6,11 @@
 
 namespace lax {
 
+// 与 sljit_sw 同宽：SLJIT_ARGS*(W,...) 的 W 是 machine word sized integer。
+// 32 位后端上助手若用 int64_t，ARM32 AAPCS 的 8 字节对齐会让参数整体错位；
+// sp/packed/nameIdx 等都在 2^31 内，用 JitWord 不丢信息。
+using JitWord = intptr_t;
+
 struct VM;
 struct Frame;
 
@@ -67,9 +72,9 @@ int lax_jit_compare(VM* vm, int op, Value* a, Value* b);
 // 一元运算（NEG/POS/NOT）：结果写入 *a（栈顶槽）。
 int lax_jit_unary(VM* vm, int op, Value* a);
 // 真值判断（不抛异常）：返回 0/1，不改变 *v
-int64_t lax_jit_truthy(VM* vm, Value* v);
+JitWord lax_jit_truthy(VM* vm, Value* v);
 // 真值判断并消费该槽：若为对象则释放引用，并清空槽（tag=NONE）。返回 0/1
-int64_t lax_jit_truthy_pop(VM* vm, Value* v);
+JitWord lax_jit_truthy_pop(VM* vm, Value* v);
 // 引用计数。生成码里已内联「读 g_sharedRefs → 非原子 inc/dec」的快路径
 // （见 jit_sljit.cpp 的 emitIncrefInline / emitReleaseInline），这两个助手
 // 只在 g_sharedRefs 置位（多线程）时才会被调到。
@@ -86,22 +91,22 @@ void lax_jit_release2(Obj* a, Obj* b);
 //   packed  : (ipOff << 8) | opcode，ipOff 为该指令在字节码中的偏移
 // 返回新的 spBytes；出错返回 -1（错误信息由 jitLastError() 提供）。
 // 注意：调用可能使 frame->stack 重新分配，调用方必须重新读取 data()。
-int64_t lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
+JitWord lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
 // 全局变量读写：返回新的 spBytes；出错返回 -1。
-int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
-int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
+JitWord lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
+JitWord lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
 // 通用辅助指令：执行一条"非标量"指令（属性/下标/cell/容器/解包/字符串常量）。
 //   packed : (operand << 8) | opcode
 // 语义直接调用 VM::opXxx —— 与解释器共用同一份实现。
-int64_t lax_jit_op(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
+JitWord lax_jit_op(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
 // 属性访问的 IC 缺失路径：ic->nameIdx 指明属性名。
 // 命中实例槽时**顺便回填 IC**（shape + slot），使下一次走生成码里的内联快路径。
-int64_t lax_jit_load_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
-int64_t lax_jit_store_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
+JitWord lax_jit_load_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
+JitWord lax_jit_store_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
 // 全局变量读的 IC 缺失路径：命中模块全局时回填 ic->module / ic->page。
-int64_t lax_jit_load_global_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
+JitWord lax_jit_load_global_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
 // for 循环迭代：返回 (newsp << 1) | hasMore；出错返回 -1。
-int64_t lax_jit_for_iter(VM* vm, Frame* frame, int64_t spBytes);
+JitWord lax_jit_for_iter(VM* vm, Frame* frame, int64_t spBytes);
 // 丢弃一个栈槽（释放引用并清空），用于 `and`/`or` 未命中分支
 void lax_jit_drop(Value* v);
 // 最近一次 JIT 错误信息

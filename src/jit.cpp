@@ -113,7 +113,7 @@ extern "C" int lax_jit_unary(VM* vm, int op, Value* a) {
 // 必须同时捕获 RaisedException：用户的 __bool__ / __len__ 完全可以 raise，
 // 它是以 C++ 异常形式抛出的，而 JIT 生成的机器码没有 unwind 信息，
 // 让它穿过去就是 std::terminate（进程 abort），不是可捕获的 x-lang 异常。
-extern "C" int64_t lax_jit_truthy(VM* vm, Value* v) {
+extern "C" JitWord lax_jit_truthy(VM* vm, Value* v) {
     try {
         return vm->truthyOf(*v) ? 1 : 0;
     } catch (RaisedException& e) {
@@ -126,7 +126,7 @@ extern "C" int64_t lax_jit_truthy(VM* vm, Value* v) {
 }
 
 // 真值判断并消费该槽：释放对象引用并清空槽。返回值语义同 lax_jit_truthy。
-extern "C" int64_t lax_jit_truthy_pop(VM* vm, Value* v) {
+extern "C" JitWord lax_jit_truthy_pop(VM* vm, Value* v) {
     int64_t r = 0;
     try {
         r = vm->truthyOf(*v) ? 1 : 0;
@@ -162,7 +162,7 @@ extern "C" void lax_jit_release2(Obj* a, Obj* b) {
 // 关键：不改动 frame->stack 的 size()（只就地搬运/赋值）。
 // JIT 把 stack.data() 缓存在 saved 寄存器里，一次 realloc 就会让指针失效；
 // 容量由 VM 在进入 JIT 前一次性 resize 到上界，足够本次与后续调用使用。
-extern "C" int64_t lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t packed) {
+extern "C" JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord packed) {
     const uint8_t op = (uint8_t)(packed & 0xFF);
     const uint32_t ipOff = (uint32_t)((uint64_t)packed >> 8);
     try {
@@ -239,7 +239,7 @@ extern "C" int64_t lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t p
 
 // 全局变量读写：LOAD_GLOBAL / STORE_GLOBAL。
 // 结果就地写入 frame->stack[sp]（容量由 VM 预分配），不改变 vector 的 size()。
-extern "C" int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx) {
+extern "C" JitWord lax_jit_load_global(VM* vm, Frame* frame, JitWord spBytes, JitWord nameIdx) {
     try {
         const size_t n = (size_t)(spBytes / 16);
         auto& st = frame->stack;
@@ -268,7 +268,7 @@ extern "C" int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, in
     }
 }
 
-extern "C" int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx) {
+extern "C" JitWord lax_jit_store_global(VM* vm, Frame* frame, JitWord spBytes, JitWord nameIdx) {
     try {
         const size_t n = (size_t)(spBytes / 16);
         if (n == 0) { g_jitError = "内部错误：栈下溢"; return -1; }
@@ -375,7 +375,7 @@ static inline int64_t jitAux(VM* vm, Frame* f, int64_t sp, uint32_t operand) {
 // 直连助手：属性/下标访问是 JIT 里最频繁的非标量指令，走这里可以省掉
 // lax_jit_op 的 switch 分派和操作数拆包。
 #define LAX_JIT_AUX_ENTRY(name, opcode)                                     \
-    extern "C" int64_t name(VM * vm, Frame * f, int64_t sp, int64_t operand) { \
+    extern "C" JitWord name(VM * vm, Frame * f, JitWord sp, JitWord operand) { \
         return jitAux<opcode>(vm, f, sp, (uint32_t)(uint64_t)operand);       \
     }
 LAX_JIT_AUX_ENTRY(lax_jit_load_attr, OP_LOAD_ATTR)
@@ -391,7 +391,7 @@ LAX_JIT_AUX_ENTRY(lax_jit_get_iter, OP_GET_ITER)
 // 其余（首次执行 / 非实例 / 字段增删导致换 Shape / __class__ / 方法绑定 /
 // __getattr__）全部落到下面这两个助手。二者在命中实例槽时**顺手回填 IC**，
 // 于是同一处属性访问第二次起就走机器码里的「两次比较 + 一次数组下标」。
-extern "C" int64_t lax_jit_load_attr_ic(VM* vm, Frame* f, int64_t sp, int64_t icPtr) {
+extern "C" JitWord lax_jit_load_attr_ic(VM* vm, Frame* f, JitWord sp, JitWord icPtr) {
     auto* ic = (JitAttrIC*)(uintptr_t)icPtr;
     try {
         const size_t n = (size_t)(sp / 16);
@@ -423,7 +423,7 @@ extern "C" int64_t lax_jit_load_attr_ic(VM* vm, Frame* f, int64_t sp, int64_t ic
     return jitAux<OP_LOAD_ATTR>(vm, f, sp, ic->nameIdx);
 }
 
-extern "C" int64_t lax_jit_store_attr_ic(VM* vm, Frame* f, int64_t sp, int64_t icPtr) {
+extern "C" JitWord lax_jit_store_attr_ic(VM* vm, Frame* f, JitWord sp, JitWord icPtr) {
     auto* ic = (JitAttrIC*)(uintptr_t)icPtr;
     try {
         const size_t n = (size_t)(sp / 16);
@@ -461,7 +461,7 @@ extern "C" int64_t lax_jit_store_attr_ic(VM* vm, Frame* f, int64_t sp, int64_t i
 // 其余（首次执行 / 换了模块 / 名字是内建 / 已删除 / 多线程）落到这里。
 // 命中模块全局时**顺手回填 IC 的四个字段**，之后同一处的读变成生成码里的
 // 「比较模块 + 比较页 + 测位图 + 搬 16 字节」。
-extern "C" int64_t lax_jit_load_global_ic(VM* vm, Frame* f, int64_t sp, int64_t icPtr) {
+extern "C" JitWord lax_jit_load_global_ic(VM* vm, Frame* f, JitWord sp, JitWord icPtr) {
     auto* ic = (JitGlobalIC*)(uintptr_t)icPtr;
     try {
         const size_t n = (size_t)(sp / 16);
@@ -499,7 +499,7 @@ extern "C" int64_t lax_jit_load_global_ic(VM* vm, Frame* f, int64_t sp, int64_t 
     return lax_jit_load_global(vm, f, sp, (int64_t)ic->nameIdx);
 }
 
-extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand) {
+extern "C" JitWord lax_jit_op(VM* vm, Frame* f, JitWord sp, JitWord opAndOperand) {
     const uint32_t op = (uint32_t)(opAndOperand & 0xFF);
     const uint32_t operand = (uint32_t)((uint64_t)opAndOperand >> 8);
     switch (op) {
@@ -530,7 +530,7 @@ extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand
 }
 
 // for 循环迭代：返回 (newsp << 1) | hasMore；-1 表示出错
-extern "C" int64_t lax_jit_for_iter(VM* vm, Frame* f, int64_t sp) {
+extern "C" JitWord lax_jit_for_iter(VM* vm, Frame* f, JitWord sp) {
     try {
         const size_t cap = f->stack.size();
         const int64_t spN = sp / 16;
