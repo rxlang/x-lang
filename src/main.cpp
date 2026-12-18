@@ -941,6 +941,25 @@ static int cmdAdd(int argc, char** argv);  // 前置声明：installProjectDeps 
 static void xgitRecord(const std::string& op, const std::string& scope, const std::string& name,
                        const std::string& ver, const std::string& sourceHash);  // 前置声明
 
+// 统一 curl 下载参数：慢网络下自动重试 + 低速切换镜像，可用环境变量覆盖。
+//   XEN_NET_CONNECT  连接超时秒（默认 10）
+//   XEN_NET_MAXTIME  单个 URL 总超时秒（默认 300）
+//   XEN_NET_RETRY    重试次数（默认 3）
+//   XEN_NET_SPEED    低速阈值 KB/s，持续 30s 低于它则换下一个镜像（默认 1）
+static std::string xenCurlNetOpts() {
+    auto envInt = [](const char* k, int def) -> int {
+        const char* v = getenv(k);
+        if (!v || !*v) return def;
+        int n = atoi(v);
+        return n > 0 ? n : def;
+    };
+    return "--connect-timeout " + std::to_string(envInt("XEN_NET_CONNECT", 10))
+         + " --max-time " + std::to_string(envInt("XEN_NET_MAXTIME", 300))
+         + " --retry " + std::to_string(envInt("XEN_NET_RETRY", 3))
+         + " --retry-delay 2 --retry-connrefused"
+         + " --speed-time 30 --speed-limit " + std::to_string(envInt("XEN_NET_SPEED", 1) * 1024);
+}
+
 // 无参数 install：解析项目 x.json / x.mod.json 的 deps，逐个从 registry 安装并生成 x.lock.json。
 // 依赖键支持 "scope/name"、"@scope/name"、"@scope/name@ver"；值可为版本或 range（暂按精确版本处理，"*"/"latest"/range 取 latest）。
 static int installProjectDeps(bool local) {
@@ -1175,7 +1194,7 @@ static int cmdAdd(int argc, char** argv) {
 
     // 未指定版本 → 取 latest
     if (ver.empty()) {
-        std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 60 -o '" + tmp + "/meta' '" +
+        std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tmp + "/meta' '" +
                           base + "/v1/pkgs/" + scope + "/" + name + "' 2>/dev/null";
         if (system(cmd.c_str()) != 0) { cli_style::err("查询包信息失败\n"); return 1; }
         try {
@@ -1188,7 +1207,7 @@ static int cmdAdd(int argc, char** argv) {
 
     // 取版本详情（urls / sha256 / size）
     {
-        std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 60 -o '" + tmp + "/ver' '" +
+        std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tmp + "/ver' '" +
                           base + "/v1/pkgs/" + scope + "/" + name + "/" + ver + "' 2>/dev/null";
         if (system(cmd.c_str()) != 0) { cli_style::err("查询版本 %s 失败\n", ver.c_str()); return 1; }
     }
@@ -1274,7 +1293,7 @@ static int cmdAdd(int argc, char** argv) {
         bool got = false;
         for (auto& url : candidates) {
             cli_style::note("下载 %s\n", url.c_str());
-            std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + xe + "' '" + url + "' 2>/dev/null";
+            std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + xe + "' '" + url + "' 2>/dev/null";
             if (system(cmd.c_str()) == 0 && access(xe.c_str(), R_OK) == 0) { got = true; break; }
             unlink(xe.c_str());
         }
@@ -1455,7 +1474,8 @@ static bool xenParseSpec(const std::string& spec, std::string& scope, std::strin
 
 // curl GET 到文件
 static bool xenHttpGet(const std::string& url, const std::string& out, int timeout = 60) {
-    std::string cmd = "curl -fsSL --connect-timeout 6 --max-time " + std::to_string(timeout)
+    (void)timeout;  // 网络参数统一走 xenCurlNetOpts（可用环境变量覆盖）
+    std::string cmd = "curl -fsSL " + xenCurlNetOpts()
                     + " -o '" + out + "' '" + url + "' 2>/dev/null";
     return system(cmd.c_str()) == 0 && access(out.c_str(), R_OK) == 0;
 }
@@ -2042,7 +2062,7 @@ static int cmdUpdate(int argc, char** argv) {
     bool got = false;
     for (auto& u : urls) {
         cli_style::note("下载 %s\n", u.c_str());
-        std::string cmd = "curl -fsSL --connect-timeout 6 --max-time 120 -o '" + tgz + "' '" + u + "' 2>/dev/null";
+        std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tgz + "' '" + u + "' 2>/dev/null";
         if (system(cmd.c_str()) == 0 && access(tgz.c_str(), R_OK) == 0) { got = true; break; }
     }
     if (!got) {
@@ -2056,7 +2076,7 @@ static int cmdUpdate(int argc, char** argv) {
         std::string actual = pkgSha256Hex(std::string(b.begin(), b.end()));
         // 校验文件同样按镜像回退获取（官方不可达时别放弃校验）
         for (auto& u : urls) {
-            std::string sumCmd = "curl -fsSL --connect-timeout 6 --max-time 30 -o '" + tmp + "/sum' '" +
+            std::string sumCmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tmp + "/sum' '" +
                                  u + ".sha256' 2>/dev/null";
             if (system(sumCmd.c_str()) == 0) break;
             unlink((tmp + "/sum").c_str());

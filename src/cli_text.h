@@ -404,6 +404,12 @@ registry 环境变量
   XEN_GITHUB_TOKEN      发 GitHub release（publish --to github）
   XEN_GITEE_TOKEN       发 Gitee release（publish --to gitee）
   XEN_MIRRORS           GitHub 下载镜像前缀（add / update 用，默认 ghfast/gh-proxy/ghproxy）
+  下载网络（add / update / install.sh 通用，慢网络可调大）
+    XEN_NET_CONNECT     连接超时秒（默认 10）
+    XEN_NET_MAXTIME     单个 URL 总超时秒（默认 300）
+    XEN_NET_RETRY       重试次数（默认 3）
+    XEN_NET_SPEED       低速阈值 KB/s，持续 30s 低于它自动换镜像（默认 1）
+                        install.sh 另认 XEN_CONNECT_TIMEOUT / XEN_MAX_TIME（默认 10 / 300）
 
 其他环境变量
   X_HOME                全局安装根目录，默认 ~/.x

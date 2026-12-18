@@ -49,8 +49,10 @@ GITEE_REPO="${XEN_GITEE_REPO:-gitrtcn/x-lang}"
 GITEE_BASE="${XEN_GITEE_BASE:-https://gitee.com/${GITEE_REPO}}"
 USE_GITEE=1
 if [ "${XEN_NO_GITEE:-0}" = 1 ]; then USE_GITEE=0; fi
-CONNECT_TIMEOUT="${XEN_CONNECT_TIMEOUT:-6}"
-MAX_TIME="${XEN_MAX_TIME:-60}"
+CONNECT_TIMEOUT="${XEN_CONNECT_TIMEOUT:-10}"
+MAX_TIME="${XEN_MAX_TIME:-300}"
+RETRY="${XEN_NET_RETRY:-3}"
+SPEED_KB="${XEN_NET_SPEED:-1}"
 WITH_DOCS=0
 NO_PATH=0
 PRINT_SOURCES=0
@@ -149,7 +151,9 @@ fetch() {
     name="$1"; out="$2"
     for u in $(build_urls "$name"); do
         echo "  → $u"
-        if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" -o "$out" "$u"; then
+        if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+              --retry "$RETRY" --retry-delay 2 --retry-connrefused \
+              --speed-time 30 --speed-limit "$((SPEED_KB * 1024))" -o "$out" "$u"; then
             echo "  ✓ $name 下载成功"
             return 0
         fi
