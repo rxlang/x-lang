@@ -677,8 +677,8 @@ static std::string readSmallFile(const std::string& path) {
 
 static int cmdPack(int argc, char** argv) {
     std::string dir = ".";
-    std::string outPath, targetsArg, makefileArg;
-    bool noOpt = false;
+    std::string outPath, targetsArg, makefileArg, singleArchArg;
+    bool noOpt = false, singlePlatform = false;
     // 兼容 "xen pack build ." 的写法：build 是动作关键字
     bool sawPath = false;
     for (int i = 2; i < argc; i++) {
@@ -687,6 +687,12 @@ static int cmdPack(int argc, char** argv) {
         if (a == "-o" && i + 1 < argc) { outPath = argv[++i]; continue; }
         if (a == "--no-opt") { noOpt = true; continue; }
         if (a == "--targets" && i + 1 < argc) { targetsArg = argv[++i]; continue; }
+        // 单平台模式：只打包一个平台的 .so，产出一个小 .xe（供 registry 按平台分发，减少下载）。
+        //   --single-platform            当前平台
+        //   --single-platform=<arch>     指定平台（CI 在 x86_64 runner 上编其它平台用）
+        if (a == "--single-platform" || a == "--single") { singlePlatform = true; continue; }
+        if (a.rfind("--single-platform=", 0) == 0) { singlePlatform = true; singleArchArg = a.substr(18); continue; }
+        if (a.rfind("--single=", 0) == 0) { singlePlatform = true; singleArchArg = a.substr(10); continue; }
         if ((a == "-m" || a == "--makefile" || a == "--Makefile") && i + 1 < argc) {
             makefileArg = argv[++i]; continue;
         }
@@ -830,8 +836,21 @@ static int cmdPack(int argc, char** argv) {
     // 编译目标：--targets 指定则用之，否则沿用当前平台（向后兼容）
     std::vector<uint8_t> buildArches = targetArches.empty()
         ? std::vector<uint8_t>{pkgCurrentArch()} : targetArches;
+    // 单平台模式：强制只构建/收集指定平台，忽略 --targets 与其它平台的预编译产物。
+    uint8_t singleArch = pkgCurrentArch();
+    if (singlePlatform && !singleArchArg.empty()) {
+        bool ok = false;
+        singleArch = pkgArchFromName(singleArchArg, &ok);
+        if (!ok || singleArch == XE_ARCH_ANY) {
+            cli_style::err("未知单平台 '%s'\n", singleArchArg.c_str());
+            return 2;
+        }
+    }
+    if (singlePlatform) buildArches = std::vector<uint8_t>{singleArch};
+    const uint8_t onlyArch = singlePlatform ? singleArch : XE_ARCH_ANY;
     std::set<std::string> seenPaths;
     auto addSo = [&](uint8_t a, const std::string& cn, std::vector<uint8_t> data) {
+        if (onlyArch != XE_ARCH_ANY && a != onlyArch) return;  // 单平台：丢弃其它架构
         std::string path = std::string("c++/") + pkgArchName(a) + "/" + cn + ".so";
         if (!seenPaths.insert(path).second) return;
         XeFile f;
@@ -902,7 +921,10 @@ static int cmdPack(int argc, char** argv) {
     }
 
     auto blob = xeWrite(pkg);
-    if (outPath.empty()) outPath = m.name + ".xe";
+    if (outPath.empty()) {
+        outPath = m.name + ".xe";
+        if (singlePlatform) outPath = m.name + "-" + pkgArchName(singleArch) + ".xe";
+    }
     if (!pkgWriteFile(outPath, blob.data(), blob.size())) {
         cli_style::err("无法写入 '%s'\n", outPath.c_str());
         return 1;
@@ -1204,7 +1226,37 @@ static int cmdAdd(int argc, char** argv) {
         // Gitee 源直连。sha256 对所有源同一 .xe 生效，故先通者即可。
         const char* envMir = getenv("XEN_MIRRORS");
         std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
+
+        // 单平台分发：urls 里 platform 字段是 arch 名（如 armv7-bionic）时，只挑当前平台，
+        // 避免 Termux/Android 下载其它平台的 .so（体积可差 6 倍）。没有 arch 匹配的条目
+        // 才回退到全部 url（兼容旧的多平台合一包 / platform=github|gitee）。
+        std::string curArch = pkgArchName(pkgCurrentArch());
+        std::vector<std::string> matched;
+        std::string matchedSha;  // 单平台包自带摘要，命中时优先用它校验
+        for (auto& u : urls) {
+            std::string p = u.value("platform", "");
+            bool ok = false;
+            uint8_t a = pkgArchFromName(p, &ok);
+            if (ok && a != XE_ARCH_ANY && a == pkgCurrentArch()) {
+                std::string url = u.value("url", "");
+                if (!url.empty()) {
+                    matched.push_back(url);
+                    if (matchedSha.empty()) matchedSha = u.value("sha256", "");
+                }
+            }
+        }
+        // 命中单平台源 → 用该源自带 sha256 覆盖版本级（版本级是全平台包摘要）
+        if (!matchedSha.empty()) sha = matchedSha;
         std::vector<std::string> candidates;
+        if (!matched.empty()) {
+            for (auto& url : matched) {
+                if (url.find("github.com") != std::string::npos) {
+                    std::istringstream ss(mirrors); std::string m;
+                    while (ss >> m) { if (m.back() != '/') m += '/'; candidates.push_back(m + url); }
+                }
+                candidates.push_back(url);
+            }
+        } else {
         for (auto& u : urls) {
             std::string url = u.value("url", "");
             if (url.empty()) continue;
@@ -1218,6 +1270,7 @@ static int cmdAdd(int argc, char** argv) {
             }
             candidates.push_back(url);  // 原站兜底
         }
+        }  // end else (无平台匹配，回退全部 url)
         bool got = false;
         for (auto& url : candidates) {
             cli_style::note("下载 %s\n", url.c_str());
@@ -1257,6 +1310,113 @@ static int cmdAdd(int argc, char** argv) {
     unlink(xe.c_str());
     if (rc == 0) xgitRecord("add", scope, name, ver, sourceHash);
     return rc;
+}
+
+// ---------------------------------------------------------------- 本地包管理：list / remove
+static bool xenParseSpec(const std::string& spec, std::string& scope, std::string& name, std::string& ver);  // 前置声明
+static std::string xenPathJoin(const std::string& a, const std::string& b) {
+    if (a.empty()) return b;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+
+// 递归删除目录（dirent 实现，避免引入 <filesystem> 以兼容旧 libstdc++）
+static bool rmTree(const std::string& path) {
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0) return true;  // 不存在视为已删
+    if (!S_ISDIR(st.st_mode)) return unlink(path.c_str()) == 0;
+    DIR* d = opendir(path.c_str());
+    if (!d) return false;
+    struct dirent* e;
+    bool ok = true;
+    while ((e = readdir(d)) != nullptr) {
+        std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        if (!rmTree(xenPathJoin(path, n))) ok = false;
+    }
+    closedir(d);
+    if (rmdir(path.c_str()) != 0) ok = false;
+    return ok;
+}
+
+// xen list [--local]：列出已安装包（读 module/*/meta.json）
+static int cmdList(int argc, char** argv) {
+    bool local = false;
+    for (int i = 2; i < argc; i++) if (std::string(argv[i]) == "--local") local = true;
+    std::string root = local ? ".x/module" : xenPathJoin(pkgHome(), "module");
+    DIR* d = opendir(root.c_str());
+    if (!d) {
+        cli_style::note("未安装任何包（%s 不存在）\n", root.c_str());
+        return 0;
+    }
+    struct dirent* e;
+    int count = 0;
+    struct Entry { std::string name, scope, ver, desc; };
+    std::vector<Entry> rows;
+    while ((e = readdir(d)) != nullptr) {
+        std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        std::string mf = xenPathJoin(xenPathJoin(root, n), "meta.json");
+        struct stat st;
+        if (lstat(mf.c_str(), &st) != 0) continue;
+        Entry row; row.name = n;
+        try {
+            auto j = nlohmann::json::parse(readSmallFile(mf));
+            row.scope = j.value("scope", "?");
+            row.ver = j.value("version", "?");
+            row.desc = j.value("description", "");
+        } catch (...) { row.scope = "?"; row.ver = "?"; }
+        rows.push_back(row);
+    }
+    closedir(d);
+    std::sort(rows.begin(), rows.end(), [](const Entry& a, const Entry& b) {
+        return (a.scope + "/" + a.name) < (b.scope + "/" + b.name);
+    });
+    if (rows.empty()) { cli_style::note("未安装任何包\n"); return 0; }
+    printf("已安装包 (%zu):\n", rows.size());
+    for (auto& r : rows) {
+        printf("  @%s/%s  %s", r.scope.c_str(), r.name.c_str(), r.ver.c_str());
+        if (!r.desc.empty()) {
+            std::string ds = r.desc.size() > 48 ? r.desc.substr(0, 45) + "..." : r.desc;
+            printf("  — %s", ds.c_str());
+        }
+        printf("\n");
+    }
+    return 0;
+}
+
+// xen remove @scope/name [--local] [--cache]：卸载本地包（删模块目录，可选删源缓存）
+static int cmdRemove(int argc, char** argv) {
+    std::string spec;
+    bool local = false, cacheOnly = false;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--local") local = true;
+        else if (a == "--cache") cacheOnly = true;
+        else if (spec.empty()) spec = a;
+    }
+    std::string scope, name, ver;
+    if (!xenParseSpec(spec, scope, name, ver)) { printUsageError("remove"); return 2; }
+    bool removed = false;
+    if (!cacheOnly) {
+        std::string dir = pkgModuleDir(name, local);
+        struct stat st;
+        if (lstat(dir.c_str(), &st) == 0) {
+            if (!rmTree(dir)) { cli_style::err("删除模块目录失败: %s\n", dir.c_str()); return 1; }
+            cli_style::ok("已卸载 @%s/%s（%s）\n", scope.c_str(), name.c_str(), dir.c_str());
+            removed = true;
+        }
+    }
+    // 源缓存默认一并清理（避免占用几十 MB）；--cache 只清缓存不删模块
+    std::string cache = pkgSourceCacheDir(scope, name);
+    struct stat cs;
+    if (lstat(cache.c_str(), &cs) == 0) {
+        if (!rmTree(cache)) { cli_style::warn("清理源缓存失败: %s\n", cache.c_str()); }
+        else if (!removed) cli_style::ok("已清理 @%s/%s 源缓存\n", scope.c_str(), name.c_str());
+    }
+    if (!removed && !cacheOnly) cli_style::note("@%s/%s 未安装（无需卸载）\n", scope.c_str(), name.c_str());
+    xgitRecord("remove", scope, name, ver, "");
+    return 0;
 }
 
 // ---------------------------------------------------------------- registry CLI 公共 helper
@@ -1531,7 +1691,7 @@ static bool giteeReleaseUpload(const std::string& repoFull, const std::string& t
 // xen publish [--to github,gitee] [--ci|--local] [--force|--republish] [--url U]
 //             [--scope S] [--repo O/R] [--xe PATH] [dir]
 static int cmdPublish(int argc, char** argv) {
-    std::string dir = ".", to, url, scope, repoFull, xePath;
+    std::string dir = ".", to, url, scope, repoFull, xePath, urlsJsonArg;
     bool force = false, republish = false, ci = false, local = false;
     bool scopeFromCli = false, toFromCli = false;
     for (int i = 2; i < argc; i++) {
@@ -1543,6 +1703,9 @@ static int cmdPublish(int argc, char** argv) {
         else if (a == "build") continue;
         else if (a == "--to" && i + 1 < argc) { to = argv[++i]; toFromCli = true; }
         else if (a == "--url" && i + 1 < argc) url = argv[++i];
+        // 分平台发布：--urls-json '<[{"platform":"arch","url":"...","sha256":"...","size":N}]>'
+        // 每个平台一个单平台 .xe；add 只下载当前平台那个，显著减少下载量。
+        else if (a == "--urls-json" && i + 1 < argc) urlsJsonArg = argv[++i];
         else if (a == "--scope" && i + 1 < argc) { scope = argv[++i]; scopeFromCli = true; }
         else if (a == "--repo" && i + 1 < argc) repoFull = argv[++i];
         else if (a == "--xe" && i + 1 < argc) xePath = argv[++i];
@@ -1646,7 +1809,21 @@ static int cmdPublish(int argc, char** argv) {
     std::string sha; long long sz = 0;
     nlohmann::json urls = nlohmann::json::array();
 
-    if (!url.empty()) {
+    if (!urlsJsonArg.empty()) {
+        // 分平台发布：urls-json 每项带 platform/url/sha256/size；版本级 sha/size 取首项（兼容旧字段）
+        try {
+            urls = nlohmann::json::parse(urlsJsonArg);
+        } catch (...) { cli_style::err("--urls-json 不是合法 JSON\n"); return 1; }
+        if (!urls.is_array() || urls.empty()) { cli_style::err("--urls-json 需为非空数组\n"); return 1; }
+        for (auto& u : urls) {
+            if (!u.contains("platform") || !u.contains("url")) { cli_style::err("--urls-json 项缺 platform/url\n"); return 1; }
+            if (sha.empty()) { sha = u.value("sha256", ""); sz = u.value("size", (long long)0); }
+        }
+        if (sha.empty()) { cli_style::err("--urls-json 项缺 sha256\n"); return 1; }
+        cli_style::note("分平台发布 %zu 个源: ", urls.size());
+        for (auto& u : urls) printf("%s ", u.value("platform", "?").c_str());
+        printf("\n");
+    } else if (!url.empty()) {
         // 第三方兜底：只提交元信息，从 url 下载算摘要
         std::string localXe = tmp + "/pkg.xe";
         if (!xenHttpGet(url, localXe, 120) || !fileShaSize(localXe, sha, sz)) {
@@ -2035,6 +2212,8 @@ int main(int argc, char** argv) {
     if (cmd == "pack") return cmdPack(argc, argv);
     if (cmd == "install") return cmdInstall(argc, argv);
     if (cmd == "add") return cmdAdd(argc, argv);
+    if (cmd == "list" || cmd == "ls") return cmdList(argc, argv);
+    if (cmd == "remove" || cmd == "uninstall" || cmd == "rm") return cmdRemove(argc, argv);
     if (cmd == "search") return cmdSearch(argc, argv);
     if (cmd == "info") return cmdInfo(argc, argv);
     if (cmd == "publish") return cmdPublish(argc, argv);

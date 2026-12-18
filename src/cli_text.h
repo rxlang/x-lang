@@ -155,6 +155,9 @@ registry 段焊入 registrySeed —— 产物在无 ~/.x 的机器上也能独�
   -o <out.xe>     输出包，默认 <模块名>.xe
   --targets ...   目标平台列表；省略则沿用当前平台。纯 .x 平台无关，C++ 扩展需
                   各平台 .so（x86 走交叉 g++，bionic 走 Android NDK）
+  --single-platform[=<arch>]  只打一个平台的小 .xe（默认当前平台；=<arch> 可指定，
+                  如 --single-platform=armv7-bionic），供 registry 按平台分发；
+                  配合 publish --urls-json 让客户端只下自己平台，大幅减少下载
   -m / --makefile 纯 C++ 项目 / native 原生包用自定义 Makefile（优先于清单
                   makefile 字段）；Makefile 接收 CXX/CXXFLAGS/OUT/ABI_DIR/SRC 变量
   --no-opt        关闭编译优化
@@ -213,6 +216,44 @@ XEN_REGISTRY_URL（兼容旧变量 XEN_REGISTRY）。
   xen add @rxlang/yaml
   xen add @rxlang/yaml@1.2.3 --local)HELP"
     },
+    {
+        "list",
+        "xen list [--local]  （别名 ls）",
+        "列出本地已安装的包",
+        2,
+        R"HELP(xen list — 列出本地已安装的包
+
+用法:
+  xen list [--local]
+  xen ls
+
+参数:
+  --local   列出项目本地 .x/module/（默认全局 $X_HOME/module）
+
+输出: 每行显示 @scope/name、版本、描述（取安装时的 meta.json）。)HELP"
+    },
+    {
+        "remove",
+        "xen remove @scope/name [--local] [--cache]  （别名 uninstall/rm）",
+        "卸载本地包并清理源缓存",
+        2,
+        R"HELP(xen remove — 卸载本地包
+
+用法:
+  xen remove @scope/name [@ver] [--local] [--cache]
+  xen uninstall @scope/name
+
+参数:
+  --local   卸载项目本地 .x/module/ 的包（默认全局）
+  --cache   只清下载缓存，不删已安装模块
+
+行为: 删除模块目录与 registry 源缓存（下载的 .xe），记录 .xgit 历史。
+只影响本地，不调用 registry 删除（远端删除用 xen unpublish）。
+
+示例:
+  xen remove @rxlang/vapor
+  xen remove @rxlang/vapor --cache)HELP"
+    },
 
     // ---- 第 3 页：Registry ----
     {
@@ -245,14 +286,14 @@ XEN_REGISTRY_URL（兼容旧变量 XEN_REGISTRY）。
     },
     {
         "publish",
-        "xen publish [dir] [--to github,gitee] [--ci|--local] [--force|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]",
+        "xen publish [dir] [--to github,gitee] [--ci|--local] [--force|--republish] [--url U] [--urls-json <json>] [--scope S] [--repo O/R] [--xe PATH]",
         "打包并发 release + 提交 registry",
         3,
         R"HELP(xen publish — 发布包（发 release + 提交 registry）
 
 用法:
   xen publish [dir] [--to github,gitee] [--ci|--local] [--force|--republish]
-              [--url U] [--scope S] [--repo O/R] [--xe PATH]
+              [--url U] [--urls-json '<json>'] [--scope S] [--repo O/R] [--xe PATH]
 
 参数:
   dir                 模块目录，默认当前目录
@@ -262,6 +303,8 @@ XEN_REGISTRY_URL（兼容旧变量 XEN_REGISTRY）。
   --force             覆盖已存在的同版本
   --republish         重新发布（墓碑 24h 冷却期内会被拒）
   --url / --scope / --repo / --xe  手动指定 release URL / scope / O/R / 已打包 .xe
+  --urls-json '<json>' 分平台发布：[{"platform":"armv7-bionic","url":"...","sha256":"...","size":N},...]
+                       每项一个单平台 .xe；add 只下当前平台那个（大幅减少下载）。
 
 鉴权: XEN_REGISTRY_TOKEN（提交 registry，绑定 scope）、XEN_GITHUB_TOKEN /
 XEN_GITEE_TOKEN（发对应平台 release）。CI 环境自动读取 GITHUB_REPOSITORY / tag。
