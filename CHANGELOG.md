@@ -6,6 +6,7 @@
 
 ### 2026-12-18
 
+- **修复 bionic 扩展 libc++ 符号解析**：`pkgCxxForArch` 的 bionic 目标此前未静态链接 libc++，导致扩展 `.so` 依赖 `libc++_shared.so`，在 Termux/Android 上 dlopen 时报 `cannot locate symbol _ZTTNSt6__ndk1...basic_ofstream`。现给 bionic 编译参数加 `-static-libstdc++`，与主程序一致，扩展自带 libc++ 不再依赖外部共享库。
 - **原生包 + 自定义 Makefile**：`native:true` 包现在也支持清单 `makefile` 字段 / `-m`，改走 `pkgCompileCppExt`，可编译多文件、链接第三方库（此前只能 `pkgCompileCxx` 单文件编译）。配合 `--targets` 一站式交叉编译打包全平台 `.so`。文档见 `docs/api/EXTENSION.md §8`。首个实战包 `@rxlang/vapor`（C++ TUI 引擎，199 个 C ABI + ABI 2 薄包装）。
 
 ### 2026-12-15

@@ -508,12 +508,16 @@ static bool pkgCxxForArch(uint8_t arch, std::string& cxx, std::string& extra, st
                 return false;
             }
             std::string tc = std::string(ndk) + "/toolchains/llvm/prebuilt/linux-x86_64/bin/";
+            // bionic 扩展必须静态链接 libc++：Termux/Android 系统没有与 NDK
+            // 匹配的 libc++_shared.so，动态链接会在 dlopen 时报
+            // "cannot locate symbol _ZTTNSt6__ndk1...basic_ofstream..."。
+            // 与主程序 Makefile 的 bionic 策略（-static-libstdc++）保持一致。
             if (arch == XE_ARCH_AARCH64_BIONIC) {
                 cxx = tc + "aarch64-linux-android24-clang++";
-                extra = " -march=armv8-a";
+                extra = " -march=armv8-a -static-libstdc++";
             } else {
                 cxx = tc + "armv7a-linux-androideabi24-clang++";
-                extra = " -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3";
+                extra = " -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3 -static-libstdc++";
             }
             break;
         }
