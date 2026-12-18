@@ -155,8 +155,8 @@ registry 段焊入 registrySeed —— 产物在无 ~/.x 的机器上也能独�
   -o <out.xe>     输出包，默认 <模块名>.xe
   --targets ...   目标平台列表；省略则沿用当前平台。纯 .x 平台无关，C++ 扩展需
                   各平台 .so（x86 走交叉 g++，bionic 走 Android NDK）
-  -m / --makefile 纯 C++ 项目用自定义 Makefile（优先于清单 makefile 字段）；
-                  Makefile 接收 CXX/CXXFLAGS/OUT/ABI_DIR/SRC 变量
+  -m / --makefile 纯 C++ 项目 / native 原生包用自定义 Makefile（优先于清单
+                  makefile 字段）；Makefile 接收 CXX/CXXFLAGS/OUT/ABI_DIR/SRC 变量
   --no-opt        关闭编译优化
   --local         兼容选项（保留）
 

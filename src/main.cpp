@@ -839,6 +839,12 @@ static int cmdPack(int argc, char** argv) {
         pkg.files.push_back(std::move(f));
         printf("  c++/%s/%s.so\n", pkgArchName(a), cn.c_str());
     };
+    // native/普通模块也支持自定义 Makefile（与 cpp:true 分支同一语义）：
+    // 复杂原生包（如把整个 C++ 引擎编进桥接 .so）靠它注入多文件编译。
+    // 清单 "makefile" 字段与命令行 -m 均可，命令行优先；相对清单目录解析。
+    std::string mk = makefileArg.empty() ? m.makefile : makefileArg;
+    if (!mk.empty() && mk.find('/') != 0 && mk.find(':') == std::string::npos)
+        mk = dir + "/" + mk;
     for (auto& cn : cxxNames) {
         std::string srcPath = dir + "/.c++/" + cn + ".cpp";
         bool haveSrc = access(srcPath.c_str(), R_OK) == 0;
@@ -876,7 +882,14 @@ static int cmdPack(int argc, char** argv) {
             std::string tmpSo = tmpDir() + "/xen_pack_XXXXXX.so";
             if (mkstemps(&tmpSo[0], 3) < 0) { cli_style::err("临时文件创建失败\n"); return 1; }
             std::string cerr;
-            if (!pkgCompileCxx(srcPath, tmpSo, &cerr, a)) {
+            bool compiled;
+            if (!mk.empty()) {
+                // 自定义 Makefile：native 包自带 lax_extension_register，关掉自动导出桩
+                compiled = pkgCompileCppExt(dir + "/.c++", tmpSo, &cerr, a, mk, cn, false);
+            } else {
+                compiled = pkgCompileCxx(srcPath, tmpSo, &cerr, a);
+            }
+            if (!compiled) {
                 cli_style::err("交叉编译 %s 失败: %s\n", pkgArchName(a), cerr.c_str());
                 unlink(tmpSo.c_str());
                 return 1;

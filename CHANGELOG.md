@@ -4,6 +4,10 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-18
+
+- **原生包 + 自定义 Makefile**：`native:true` 包现在也支持清单 `makefile` 字段 / `-m`，改走 `pkgCompileCppExt`，可编译多文件、链接第三方库（此前只能 `pkgCompileCxx` 单文件编译）。配合 `--targets` 一站式交叉编译打包全平台 `.so`。文档见 `docs/api/EXTENSION.md §8`。首个实战包 `@rxlang/vapor`（C++ TUI 引擎，199 个 C ABI + ABI 2 薄包装）。
+
 ### 2026-12-15
 
 - **ABI 2**：扩展 ABI 从标量扩展为完整类型系统——list/dict/tuple/set/bytes、类型谓词、`lax_call` 调用回调、`lax_value_iter`/`lax_iter_next` 迭代、`lax_raise` 异常扩展点、`lax_value_incref/release` 引用管理与 JSON（`lax_value_from_json`/`to_json`）。新字段追加在 `LaxApi` 末尾，ABI 1 二进制兼容；`abi.h` 单一数据源生成内嵌头。

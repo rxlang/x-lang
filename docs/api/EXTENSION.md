@@ -208,6 +208,24 @@ $(OUT):
 
 `bionic` 目标需 `ANDROID_NDK` 指向 NDK 根目录。
 
+**适用范围**：`cpp:true` 纯 C++ 项目和 `native:true` 原生包都支持自定义 Makefile。
+原生包在此前只能用 `pkgCompileCxx` 单文件编译一个 `.c++/<name>.cpp`；加上
+`makefile` 字段（或 `-m`）后改走同一条 `pkgCompileCppExt` 路径，可编译多文件、
+链接第三方库——适合把一整个 C++ 引擎编进桥接 `.so`。原生包自带
+`lax_extension_register`，此时 xen 不生成自动导出桩（`autoExport=false`）。
+
+桥接复杂引擎时可**忽略 `SRC`**，直接编译自己的源文件（注意别加
+`-fvisibility=hidden`，否则 `abi.h` 里 inline 的 `lax_set_api` 会被藏掉）：
+```makefile
+ROOT := ..
+ENGINE := $(wildcard $(ROOT)/src/*.cpp)
+$(OUT):
+	$(CXX) $(CXXFLAGS) -I$(ABI_DIR) $(ENGINE) $(ROOT)/third_party/utf8proc.c \
+	    .c++/mylib.cpp -ldl -pthread -o $@
+```
+配合 `xen pack build . --targets x86_64,aarch64,armv7,aarch64-bionic,armv7-bionic`
+即可一站式交叉编译打包全平台 `.so`（`@rxlang/vapor` 即此模式的实例）。
+
 ## 9. 注册为 xen 子命令
 
 ```c
