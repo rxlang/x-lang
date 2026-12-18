@@ -91,22 +91,22 @@ void lax_jit_release2(Obj* a, Obj* b);
 //   packed  : (ipOff << 8) | opcode，ipOff 为该指令在字节码中的偏移
 // 返回新的 spBytes；出错返回 -1（错误信息由 jitLastError() 提供）。
 // 注意：调用可能使 frame->stack 重新分配，调用方必须重新读取 data()。
-JitWord lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
+JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord packed);
 // 全局变量读写：返回新的 spBytes；出错返回 -1。
-JitWord lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
-JitWord lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
+JitWord lax_jit_load_global(VM* vm, Frame* frame, JitWord spBytes, JitWord nameIdx);
+JitWord lax_jit_store_global(VM* vm, Frame* frame, JitWord spBytes, JitWord nameIdx);
 // 通用辅助指令：执行一条"非标量"指令（属性/下标/cell/容器/解包/字符串常量）。
 //   packed : (operand << 8) | opcode
 // 语义直接调用 VM::opXxx —— 与解释器共用同一份实现。
-JitWord lax_jit_op(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
+JitWord lax_jit_op(VM* vm, Frame* frame, JitWord spBytes, JitWord packed);
 // 属性访问的 IC 缺失路径：ic->nameIdx 指明属性名。
 // 命中实例槽时**顺便回填 IC**（shape + slot），使下一次走生成码里的内联快路径。
-JitWord lax_jit_load_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
-JitWord lax_jit_store_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
+JitWord lax_jit_load_attr_ic(VM* vm, Frame* frame, JitWord spBytes, JitWord icPtr);
+JitWord lax_jit_store_attr_ic(VM* vm, Frame* frame, JitWord spBytes, JitWord icPtr);
 // 全局变量读的 IC 缺失路径：命中模块全局时回填 ic->module / ic->page。
-JitWord lax_jit_load_global_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
+JitWord lax_jit_load_global_ic(VM* vm, Frame* frame, JitWord spBytes, JitWord icPtr);
 // for 循环迭代：返回 (newsp << 1) | hasMore；出错返回 -1。
-JitWord lax_jit_for_iter(VM* vm, Frame* frame, int64_t spBytes);
+JitWord lax_jit_for_iter(VM* vm, Frame* frame, JitWord spBytes);
 // 丢弃一个栈槽（释放引用并清空），用于 `and`/`or` 未命中分支
 void lax_jit_drop(Value* v);
 // 最近一次 JIT 错误信息
