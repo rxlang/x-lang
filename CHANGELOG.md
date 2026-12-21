@@ -7,7 +7,7 @@
 ### 2026-12-22
 
 - **已知限制核对与修复**：逐条以源码核对文档「已知限制」，确认 11 条中 8 条为有意设计边界（仅关键字参数、类型别名运行时名、类模式位置参数、前向引用、`del` 局部变量、`except` 类型、boxing 运算、JIT 32 位 CALL 回退）；修复 3 条真实工程问题——`sql`/`registry` 连接加 `sqlite3_busy_timeout(db,5000)` 解决并发写 `SQLITE_BUSY`；`create_temp()` 每次调用顺带 `gcTempRegDbs()` 回收 24h 未访问的 `tmp-*.db`；`x.lock.json` 从「只写不校验」升级为 install 写安装目录 `.integrity` + `xen build` 比对（`verifyDepIntegrity()`，不一致提示重装，无锁/老包跳过兼容）。另修正文档错误：推导式循环变量实为 Python 3 私有语义（不泄漏外层），原文误写「与外层共用作用域」。
-- **官网文档自动同步**：新增 `.github/workflows/sync-docs.yml`（docs/README/CHANGELOG 改动 push 时触发）与 `scripts/sync-docs.sh`，自动把 `docs/` 镜像到官网 `rxlang/rxlang.github.io` 的 `src/content/docs/`，并同步 `REGISTRY_PROTOCOL.md` 到 registry 独立页；需配置 `SITE_SYNC_TOKEN`（对官网仓库有写权限的 PAT），未配置则优雅跳过。
+- **官网文档自动同步**：新增 `.github/workflows/sync-docs.yml`（docs/README/CHANGELOG 改动 push 时触发）与 `scripts/sync-docs.sh`，自动把 `docs/` 镜像到官网 `rxlang/rxlang.github.io` 的 `src/content/docs/`，并同步 `REGISTRY_PROTOCOL.md` 到 registry 独立页；需配置 `WORK_BOT`（对官网仓库有写权限的 PAT），未配置则优雅跳过。
 
 ### 2026-12-21
 

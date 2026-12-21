@@ -302,7 +302,7 @@ x-lang/
 **文档改动的官网同步**：`docs/` 下的 `.md` 改动 push 到 `master` 后，
 `.github/workflows/sync-docs.yml` 会自动把文档镜像到官网仓库
 `rxlang/rxlang.github.io` 的 `src/content/docs/`，并触发官网重新部署。
-该 workflow 需要在本仓库配置一个 secret `SITE_SYNC_TOKEN`——一个对官网仓库有
+该 workflow 需要在本仓库配置一个 secret `WORK_BOT`——一个对官网仓库有
 写权限的 classic PAT（repo scope）；未配置时自动跳过，不影响主仓库 CI。
 也可手动同步：`sh scripts/sync-docs.sh ../rxlang-site`。
 

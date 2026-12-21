@@ -5,7 +5,7 @@ name: sync-docs
 # 会在收到 main 分支 push 后自动重新构建并部署 GitHub Pages。
 #
 # 需要配置一个 secret：
-#   SITE_SYNC_TOKEN —— 对 rxlang/rxlang.github.io 有 write 权限的 PAT（classic，repo scope）。
+#   WORK_BOT —— 对 rxlang/rxlang.github.io 有 write 权限的 PAT（classic，repo scope）。
 # 未配置时本 workflow 会优雅跳过（不影响主仓库），不会失败。
 on:
   push:
@@ -34,10 +34,10 @@ jobs:
       - name: Check token
         id: check
         env:
-          SITE_SYNC_TOKEN: ${{ secrets.SITE_SYNC_TOKEN }}
+          WORK_BOT: ${{ secrets.WORK_BOT }}
         run: |
-          if [ -z "${SITE_SYNC_TOKEN:-}" ]; then
-            echo "未配置 SITE_SYNC_TOKEN，跳过文档同步（在 x-lang 仓库 Settings → Secrets 添加后可启用）"
+          if [ -z "${WORK_BOT:-}" ]; then
+            echo "未配置 WORK_BOT，跳过文档同步（在 x-lang 仓库 Settings → Secrets 添加后可启用）"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=true" >> "$GITHUB_OUTPUT"
@@ -54,7 +54,7 @@ jobs:
         if: steps.check.outputs.enabled == 'true'
         with:
           repository: rxlang/rxlang.github.io
-          token: ${{ secrets.SITE_SYNC_TOKEN }}
+          token: ${{ secrets.WORK_BOT }}
           ref: main
           path: site
 
@@ -66,7 +66,7 @@ jobs:
         if: steps.check.outputs.enabled == 'true'
         working-directory: site
         env:
-          GH_TOKEN: ${{ secrets.SITE_SYNC_TOKEN }}
+          GH_TOKEN: ${{ secrets.WORK_BOT }}
         run: |
           git config user.name  "xen-docs-bot"
           git config user.email "xen-docs-bot@users.noreply.github.com"
