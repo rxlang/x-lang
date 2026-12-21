@@ -162,7 +162,7 @@ if (auto* m = createSqlRegistryModule(vm, name)) return m;
 
 | 边界 | 说明 |
 |------|------|
-| 无 `sqlite3_busy_timeout` | 高并发写时可能拿到 `SQLITE_BUSY`（当前场景单进程多 VM，未触发） |
-| 临时注册表不自动清理 | `x-uid:` 库文件留在 `$X_HOME/registry/`，需要手动删或后续加 GC |
+| 写锁等待上限 | `openRegDb()` 与 `sql.open()` 均设 `sqlite3_busy_timeout(db, 5000)`：并发写遇锁最多等 5 秒，超时才返回 `SQLITE_BUSY` |
+| 临时注册表回收 | `create_temp()` 每次调用顺带 `gcTempRegDbs()`，清理超过 24 小时未访问的 `tmp-*.db`（含 WAL/SHM 伴生文件）；更早的临时库仍可能残留，可手动删 `$X_HOME/registry/tmp-*.db` |
 | 值类型只有 4 种 | int / float / text / bool；二进制走 `t` 列（text 可存任意字节） |
 | 无事务 API | `exec("BEGIN")` / `exec("COMMIT")` 可用，但没有 `with` 式封装 |

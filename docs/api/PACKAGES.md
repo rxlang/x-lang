@@ -113,8 +113,10 @@ mymod/
 （当前目录存在 `x.json` / `x.mod.json`）执行 `xen install` 时，记录到该项目的 `x.lock.json`；
 在项目外执行则只装包、不产生锁文件（没有「当前项目」可记）。
 
-> 当前 `integrity` 只用于记录与展示（`xen pack build` 也会打印出来），尚未在
-> `xen build` 时做比对校验——升级依赖后请重新 `xen install` 以刷新锁文件。
+> `xen install` 落地依赖时会同时把该 `integrity` 写入安装目录的 `.integrity`。
+> `xen build` 在项目模式下会比对已安装依赖的 `.integrity` 与 `x.lock.json` 记录，
+> 不一致则报「依赖与 x.lock.json 记录不符」，提示重新 `xen install` 同步锁文件。
+> 老项目（无锁或无 `.integrity`）自动跳过校验，保持向后兼容。
 
 ## 3. 导出面与 import 2
 

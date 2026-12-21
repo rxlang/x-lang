@@ -1,0 +1,80 @@
+name: sync-docs
+
+# 当 x-lang 的文档改动 push 后，自动把 docs/ 同步到官网仓库
+# rxlang/rxlang.github.io 的 src/content/docs/ 并推送；官网的 deploy.yml
+# 会在收到 main 分支 push 后自动重新构建并部署 GitHub Pages。
+#
+# 需要配置一个 secret：
+#   SITE_SYNC_TOKEN —— 对 rxlang/rxlang.github.io 有 write 权限的 PAT（classic，repo scope）。
+# 未配置时本 workflow 会优雅跳过（不影响主仓库），不会失败。
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'docs/**'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'scripts/sync-docs.sh'
+      - '.github/workflows/sync-docs.yml'
+  workflow_dispatch:
+
+# 同一 ref 串行，避免多次文档 push 并发写官网仓库
+concurrency:
+  group: sync-docs
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: sync docs to site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check token
+        id: check
+        env:
+          SITE_SYNC_TOKEN: ${{ secrets.SITE_SYNC_TOKEN }}
+        run: |
+          if [ -z "${SITE_SYNC_TOKEN:-}" ]; then
+            echo "未配置 SITE_SYNC_TOKEN，跳过文档同步（在 x-lang 仓库 Settings → Secrets 添加后可启用）"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 1) checkout x-lang 源码（拿最新 docs/）
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.enabled == 'true'
+        with:
+          path: x-lang
+
+      # 2) checkout 官网仓库（用 PAT，拿到写权限）
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.enabled == 'true'
+        with:
+          repository: rxlang/rxlang.github.io
+          token: ${{ secrets.SITE_SYNC_TOKEN }}
+          ref: main
+          path: site
+
+      - name: Sync docs
+        if: steps.check.outputs.enabled == 'true'
+        run: sh x-lang/scripts/sync-docs.sh site
+
+      - name: Commit and push
+        if: steps.check.outputs.enabled == 'true'
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ secrets.SITE_SYNC_TOKEN }}
+        run: |
+          git config user.name  "xen-docs-bot"
+          git config user.email "xen-docs-bot@users.noreply.github.com"
+          if git diff --quiet; then
+            echo "文档无变化，无需提交"
+            exit 0
+          fi
+          git add -A
+          git commit -m "docs: 自动同步 x-lang 文档 (${GITHUB_SHA::7})"
+          git push origin main
+          echo "已推送到官网仓库，deploy.yml 将自动重新部署"

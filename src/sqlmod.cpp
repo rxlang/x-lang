@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
+#include <sys/stat.h>
 
 namespace lax {
 
@@ -236,6 +238,31 @@ std::string regDbPath(const std::string& spec, const std::string& projTag) {
     return dir + "/" + spec + ".db";
 }
 
+// 回收临时注册表：create_temp() 生成的 tmp-<uid>.db 此前永不清理，长期运行会
+// 在 ~/.x/registry/ 堆积。这里在每次新建临时库时顺带清理超过 24 小时未访问的
+// tmp-*.db（含 WAL/SHM 伴生文件）。用 mtime 判定，不会碰到正在使用的新库。
+void gcTempRegDbs() {
+    std::string dir = pkgHome() + "/registry";
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    time_t now = time(nullptr);
+    const time_t ttl = 24 * 60 * 60;
+    while (dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        // 只处理 tmp-*.db 及其 -wal/-shm 伴生文件
+        bool isDb = n.rfind("tmp-", 0) == 0 && n.size() > 7 &&
+                    n.substr(n.size() - 3) == ".db";
+        bool isSide = (n.rfind("tmp-", 0) == 0) &&
+                      (n.substr(n.size() - 4) == "-wal" || n.substr(n.size() - 4) == "-shm");
+        if (!isDb && !isSide) continue;
+        std::string full = dir + "/" + n;
+        struct stat st;
+        if (stat(full.c_str(), &st) != 0) continue;
+        if (now - st.st_mtime > ttl) remove(full.c_str());
+    }
+    closedir(d);
+}
+
 // 打开注册表库：WAL + 每进程独立连接（每次 open 都是本进程的私有连接）
 sqlite3* openRegDb(const std::string& path, std::string* err) {
     sqlite3* db = nullptr;
@@ -244,6 +271,9 @@ sqlite3* openRegDb(const std::string& path, std::string* err) {
         if (db) sqlite3_close(db);
         return nullptr;
     }
+    // 多进程/多连接并发写同一库时，遇锁等待最多 5 秒再返回 SQLITE_BUSY，
+    // 避免"另一连接持有写锁"瞬间直接失败。此前未设，默认 0（立即失败）。
+    sqlite3_busy_timeout(db, 5000);
     sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     sqlite3_exec(db,
         "CREATE TABLE IF NOT EXISTS kv(path TEXT NOT NULL, name TEXT NOT NULL,"
@@ -489,6 +519,8 @@ ModuleObj* createSqlRegistryModule(VM& vm, const std::string& name) {
                 if (db) sqlite3_close(db);
                 vm2.runtimeError(strfmt("SQLError: ", e));
             }
+            // 并发写等待上限 5 秒，避免瞬时写锁竞争直接抛 SQLITE_BUSY。
+            sqlite3_busy_timeout(db, 5000);
             sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
             auto* o = new InstanceObj();
             o->setClass(connClass());
@@ -501,6 +533,7 @@ ModuleObj* createSqlRegistryModule(VM& vm, const std::string& name) {
     if (name == "registry") {
         auto* m = new ModuleObj("registry");
         vm.registerBuiltinInModule(m, "create_temp", [](VM&, CallArgs&) -> Value {
+            gcTempRegDbs();  // 顺带回收 24h 未访问的旧临时库
             std::string uid = makeXUid();
             // 预创建空库（open 时即用）
             std::string err;

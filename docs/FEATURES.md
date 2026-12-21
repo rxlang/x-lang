@@ -240,7 +240,4 @@ Exception
 | `del` 局部变量 | `del` 支持全局名 / 属性 / 下标元素；局部变量是栈槽，暂不支持 `del x`（编译期报错） |
 | `except` 的类型 | 必须是类型名字面量或其元组（`except (A, B)`）；不支持先放进变量再 `except var`（该分支会当成不匹配） |
 | boxing 类的运算 | `class Box(Integer)` 的实例是独立类型，`Box(7) + 1` 这类与基础类型混合的运算不支持（构造、`isinstance`、属性访问正常） |
-| `x.lock.json` 校验 | 记录 `integrity`（整个 `.xe` 的 sha256）但 `xen build` 尚未拿它做比对；换过依赖后需重新 `xen install` |
-| SQL 并发写 | 未设 `busy_timeout`，多进程同时写同一库可能拿到 `SQLITE_BUSY` |
-| 临时注册表回收 | `create_temp()` 生成的 `x-uid:` 库文件不会自动清理，需手动删 `$X_HOME/registry/tmp-*.db` |
-| 推导式作用域 | 列表/集合/字典推导式的循环变量与外层共用作用域（生成器表达式则自成作用域） |
+| 推导式 cell 化局限 | 推导式循环变量已是推导式私有（Python 3 语义，不泄漏到外层）；但若外层同名变量被内部函数捕获（已 cell 化），推导式体内对该名的读写可能与外层交互异常，见 `compiler.cpp` 推导式编译注释 |

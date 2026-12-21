@@ -434,6 +434,48 @@ static int spliceBuild(const IRProgram& prog, const std::string& outPath) {
     return 0;
 }
 
+// 校验已安装依赖的完整性是否与 x.lock.json 记录一致。
+// 返回 true=通过（含 lock 无记录/无 .integrity 的兼容跳过），false=发现被换过。
+// 安装目录的 .integrity 由 cmdInstall 落地时写入；lock 记录由同一流程写入。
+static bool verifyDepIntegrity(const std::string& dep, std::string* mismatchOut) {
+    // 1) 读 x.lock.json 中该依赖的 integrity（无锁 / 无记录 → 跳过校验）
+    std::string lockText;
+    {
+        std::ifstream f("x.lock.json", std::ios::binary);
+        if (!f) return true;  // 无锁文件：老项目兼容，跳过
+        lockText.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    std::string want;
+    try {
+        auto j = nlohmann::json::parse(lockText);
+        if (j.contains("packages") && j["packages"].is_object()) {
+            auto& pkgs = j["packages"];
+            // 精确键，或兼容带/不带 @ 前缀、@scope/name 与 scope/name 两种写法
+            std::string key = dep;
+            if (!pkgs.contains(key) && !key.empty() && key[0] == '@') key = key.substr(1);
+            if (pkgs.contains(key) && pkgs[key].contains("integrity"))
+                want = pkgs[key]["integrity"].get<std::string>();
+        }
+    } catch (...) { return true; }  // 锁文件损坏 → 不阻断构建
+    if (want.empty()) return true;  // 锁里没记录该包 → 跳过
+
+    // 2) 读安装目录的 .integrity（先项目 .x/module/，再全局 $X_HOME/module/）
+    std::string got;
+    for (bool local : {true, false}) {
+        std::string p = pkgModuleDir(dep, local) + "/.integrity";
+        std::ifstream f(p, std::ios::binary);
+        if (f) { got.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); break; }
+    }
+    if (got.empty()) return true;  // 老版本装包没有 .integrity → 跳过
+    while (!got.empty() && (got.back() == '\n' || got.back() == '\r')) got.pop_back();
+
+    if (got != want) {
+        if (mismatchOut) *mismatchOut = want;
+        return false;
+    }
+    return true;
+}
+
 static int cmdBuild(int argc, char** argv) {
     std::string file;
     std::string outPath;
@@ -499,6 +541,15 @@ static int cmdBuild(int argc, char** argv) {
             if (!pkgFindInstalledExport(dep, irBytes)) {
                 cli_style::err("缺少依赖 '%s'（用 xen install %s.xe 安装）\n",
                         dep.c_str(), dep.c_str());
+                return 1;
+            }
+            // lock 校验：已安装包的完整性必须与 x.lock.json 记录一致，
+            // 否则换过依赖后仍拿旧 IR 构建，会产生难查的偏差。
+            std::string want;
+            if (!verifyDepIntegrity(dep, &want)) {
+                cli_style::err("依赖 '%s' 与 x.lock.json 记录不符（期望 %s）\n"
+                               "请重新 xen install 该依赖以同步锁文件\n",
+                               dep.c_str(), want.c_str());
                 return 1;
             }
             prog.embeddedPkgs.push_back({dep, std::move(irBytes)});
@@ -1114,11 +1165,13 @@ static int cmdInstall(int argc, char** argv) {
         }
     }
     // 记入当前项目 x.lock.json（npm lock 式）
+    std::string integrity = "sha256-" + pkgSha256Hex(std::string(blob.begin(), blob.end()));
+    // 安装目录也留一份完整性指纹：build 时据此校验 lock 记录是否被换过依赖。
+    pkgWriteFile(dest + "/.integrity", integrity.data(), integrity.size());
     PkgManifest pm;
     std::string perr;
     if (pkgLoadManifest(".", pm, &perr)) {
-        pkgUpdateLockEntry(".", name, version,
-                           "sha256-" + pkgSha256Hex(std::string(blob.begin(), blob.end())));
+        pkgUpdateLockEntry(".", name, version, integrity);
     }
     cli_style::ok("已安装 %s %s → %s\n", name.c_str(), version.c_str(), dest.c_str());
     printf("全局可用：%s 项目里 import %s 即可\n", local ? "本" : "", name.c_str());

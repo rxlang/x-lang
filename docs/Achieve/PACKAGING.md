@@ -174,7 +174,9 @@ for (auto& [name, bytes] : exts) {
 `pkgUpdateLockEntry()` 在 `xen install` 后写入 `integrity = "sha256-<hex>"`——哈希对象是
 **整个 `.xe` 文件**（`pkgSha256Hex`，基于自写 xhash 的 SHA256），不是单个 `export.e`。
 写入前提是当前目录有清单（`pkgLoadManifest(".")` 成功），否则只装包不记录。
-当前实现只写不校验：`xen build .` 尚未拿锁文件做比对。
+`xen install` 同时把 integrity 写入安装目录的 `.integrity`；`xen build .` 在项目模式下用
+`verifyDepIntegrity()` 比对已安装依赖的 `.integrity` 与 `x.lock.json` 记录，不一致则报错
+提示重装（无锁或无 `.integrity` 时跳过，兼容老项目）。
 
 ### 6.2 `.xe` 容器读写
 
