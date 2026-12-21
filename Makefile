@@ -182,6 +182,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	done
 	@echo "== 包机制端到端 =="
 	@sh tests/pkg_e2e.sh $(BUILD)/xen
+	@echo "== ffi 动态加载 =="
+	@XEN=$(abspath $(BUILD)/xen) sh tests/run_ffi.sh $(abspath $(BUILD)/xen)
 	@echo "== 错误定位 =="
 	@# 子模块里的运行时错误必须报出子模块文件名 + 出错那行源码。
 	@# 过去回溯一律显示主脚本名，导致"报错指向第 N 行，而那行是空行"的误导。
