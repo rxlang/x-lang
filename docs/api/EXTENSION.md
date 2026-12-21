@@ -245,4 +245,24 @@ extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv);
 - goroutine 中调用扩展函数时注意扩展自身线程安全。
 - 旧式 `native:true` 手写扩展（ABI 1）继续可用；ABI 2 字段追加在末尾，两者二进制兼容。
 
+## 11. 运行时动态加载（ffi 模块）
+
+除 `import` 原生包外，脚本可在运行时用内建 `ffi` 模块直接 `dlopen` 任意 ABI2 `.so`，无需先 `xen add`、无需 `x.mod.json`。适合插件系统、以及由其它包（如 `@rxlang/tcc`）即时编译出的 `.so`。
+
+```x
+import ffi
+lib = ffi.load("./plugins/libfoo.so")   # 相对路径按当前工作目录解析
+lib.add(3, 4)                            # -> 7
+lib.ffi_add(3, 4)                        # 带 module 前缀的名字也可用
+lib.__path__                             # 实际加载的绝对路径
+ffi.loaded()                             # 已 dlopen 的扩展句柄数量列表
+```
+
+- `ffi.load(path)` 返回的模块对象包含本次 `.so` 通过 `lax_register_function` / `XEN_EXPORT_FN` 注册的全部函数，同时提供**带前缀名**（`module.name`）和**纯名**（`name`）两种访问方式。
+- 加载失败（文件不存在、缺 `lax_extension_register`、架构不符）抛 `RuntimeError`，可用 `try/except RuntimeError` 捕获。
+- **不提供 `unload`**：注册的函数对象可能仍被 VM 引用，`dlclose` 会导致代码段悬空——这与 `import` 原生包、全局指令的既有策略一致（句柄进程生命周期内常驻）。
+- `.so` 必须用与目标 `xen` **同架构**编译，并遵循 ABI2（见 §1–§6）。
+
+测试见 `tests/ffi_module_test.x` 与 `tests/run_ffi.sh`。
+
 内部实现见 [打包与扩展实现](../Achieve/PACKAGING.md)。

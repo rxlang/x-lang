@@ -4,6 +4,10 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-21
+
+- **`ffi` 运行时动态链接模块**：内建 `ffi.load(path)` 在运行时 `dlopen` 任意 ABI2 `.so`（无需先 `xen add` / 无需 `x.mod.json`），把其 `XEN_EXPORT_FN` / `lax_register_function` 注册的函数打包成可调用模块返回，同时提供带前缀名与纯名两种访问；`ffi.loaded()` 列出已加载句柄数。相对路径按 cwd 解析，加载失败抛 `RuntimeError` 可捕获。用于插件系统与即时编译产物（如 `@rxlang/tcc` 编译出的 `.so`）。测试 `tests/ffi_module_test.x` / `tests/run_ffi.sh`，文档 `docs/api/EXTENSION.md §11`。
+
 ### 2026-12-18
 
 - **单平台 `.xe` 分发 + 本地包管理**：`xen pack --single-platform[=<arch>]` 只打一个平台的小 `.xe`（vapor armv7 约 15MB vs 全平台 90MB）；`xen publish --urls-json` 分平台发布，urls 每项带 platform/sha256/size；`xen add` 按当前平台只下匹配的 `.xe` 并用其自带 sha256 校验，无匹配回退全平台包。新增 `xen list/ls`、`xen remove/uninstall/rm`（卸载模块 + 清源缓存）。

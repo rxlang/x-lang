@@ -11,15 +11,25 @@
 #include <vector>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <cstdlib>
 
 using namespace lax;
 
 namespace lax {
 // dlopen 加载扩展期间的 .so 路径：register_command 用它把全局指令记到该扩展上
 std::string g_currentExtPath;
+// ffi.load 捕获器：dlopen 期间 lax_register_function 把注册的函数记到这里，
+// 供 ffi.load 打包成一个可直接调用的模块对象返回。thread_local 以支持并发。
+struct FfiCapture {
+    bool active = false;
+    std::vector<std::pair<std::string, Value>> funcs;
+};
+thread_local FfiCapture g_ffiCapture;
 // 全局注册指令（xen 管理：~/.x/cmds.json + ~/.x/cmds/<name>.so）
 void registerGlobalCommand(const std::string& name, const std::string& help,
                            const std::string& soPath);
+// ffi 内建模块构造（builtins.cpp 转发调用）
+ModuleObj* createFfiModule(VM& vm);
 }
 
 // ---- ABI 2：辅助（C++ 模板，须在 extern "C" 之外）----
@@ -362,6 +372,13 @@ void lax_register_function(LaxVM* vm, const char* module, const char* name,
     } else {
         v->builtins.set(internUid(name ? name : "ext_fn"), f);
     }
+    // ffi.load 捕获：记录本次 dlopen 注册的函数（含 module 名前缀），
+    // 由 ffi.load 收进返回的模块对象。值语义拷贝，引用计数安全。
+    if (lax::g_ffiCapture.active) {
+        std::string key = name ? name : "ext_fn";
+        if (module && *module) key = std::string(module) + "." + key;
+        lax::g_ffiCapture.funcs.emplace_back(std::move(key), f);
+    }
 }
 
 // 全局注册指令（由 xen 统一管理）：记录 name → 扩展 .so，
@@ -566,6 +583,62 @@ int runExtCommand(VM& vm, const std::string& soPath, int argc, const char** argv
     int rc = cmd((LaxVM*)&vm, argc, argv);
     // 不 dlclose：扩展注册的函数对象仍可能被 VM 引用（析构时也不该卸载代码段）
     return rc;
+}
+
+// ---------------------------------------------------------------- ffi 模块
+// 轻量动态链接：运行时 dlopen 任意 ABI2 .so，把导出函数作为可调用对象返回。
+// 与 import 原生包的区别：ffi.load 面向任意路径的 .so，不要求先 xen add，
+// 也不需要 x.mod.json；适合插件、即时编译产物（如 tcc 包编译出的 .so）。
+ModuleObj* createFfiModule(VM& vm) {
+    auto* m = new ModuleObj("ffi");
+
+    // ffi.load(path) -> ModuleObj（函数容器）
+    vm.registerBuiltinInModule(m, "load", [](VM& v, CallArgs& a) -> Value {
+        if (a.pos.empty())
+            v.runtimeError("ffi.load: 需要 .so 路径");
+        std::string path = strValue(a.pos[0]);
+        if (path.empty())
+            v.runtimeError("ffi.load: 路径不能为空");
+
+        // 相对路径按当前工作目录解析为绝对路径（dlopen 对不含 '/' 的名字会去系统库路径找）
+        std::string full = path;
+        if (path.find('/') == std::string::npos) {
+            char cwd[4096];
+            if (getcwd(cwd, sizeof cwd)) full = std::string(cwd) + "/" + path;
+        }
+
+        // 激活捕获器后加载；无论成功失败都复位（thread_local 异常安全）
+        struct Guard {
+            FfiCapture& cap;
+            ~Guard() { cap.active = false; cap.funcs.clear(); }
+        } guard{g_ffiCapture};
+        g_ffiCapture.funcs.clear();
+        g_ffiCapture.active = true;
+        v.loadExtension(full);            // dlopen + 注入 API + lax_extension_register
+        g_ffiCapture.active = false;      // guard 会再清一次 func 列表
+
+        auto* lib = new ModuleObj(path);
+        for (auto& [key, fn] : g_ffiCapture.funcs) {
+            lib->setGlobal(key, fn);       // "module.name" 形式
+            auto dot = key.rfind('.');
+            if (dot != std::string::npos)
+                lib->setGlobal(key.substr(dot + 1), fn);  // 纯名，方便直接调用
+        }
+        lib->setGlobal("__path__", Value(new StrObj(full)));
+        return Value(lib);
+    });
+
+    // ffi.loaded() -> list[str]：已 dlopen 的扩展路径（含 import 加载的原生包）
+    vm.registerBuiltinInModule(m, "loaded", [](VM& v, CallArgs&) -> Value {
+        // 路径不随句柄保存，这里返回数量语义的字符串列表由 extHandles 大小占位，
+        // 主要给调试用；真实路径见各模块 __path__。
+        auto* lst = new ListObj();
+        for (size_t i = 0; i < v.extHandles.size(); ++i)
+            lst->items.push_back(Value(new StrObj(strfmt("#", (int64_t)i))));
+        return Value(lst);
+    });
+
+    return m;
 }
 
 // build/pack 时写入临时目录的 abi.h / abi2.h 文本（单一数据源：src/abi.h、src/abi2.h）。

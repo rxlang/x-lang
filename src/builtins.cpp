@@ -780,10 +780,13 @@ static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->setG
 ModuleObj* createExtendedModule(VM& vm, const std::string& name);
 // SQL 与注册表（sqlmod.cpp）：sqlite 包装 + 类 Windows 注册表 API
 ModuleObj* createSqlRegistryModule(VM& vm, const std::string& name);
+// 轻量动态链接（ext_api.cpp）：ffi.load 运行时 dlopen ABI2 .so
+ModuleObj* createFfiModule(VM& vm);
 
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (ModuleObj* ext = createExtendedModule(vm, name)) return ext;
     if (ModuleObj* sq = createSqlRegistryModule(vm, name)) return sq;
+    if (name == "ffi") return createFfiModule(vm);
     if (name == "sys") {
         auto* m = new ModuleObj("sys");
         auto* argv = new ListObj();
