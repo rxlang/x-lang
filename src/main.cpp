@@ -920,6 +920,44 @@ static int cmdPack(int argc, char** argv) {
         }
     }
 
+    // 4) 随包数据文件：包目录下 assets/ 递归收集为 kind=4（安装端原样落地，保留子目录）。
+    //    供原生包携带运行时依赖（如 @rxlang/tcc 的 libtcc.so 与 tccdata/）。
+    {
+        std::string assetsDir = dir + "/assets";
+        struct stat st{};
+        if (::stat(assetsDir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            // 简单的递归收集（深度优先）；用 lambda 自引用
+            std::function<void(const std::string&, const std::string&)> walk =
+                [&](const std::string& diskDir, const std::string& relPrefix) {
+                    DIR* d = opendir(diskDir.c_str());
+                    if (!d) return;
+                    while (struct dirent* e = readdir(d)) {
+                        std::string fn = e->d_name;
+                        if (fn == "." || fn == "..") continue;
+                        std::string disk = diskDir + "/" + fn;
+                        std::string rel = relPrefix.empty() ? fn : relPrefix + "/" + fn;
+                        struct stat s2{};
+                        if (::stat(disk.c_str(), &s2) != 0) continue;
+                        if (S_ISDIR(s2.st_mode)) {
+                            walk(disk, rel);
+                        } else if (S_ISREG(s2.st_mode)) {
+                            std::vector<uint8_t> b;
+                            if (pkgReadFile(disk, b)) {
+                                XeFile f;
+                                f.path = "assets/" + rel;
+                                f.kind = 4;
+                                f.data = std::move(b);
+                                pkg.files.push_back(std::move(f));
+                                printf("  assets/%s\n", rel.c_str());
+                            }
+                        }
+                    }
+                    closedir(d);
+                };
+            walk(assetsDir, "");
+        }
+    }
+
     auto blob = xeWrite(pkg);
     if (outPath.empty()) {
         outPath = m.name + ".xe";
