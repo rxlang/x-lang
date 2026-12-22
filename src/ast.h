@@ -29,6 +29,7 @@ const char* cmpOpName(int64_t op);
 class AST {
 public:
     int line = 0, col = 0;
+    int endLine = 0, endCol = 0;   // 节点覆盖范围的结束位置（1-based 码点列；由 parser 回填）
     virtual ~AST() = default;
 
     virtual const char* clsName() const = 0;            // 类名（如 "FunctionDef"）
@@ -57,7 +58,7 @@ public:
     X(IfExp) \
     X(List) X(Tuple) X(Set) X(Dict) X(ObjectLit) X(Yield) X(arguments) X(arg) \
     X(Alias) X(MatchValue) X(MatchSingleton) X(MatchSequence) X(MatchMapping) \
-    X(MatchAs) X(MatchOr) X(MatchClass) \
+    X(MatchAs) X(MatchOr) X(MatchClass) X(Coalesce) \
     X(TypeAlias) X(TypeAssert) X(TypeNonNull) X(TypeQuery) X(Await) X(Go) \
     X(Defer) X(Select) X(SelectCase) X(ChanType) X(Switch) X(SwitchCase) \
     X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(GenExpr) X(Comprehension) \
@@ -98,6 +99,7 @@ public:
     LAX_VISIT_DEFAULT(Alias) LAX_VISIT_DEFAULT(MatchValue) LAX_VISIT_DEFAULT(MatchSingleton)
     LAX_VISIT_DEFAULT(MatchSequence) LAX_VISIT_DEFAULT(MatchMapping)
     LAX_VISIT_DEFAULT(MatchAs) LAX_VISIT_DEFAULT(MatchOr) LAX_VISIT_DEFAULT(MatchClass)
+    LAX_VISIT_DEFAULT(Coalesce)
     LAX_VISIT_DEFAULT(TypeAlias) LAX_VISIT_DEFAULT(TypeAssert) LAX_VISIT_DEFAULT(TypeNonNull)
     LAX_VISIT_DEFAULT(TypeQuery) LAX_VISIT_DEFAULT(Await) LAX_VISIT_DEFAULT(Go)
     LAX_VISIT_DEFAULT(Defer) LAX_VISIT_DEFAULT(Select) LAX_VISIT_DEFAULT(SelectCase)
@@ -404,36 +406,42 @@ public:
     AST* target = nullptr;
     AST* iter = nullptr;
     std::vector<AST*> body;
+    std::vector<AST*> orelse;   // 循环正常结束（未 break）时执行
     const char* clsName() const override { return "For"; }
     LAX_ACCEPT(For)
-    std::vector<std::string> fields() const override { return {"target", "iter", "body"}; }
-    std::vector<std::string> fieldTypes() const override { return {"expr", "expr", "stmt*"}; }
+    std::vector<std::string> fields() const override { return {"target", "iter", "body", "orelse"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "expr", "stmt*", "stmt*"}; }
     std::vector<AST*> children() const override {
         std::vector<AST*> c{target, iter};
         c.insert(c.end(), body.begin(), body.end());
+        c.insert(c.end(), orelse.begin(), orelse.end());
         return c;
     }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("target", target) LAX_GETFIELD("iter", iter)
-    LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_GETFIELD("body", body) LAX_GETFIELD("orelse", orelse) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("target", target) LAX_SETFIELD("iter", iter)
-    LAX_SETFIELD("body", body) LAX_SETFIELD_END
+    LAX_SETFIELD("body", body) LAX_SETFIELD("orelse", orelse) LAX_SETFIELD_END
 };
 
 class While : public AST {
 public:
     AST* test = nullptr;
     std::vector<AST*> body;
+    std::vector<AST*> orelse;   // 循环正常结束（未 break）时执行
     const char* clsName() const override { return "While"; }
     LAX_ACCEPT(While)
-    std::vector<std::string> fields() const override { return {"test", "body"}; }
-    std::vector<std::string> fieldTypes() const override { return {"expr", "stmt*"}; }
+    std::vector<std::string> fields() const override { return {"test", "body", "orelse"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "stmt*", "stmt*"}; }
     std::vector<AST*> children() const override {
         std::vector<AST*> c{test};
         c.insert(c.end(), body.begin(), body.end());
+        c.insert(c.end(), orelse.begin(), orelse.end());
         return c;
     }
-    LAX_GETFIELD_BEGIN LAX_GETFIELD("test", test) LAX_GETFIELD("body", body) LAX_GETFIELD_END
-    LAX_SETFIELD_BEGIN LAX_SETFIELD("test", test) LAX_SETFIELD("body", body) LAX_SETFIELD_END
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("test", test) LAX_GETFIELD("body", body)
+    LAX_GETFIELD("orelse", orelse) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("test", test) LAX_SETFIELD("body", body)
+    LAX_SETFIELD("orelse", orelse) LAX_SETFIELD_END
 };
 
 class If : public AST {
@@ -831,6 +839,7 @@ public:
     std::vector<std::string> kw_names;   // 关键字参数名
     std::vector<AST*> kw_values;         // 关键字参数值
     bool expandLast = false;             // 最后一个位置参数是 *展开
+    bool optional = false;               // 可选链调用 f?(...)（空值短路）
     const char* clsName() const override { return "Call"; }
     LAX_ACCEPT(Call)
     std::vector<std::string> fields() const override { return {"func", "args", "kw_names", "kw_values"}; }
@@ -853,6 +862,7 @@ class Attribute : public AST {
 public:
     AST* value = nullptr;
     std::string attr;
+    bool optional = false;   // 可选链访问 a?.b（a 为 None 时短路为 None）
     const char* clsName() const override { return "Attribute"; }
     LAX_ACCEPT(Attribute)
     std::vector<std::string> fields() const override { return {"value", "attr"}; }
@@ -866,6 +876,7 @@ class Subscript : public AST {
 public:
     AST* value = nullptr;
     AST* index = nullptr;
+    bool optional = false;   // 可选链下标 a?[i] / a?.[i]
     const char* clsName() const override { return "Subscript"; }
     LAX_ACCEPT(Subscript)
     std::vector<std::string> fields() const override { return {"value", "index"}; }
@@ -873,6 +884,20 @@ public:
     std::vector<AST*> children() const override { return {value, index}; }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("value", value) LAX_GETFIELD("index", index) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("value", value) LAX_SETFIELD("index", index) LAX_SETFIELD_END
+};
+
+// 空值合并 a ?? b（仅当左值为 None 时取右值；短路求值）
+class Coalesce : public AST {
+public:
+    AST* left = nullptr;
+    AST* right = nullptr;
+    const char* clsName() const override { return "Coalesce"; }
+    LAX_ACCEPT(Coalesce)
+    std::vector<std::string> fields() const override { return {"left", "right"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "expr"}; }
+    std::vector<AST*> children() const override { return {left, right}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("left", left) LAX_GETFIELD("right", right) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("left", left) LAX_SETFIELD("right", right) LAX_SETFIELD_END
 };
 
 class Slice : public AST {
@@ -929,6 +954,7 @@ LAX_SEQ_EXPR(Set, elts, "expr*")
 
 class Dict : public AST {
 public:
+    // keys[i] 为 nullptr 表示该条目是 ** 展开（values[i] 为被展开的映射）。
     std::vector<AST*> keys;
     std::vector<AST*> values;
     const char* clsName() const override { return "Dict"; }
@@ -936,8 +962,9 @@ public:
     std::vector<std::string> fields() const override { return {"keys", "values"}; }
     std::vector<std::string> fieldTypes() const override { return {"expr*", "expr*"}; }
     std::vector<AST*> children() const override {
-        std::vector<AST*> c = keys;
-        c.insert(c.end(), values.begin(), values.end());
+        std::vector<AST*> c;
+        for (auto* k : keys) if (k) c.push_back(k);
+        for (auto* v : values) if (v) c.push_back(v);
         return c;
     }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("keys", keys) LAX_GETFIELD("values", values) LAX_GETFIELD_END
@@ -1011,17 +1038,20 @@ class MatchMapping : public AST {
 public:
     std::vector<AST*> keys;      // Constant* (字符串键)
     std::vector<AST*> patterns;
+    std::string rest;            // **rest 剩余绑定名（空表示未声明）
     const char* clsName() const override { return "MatchMapping"; }
     LAX_ACCEPT(MatchMapping)
-    std::vector<std::string> fields() const override { return {"keys", "patterns"}; }
-    std::vector<std::string> fieldTypes() const override { return {"expr*", "pattern*"}; }
+    std::vector<std::string> fields() const override { return {"keys", "patterns", "rest"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr*", "pattern*", "identifier?"}; }
     std::vector<AST*> children() const override {
         std::vector<AST*> c = keys;
         c.insert(c.end(), patterns.begin(), patterns.end());
         return c;
     }
-    LAX_GETFIELD_BEGIN LAX_GETFIELD("keys", keys) LAX_GETFIELD("patterns", patterns) LAX_GETFIELD_END
-    LAX_SETFIELD_BEGIN LAX_SETFIELD("keys", keys) LAX_SETFIELD("patterns", patterns) LAX_SETFIELD_END
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("keys", keys) LAX_GETFIELD("patterns", patterns)
+    LAX_GETFIELD("rest", rest) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("keys", keys) LAX_SETFIELD("patterns", patterns)
+    LAX_SETFIELD("rest", rest) LAX_SETFIELD_END
 };
 
 class MatchClass : public AST {
@@ -1632,6 +1662,7 @@ LAX_VISIT_IMPL(Yield) LAX_VISIT_IMPL(arguments) LAX_VISIT_IMPL(arg)
 LAX_VISIT_IMPL(Alias) LAX_VISIT_IMPL(MatchValue) LAX_VISIT_IMPL(MatchSingleton)
 LAX_VISIT_IMPL(MatchSequence) LAX_VISIT_IMPL(MatchMapping)
 LAX_VISIT_IMPL(MatchAs) LAX_VISIT_IMPL(MatchOr) LAX_VISIT_IMPL(MatchClass)
+LAX_VISIT_IMPL(Coalesce)
 LAX_VISIT_IMPL(TypeAlias) LAX_VISIT_IMPL(TypeAssert) LAX_VISIT_IMPL(TypeNonNull)
 LAX_VISIT_IMPL(TypeQuery) LAX_VISIT_IMPL(Await) LAX_VISIT_IMPL(Go)
 LAX_VISIT_IMPL(Defer) LAX_VISIT_IMPL(Select) LAX_VISIT_IMPL(SelectCase)

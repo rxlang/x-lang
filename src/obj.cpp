@@ -1411,38 +1411,63 @@ const std::unordered_map<std::string, NativeMethod>& strMethods() {
             }
             return Value(makeStr(r));
         }},
+        /// find / rfind / index 统一码点口径（与 len / 切片 / 正则 match 对齐）：
+        /// 参数 start/end 按码点解释，返回值也是码点下标。内部搜索仍按字节做，
+        /// 边界处用 utf8ByteOffset / utf8CharIndex 换算。
         {"find", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
             std::string sub = strValue(a.get("sub", 0, Value()));
             int64_t b, e;
-            sliceRange(a, (int64_t)str.size(), b, e);
+            sliceRange(a, (int64_t)utf8CharCount(str), b, e);
             if (b > e) return Value((int64_t)-1);
-            size_t p = str.find(sub, (size_t)b);
-            if (p == std::string::npos) return Value((int64_t)-1);
-            if ((int64_t)p + (int64_t)sub.size() > e) return Value((int64_t)-1);
-            return Value((int64_t)p);
+            size_t bb = utf8ByteOffset(str, b);
+            size_t be = utf8ByteOffset(str, e);
+            if (sub.size() > be - bb) return Value((int64_t)-1);
+            size_t p = str.find(sub, bb);
+            if (p == std::string::npos || p + sub.size() > be) return Value((int64_t)-1);
+            return Value((int64_t)utf8CharIndex(str, p));
         }},
         {"rfind", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
             std::string sub = strValue(a.get("sub", 0, Value()));
             int64_t b, e;
-            sliceRange(a, (int64_t)str.size(), b, e);
+            sliceRange(a, (int64_t)utf8CharCount(str), b, e);
             if (b > e) return Value((int64_t)-1);
-            // 搜索窗口必须以 end-1 为起点，否则会命中窗口之外的下标
-            size_t p = str.rfind(sub, e == 0 ? 0 : (size_t)(e - 1));
-            if (p == std::string::npos || (int64_t)p < b) return Value((int64_t)-1);
-            if ((int64_t)p + (int64_t)sub.size() > e) return Value((int64_t)-1);
-            return Value((int64_t)p);
+            size_t bb = utf8ByteOffset(str, b);
+            size_t be = utf8ByteOffset(str, e);
+            if (sub.size() > be - bb) return Value((int64_t)-1);
+            // 搜索起点不能超过 be - sub.size()，否则会命中窗口右侧之外的子串；
+            // 找到后再确认起始字节不早于 bb。
+            size_t p = str.rfind(sub, be - sub.size());
+            if (p == std::string::npos || p < bb || p + sub.size() > be)
+                return Value((int64_t)-1);
+            return Value((int64_t)utf8CharIndex(str, p));
         }},
         {"index", [](VM& vm, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
             std::string sub = strValue(a.get("sub", 0, Value()));
             int64_t b, e;
-            sliceRange(a, (int64_t)str.size(), b, e);
-            size_t p = b > e ? std::string::npos : str.find(sub, (size_t)b);
-            if (p == std::string::npos || (int64_t)p + (int64_t)sub.size() > e)
+            sliceRange(a, (int64_t)utf8CharCount(str), b, e);
+            size_t bb = utf8ByteOffset(str, b);
+            size_t be = utf8ByteOffset(str, e);
+            size_t p = (b > e || sub.size() > be - bb) ? std::string::npos : str.find(sub, bb);
+            if (p == std::string::npos || p + sub.size() > be)
                 vm.runtimeError("ValueError: substring not found");
-            return Value((int64_t)p);
+            return Value((int64_t)utf8CharIndex(str, p));
+        }},
+        {"byte_len", [](VM&, Value s, CallArgs&) -> Value {
+            return Value((int64_t)s.as<StrObj>()->s.size());
+        }},
+        {"byte_offset", [](VM&, Value s, CallArgs& a) -> Value {
+            // 码点下标 → UTF-8 字节偏移
+            int64_t ci = a.pos.empty() ? 0 : (a.pos[0].isInt() ? a.pos[0].u.i : 0);
+            return Value((int64_t)utf8ByteOffset(s.as<StrObj>()->s, ci));
+        }},
+        {"char_offset", [](VM&, Value s, CallArgs& a) -> Value {
+            // UTF-8 字节偏移 → 码点下标（落在多字节字符中间归到该字符起点）
+            int64_t bi = a.pos.empty() ? 0 : (a.pos[0].isInt() ? a.pos[0].u.i : 0);
+            if (bi < 0) bi = 0;
+            return Value((int64_t)utf8CharIndex(s.as<StrObj>()->s, (size_t)bi));
         }},
         {"count", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
@@ -1997,7 +2022,9 @@ const std::unordered_map<std::string, NativeMethod>& dictMethods() {
                 d->remove(key);
                 return out;
             }
+            // 与 get 同口径：默认值既可走关键字 default=，也可走位置参数 2（pop(k, d)）。
             if (a.has("default")) return a.get("default", 1, Value());
+            if (a.pos.size() >= 2) return a.pos[1];
             vm.runtimeError(strfmt("KeyError: ", reprValue(key)));
         }},
         {"popitem", [](VM& vm, Value self, CallArgs&) -> Value {
@@ -2801,18 +2828,66 @@ const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
             }
             return Value(r);
         }},
+        // 偏移口径：start/end/span 一律返回「码点下标」，与字符串切片、len、
+        // str.find 一致；需要原始 UTF-8 字节偏移时用 byte_start/byte_end/byte_span。
         {"start", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
             int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
             if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
-            return Value((int64_t)m2->spans[g].second.first);
+            if (!m2->spans[g].first) return Value((int64_t)-1);
+            return Value((int64_t)utf8CharIndex(m2->subject, m2->spans[g].second.first));
         }},
         {"end", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
             int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
             if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
+            if (!m2->spans[g].first) return Value((int64_t)-1);
+            auto [pos, len] = m2->spans[g].second;
+            return Value((int64_t)utf8CharIndex(m2->subject, pos + len));
+        }},
+        {"span", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            if (g < 0 || g >= (int)m2->spans.size() || !m2->spans[g].first) {
+                auto* t = new TupleObj();
+                t->items.push_back(Value((int64_t)-1));
+                t->items.push_back(Value((int64_t)-1));
+                return Value(t);
+            }
+            auto [pos, len] = m2->spans[g].second;
+            auto* t = new TupleObj();
+            t->items.push_back(Value((int64_t)utf8CharIndex(m2->subject, pos)));
+            t->items.push_back(Value((int64_t)utf8CharIndex(m2->subject, pos + len)));
+            return Value(t);
+        }},
+        {"byte_start", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
+            if (!m2->spans[g].first) return Value((int64_t)-1);
+            return Value((int64_t)m2->spans[g].second.first);
+        }},
+        {"byte_end", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
+            if (!m2->spans[g].first) return Value((int64_t)-1);
             auto [pos, len] = m2->spans[g].second;
             return Value((int64_t)(pos + len));
+        }},
+        {"byte_span", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            auto* t = new TupleObj();
+            if (g < 0 || g >= (int)m2->spans.size() || !m2->spans[g].first) {
+                t->items.push_back(Value((int64_t)-1));
+                t->items.push_back(Value((int64_t)-1));
+                return Value(t);
+            }
+            auto [pos, len] = m2->spans[g].second;
+            t->items.push_back(Value((int64_t)pos));
+            t->items.push_back(Value((int64_t)(pos + len)));
+            return Value(t);
         }},
     };
     return m;

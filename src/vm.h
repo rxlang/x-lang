@@ -226,9 +226,11 @@ public:
     // std::string 并发 clear/assign —— TSAN 报 basic_string::clear 数据竞争，
     // 实际后果是堆破坏。每线程一份就没有共享写入。
     static thread_local std::string lastBacktrace;
-    // 出错位置（最内层帧的文件 / 行），供顶层打印源码行原文
+    // 出错位置（最内层帧的文件 / 行 / 列 / span 宽度），供顶层打印源码行原文与插入符
     static thread_local std::string lastErrorFile;
     static thread_local int lastErrorLine;
+    static thread_local int lastErrorCol;
+    static thread_local int lastErrorSpan;
 
     // 「当前正在执行的程序」（常量池/名字池/模块表的来源）。
     //

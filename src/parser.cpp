@@ -74,7 +74,34 @@ std::vector<AST*> Parser::parseBlock() {
     return body;
 }
 
+void Parser::finishNode(AST* n) {
+    if (!n) return;
+    // 用最后一个有实义（非换行/缩进/EOF）的 token 估算节点结束位置（1-based 码点列）。
+    size_t i = pos;
+    while (i > 0) {
+        const Token& t = toks[i - 1];
+        if (t.type == TokType::NEWLINE || t.type == TokType::INDENT ||
+            t.type == TokType::DEDENT || t.type == TokType::EOF_)
+            { i--; continue; }
+        n->endLine = t.line;
+        int w = t.type == TokType::STRING && !t.text.empty()
+                    ? (int)utf8CharCount(t.text)
+                    : (t.text.empty() ? 1 : (int)utf8CharCount(t.text));
+        n->endCol = t.col + w;
+        if (n->endLine < n->line) { n->endLine = n->line; n->endCol = n->col + 1; }
+        return;
+    }
+    n->endLine = n->line;
+    n->endCol = n->col + 1;
+}
+
 std::vector<AST*> Parser::parseStatement() {
+    auto nodes = parseStatementInner();
+    for (auto* n : nodes) finishNode(n);
+    return nodes;
+}
+
+std::vector<AST*> Parser::parseStatementInner() {
     // 装饰器
     if (checkOp("@")) {
         std::vector<AST*> decorators;
@@ -373,6 +400,7 @@ AST* Parser::parseWhile() {
     pos++;
     n->test = parseTest();
     n->body = parseBlock();
+    if (checkName("else")) { pos++; n->orelse = parseBlock(); }
     return n;
 }
 
@@ -386,6 +414,7 @@ AST* Parser::parseFor() {
     pos++;
     n->iter = parseTest();
     n->body = parseBlock();
+    if (checkName("else")) { pos++; n->orelse = parseBlock(); }
     return n;
 }
 
@@ -562,6 +591,13 @@ AST* Parser::parseImport() {
         if (checkOp("(")) { paren = true; pos++; }
         while (true) {
             Alias* a = make<Alias>();
+            if (checkOp("*")) {
+                // from m import *：导入模块的公开名字（遵循 __all__）
+                pos++;
+                a->name = "*";
+                n->names.push_back(a);
+                break;
+            }
             a->name = expectName("导入名").text;
             if (matchName("as")) a->asname = expectName().text;
             n->names.push_back(a);
@@ -576,7 +612,9 @@ AST* Parser::parseImport() {
     pos++;   // import
     while (true) {
         Alias* a = make<Alias>();
-        a->name = expectName("模块名").text;
+        // 支持前导点的相对形式：import .m / import ..pkg.m
+        while (matchOp(".")) a->name += ".";
+        a->name += expectName("模块名").text;
         while (matchOp(".")) a->name += "." + expectName().text;
         if (matchName("as")) a->asname = expectName().text;
         n->names.push_back(a);
@@ -676,6 +714,12 @@ AST* Parser::parseClosedPatternInner() {
         pos++;
         MatchMapping* n = make<MatchMapping>();
         while (!checkOp("}")) {
+            if (checkOp("**")) {
+                pos++;
+                n->rest = expectName("剩余绑定名").text;
+                if (checkOp(",")) pos++;
+                break;   // **rest 必须是最后一项
+            }
             if (checkType(TokType::STRING)) {
                 Constant* k = make<Constant>();
                 k->value = cur().strVal;
@@ -763,6 +807,12 @@ AST* Parser::parseExprList() {
 }
 
 AST* Parser::parseTest() {
+    AST* e = parseTestInner();
+    finishNode(e);
+    return e;
+}
+
+AST* Parser::parseTestInner() {
     if (checkName("yield")) return parseYield();
     if (checkName("await")) {
         Await* n = make<Await>();
@@ -772,6 +822,14 @@ AST* Parser::parseTest() {
     }
     if (checkName("lambda")) return parseLambda();
     AST* e = parseOr();
+    // 空值合并 ??（仅左值为 None 时取右值；优先级低于 or，高于 as/条件表达式）
+    while (checkOp("??")) {
+        pos++;
+        Coalesce* co = make<Coalesce>();
+        co->left = e;
+        co->right = parseOr();
+        e = co;
+    }
     // as / satisfies 类型断言链（低优先级）
     while (checkName("as") || checkName("satisfies")) {
         bool sat = checkName("satisfies");
@@ -1083,89 +1141,104 @@ AST* Parser::parsePostfix() {
         expectOp(">");
         e = tn;
     }
-    while (true) {
-        if (checkOp(".")) {
+    // 调用 / 下标解析（与可选链共用，optional=true 表示空值短路）
+    auto parseCall = [&](bool optional) {
+        pos++;   // (
+        Call* n = make<Call>();
+        n->func = e;
+        n->optional = optional;
+        while (!checkOp(")")) {
+            // *展开（必须是最后一个位置参数）
+            if (checkOp("*")) {
+                pos++;
+                n->args.push_back(parseTest());
+                n->expandLast = true;
+                if (!checkOp(",")) break;
+                pos++;
+                continue;
+            }
+            // 关键字参数 name=value
+            if (cur().type == TokType::NAME &&
+                peek().type == TokType::OP && peek().text == "=") {
+                Token name = cur();
+                pos++; pos++;
+                n->kw_names.push_back(name.text);
+                n->kw_values.push_back(parseTest());
+            } else {
+                AST* argVal = parseTest();
+                // 裸生成器表达式：f(x for x in y) —— 必须是唯一实参
+                if (checkName("for")) {
+                    GenExpr* gx = make<GenExpr>();
+                    gx->elt = argVal;
+                    gx->generators = parseComprehensions();
+                    n->args.push_back(gx);
+                    if (checkOp(","))
+                        err("生成器表达式只能是唯一实参，多个参数请加括号：f((x for x in y), z)");
+                    break;
+                }
+                n->args.push_back(argVal);
+            }
+            if (!checkOp(",")) break;
             pos++;
+        }
+        expectOp(")");
+        e = n;
+    };
+    auto parseSubscript = [&](bool optional) {
+        pos++;   // [
+        Subscript* n = make<Subscript>();
+        n->value = e;
+        n->optional = optional;
+        // 切片或索引
+        AST* lower = nullptr;
+        if (!checkOp(":")) lower = parseTest();
+        if (checkOp(":")) {
+            Slice* sl = make<Slice>();
+            sl->lower = lower;
+            pos++;
+            if (!checkOp(":") && !checkOp("]")) sl->upper = parseTest();
+            if (checkOp(":")) {
+                pos++;
+                if (!checkOp("]")) sl->step = parseTest();
+            }
+            expectOp("]");
+            n->index = sl;
+        } else {
+            if (lower && checkOp(",")) {
+                Tuple* t = make<Tuple>();
+                t->elts.push_back(lower);
+                while (matchOp(",")) {
+                    if (checkOp("]")) break;
+                    t->elts.push_back(parseTest());
+                }
+                n->index = t;
+            } else {
+                n->index = lower;
+            }
+            expectOp("]");
+        }
+        e = n;
+    };
+    while (true) {
+        bool optDot = checkOp("?.");
+        bool optBare = !optDot && checkOp("?") && peek().type == TokType::OP &&
+                       (peek().text == "(" || peek().text == "[");
+        if (checkOp(".") || optDot || optBare) {
+            bool opt = optDot || optBare;
+            pos++;   // 吃掉 . / ?. / ?
+            if (opt && checkOp("(")) { parseCall(true); continue; }
+            if (opt && checkOp("[")) { parseSubscript(true); continue; }
             // 属性名允许关键字（如 re.match、obj.in）
             if (cur().type != TokType::NAME) err("期望属性名");
             Token name = cur();
             pos++;
             Attribute* n = make<Attribute>();
-            n->value = e; n->attr = name.text;
+            n->value = e; n->attr = name.text; n->optional = opt;
             e = n;
         } else if (checkOp("(")) {
-            pos++;
-            Call* n = make<Call>();
-            n->func = e;
-            while (!checkOp(")")) {
-                // *展开（必须是最后一个位置参数）
-                if (checkOp("*")) {
-                    pos++;
-                    n->args.push_back(parseTest());
-                    n->expandLast = true;
-                    if (!checkOp(",")) break;
-                    pos++;
-                    continue;
-                }
-                // 关键字参数 name=value
-                if (cur().type == TokType::NAME &&
-                    peek().type == TokType::OP && peek().text == "=") {
-                    Token name = cur();
-                    pos++; pos++;
-                    n->kw_names.push_back(name.text);
-                    n->kw_values.push_back(parseTest());
-                } else {
-                    AST* argVal = parseTest();
-                    // 裸生成器表达式：f(x for x in y) —— 必须是唯一实参
-                    if (checkName("for")) {
-                        GenExpr* gx = make<GenExpr>();
-                        gx->elt = argVal;
-                        gx->generators = parseComprehensions();
-                        n->args.push_back(gx);
-                        if (checkOp(","))
-                            err("生成器表达式只能是唯一实参，多个参数请加括号：f((x for x in y), z)");
-                        break;
-                    }
-                    n->args.push_back(argVal);
-                }
-                if (!checkOp(",")) break;
-                pos++;
-            }
-            expectOp(")");
-            e = n;
+            parseCall(false);
         } else if (checkOp("[")) {
-            pos++;
-            Subscript* n = make<Subscript>();
-            n->value = e;
-            // 切片或索引
-            AST* lower = nullptr;
-            if (!checkOp(":")) lower = parseTest();
-            if (checkOp(":")) {
-                Slice* sl = make<Slice>();
-                sl->lower = lower;
-                pos++;
-                if (!checkOp(":") && !checkOp("]")) sl->upper = parseTest();
-                if (checkOp(":")) {
-                    pos++;
-                    if (!checkOp("]")) sl->step = parseTest();
-                }
-                expectOp("]");
-                n->index = sl;
-            } else {
-                if (lower && checkOp(",")) {
-                    Tuple* t = make<Tuple>();
-                    t->elts.push_back(lower);
-                    while (matchOp(",")) {
-                        if (checkOp("]")) break;
-                        t->elts.push_back(parseTest());
-                    }
-                    n->index = t;
-                } else {
-                    n->index = lower;
-                }
-                expectOp("]");
-            }
-            e = n;
+            parseSubscript(false);
         } else if (checkOp("!")) {
             // 非空断言 x!
             pos++;
@@ -1239,11 +1312,11 @@ AST* Parser::parseAtom() {
         return n;
     }
     if (t.type == TokType::STRING) {
-        pos++;
-        if (t.fstring) return parseFString(t);
+        if (t.fstring) { pos++; return parseFString(t); }
         // 反引号模板（含 ${}）→ 模板字面量类型
         if (t.strVal.find("${") != std::string::npos) {
             TypeTemplate* tt = make<TypeTemplate>();
+            pos++;
             const std::string& s = t.strVal;
             std::string buf;
             for (size_t i = 0; i < s.size(); i++) {
@@ -1268,6 +1341,7 @@ AST* Parser::parseAtom() {
         }
         Constant* n = make<Constant>();
         n->value = t.strVal;
+        pos++;
         return n;
     }
     // 关键字常量（含 Go 风格 true/false/null 别名）
@@ -1374,6 +1448,26 @@ AST* Parser::parseAtom() {
     if (checkOp("{")) {
         pos++;
         if (checkOp("}")) { pos++; Dict* n = make<Dict>(); return n; }
+        // 首项即 ** 展开：{**d, ...}
+        if (checkOp("**")) {
+            Dict* n = make<Dict>();
+            while (true) {
+                if (checkOp("**")) {
+                    pos++;
+                    n->keys.push_back(nullptr);
+                    n->values.push_back(parseTest());
+                } else {
+                    n->keys.push_back(parseTest());
+                    expectOp(":");
+                    n->values.push_back(parseTest());
+                }
+                if (!checkOp(",")) break;
+                pos++;
+                if (checkOp("}")) break;
+            }
+            expectOp("}");
+            return n;
+        }
         AST* first = parseTest();
         if (checkOp(":")) {
             pos++;
@@ -1392,6 +1486,12 @@ AST* Parser::parseAtom() {
             while (checkOp(",")) {
                 pos++;
                 if (checkOp("}")) break;
+                if (checkOp("**")) {
+                    pos++;
+                    n->keys.push_back(nullptr);
+                    n->values.push_back(parseTest());
+                    continue;
+                }
                 n->keys.push_back(parseTest());
                 expectOp(":");
                 n->values.push_back(parseTest());

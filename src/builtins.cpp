@@ -120,6 +120,75 @@ void registerBuiltins(VM& vm) {
     });
 
     vm.registerBuiltin("type", [](VM& vm2, CallArgs& a) -> Value {
+        // 三参形式 type(name, bases, namespace)：运行时动态建类
+        // （动态代理 / 元编程地基；原实现只看第一个位置参数，多传的静默丢弃）
+        bool hasKw = a.has("bases") || a.has("dict") || a.has("namespace");
+        if (a.pos.size() == 3 || (hasKw && a.pos.size() <= 2)) {
+            Value nameV = a.get("name", 0, Value());
+            Value basesV = a.get("bases", 1, Value());
+            Value nsV = a.get("namespace", 2, a.get("dict", 2, Value()));
+            if (!nameV.isObj() || nameV.u.obj->type != ObjType::Str)
+                vm2.runtimeError("TypeError: type() 的类名必须是字符串");
+            if (!nsV.isObj() || nsV.u.obj->type != ObjType::Dict)
+                vm2.runtimeError("TypeError: type() 的命名空间参数必须是字典");
+            std::vector<Value> baseList;
+            if (basesV.isObj() && basesV.u.obj->type == ObjType::Tuple)
+                baseList = basesV.as<TupleObj>()->items;
+            else if (basesV.isObj() && basesV.u.obj->type == ObjType::List)
+                baseList = basesV.as<ListObj>()->items;
+            else
+                vm2.runtimeError("TypeError: type() 的基类参数必须是类元组");
+            // 先校验基类，全部合法再动手建类（避免半构造泄漏）
+            for (auto& b : baseList) {
+                bool ok = (b.isObj() && b.u.obj->type == ObjType::Class) ||
+                          (b.isObj() && b.u.obj->type == ObjType::Func &&
+                           b.as<FuncObj>()->name == "object");
+                if (!ok)
+                    vm2.runtimeError("TypeError: type() 的基类必须是类（或 object）");
+            }
+            auto* cls = new ClassObj();
+            cls->name = nameV.as<StrObj>()->s;
+            for (auto& b : baseList) {
+                if (b.isObj() && b.u.obj->type == ObjType::Class) {
+                    auto* bc = b.as<ClassObj>();
+                    cls->addBase(bc);
+                    if (bc->isInterface) cls->interfaces.push_back(bc->name);
+                    if (bc->isException) cls->isException = true;
+                }
+            }
+            auto* ns = nsV.as<DictObj>();
+            for (auto& e : ns->entries) {
+                if (!e.first.isObj() || e.first.u.obj->type != ObjType::Str) continue;
+                const std::string& key = e.first.as<StrObj>()->s;
+                if (e.second.isObj() && e.second.u.obj->type == ObjType::Func)
+                    cls->methods[internUid(key)] = e.second;
+                else
+                    cls->attrs[internUid(key)] = e.second;
+            }
+            // 与 class 语句一致：从 __init__ 形参推导 __match_args__
+            {
+                auto it = cls->methods.find(internUid("__init__"));
+                if (it != cls->methods.end() && it->second.isObj() &&
+                    it->second.u.obj->type == ObjType::Func) {
+                    auto* fo = it->second.as<FuncObj>();
+                    const IRFunc* irf = fo->fn;
+                    if (irf && vm2.prog) {
+                        auto* tup = new TupleObj();
+                        for (uint16_t pi = 1; pi < irf->n_params; pi++) {
+                            if (pi < irf->local_names.size() &&
+                                irf->local_names[pi] != UINT32_MAX &&
+                                irf->local_names[pi] < vm2.prog->names.size())
+                                tup->items.push_back(
+                                    Value(makeStr(vm2.prog->names[irf->local_names[pi]])));
+                        }
+                        cls->attrs[internUid("__match_args__")] = Value(tup);
+                    }
+                }
+            }
+            return Value(cls);
+        }
+        if (a.pos.size() > 1 || (!a.kw.empty() && !a.has("obj")))
+            vm2.runtimeError("TypeError: type() 需要 1 或 3 个参数");
         Value v = argAt(a, 0, "obj");
         if (v.isInt()) return builtinTypeClass(ObjType::Int);
         if (v.isFloat()) return builtinTypeClass(ObjType::Float);
@@ -148,6 +217,41 @@ void registerBuiltins(VM& vm) {
             return builtinTypeClass(v.u.obj->type);
         }
         return Value();
+    });
+
+    // 内部辅助：{**d} 展开合并（target 已建好，把 src 的键值对拷进 target）
+    vm.registerBuiltin("__dict_merge__", [](VM& vm2, CallArgs& a) -> Value {
+        Value target = argAt(a, 0, "target");
+        Value src = argAt(a, 1, "src");
+        if (!target.isObj() || target.u.obj->type != ObjType::Dict)
+            vm2.runtimeError("内部错误：__dict_merge__ 目标不是字典");
+        if (!src.isObj() || src.u.obj->type != ObjType::Dict)
+            vm2.runtimeError(strfmt("TypeError: ** 展开需要字典，得到 ", typeNameOf(src)));
+        auto* dst = target.as<DictObj>();
+        for (auto& e : src.as<DictObj>()->entries) dst->set(e.first, e.second);
+        return target;
+    });
+
+    // 内部辅助：match 模式 {**rest} —— 返回去掉已匹配键后的剩余字典
+    vm.registerBuiltin("__match_rest__", [](VM&, CallArgs& a) -> Value {
+        Value subj = argAt(a, 0, "subject");
+        Value keys = argAt(a, 1, "keys");
+        auto* out = new DictObj();
+        if (!subj.isObj() || subj.u.obj->type != ObjType::Dict) return Value(out);
+        std::vector<std::string> skip;
+        if (keys.isObj() && keys.u.obj->type == ObjType::Tuple) {
+            for (auto& k : keys.as<TupleObj>()->items)
+                if (k.isObj() && k.u.obj->type == ObjType::Str) skip.push_back(k.as<StrObj>()->s);
+        }
+        for (auto& e : subj.as<DictObj>()->entries) {
+            bool matched = false;
+            if (e.first.isObj() && e.first.u.obj->type == ObjType::Str) {
+                const std::string& ks = e.first.as<StrObj>()->s;
+                for (auto& s : skip) if (s == ks) { matched = true; break; }
+            }
+            if (!matched) out->set(e.first, e.second);
+        }
+        return Value(out);
     });
 
     vm.registerBuiltin("isinstance", [](VM& vm2, CallArgs& a) -> Value {
@@ -241,9 +345,18 @@ void registerBuiltins(VM& vm) {
     vm.registerBuiltin("issubclass", [](VM& vm, CallArgs& a) -> Value {
         Value c = argAt(a, 0, "class");
         Value t = argAt(a, 1, "class");
+        // 宽松不静默：第一个参数必须是类（元组形式下也先校验）
+        if (!c.isObj() || c.u.obj->type != ObjType::Class)
+            vm.runtimeError("TypeError: issubclass() 的第一个参数必须是类");
         // 元组形式 issubclass(C, (A, B))，与 isinstance(x, (A, B)) 对称
         if (t.isObj() && t.u.obj->type == ObjType::Tuple) {
             for (auto& e : t.as<TupleObj>()->items) {
+                // 元组元素也必须是类（或 object 根类）
+                bool elemOk = (e.isObj() && e.u.obj->type == ObjType::Class) ||
+                              (e.isObj() && e.u.obj->type == ObjType::Func &&
+                               e.as<FuncObj>()->name == "object");
+                if (!elemOk)
+                    vm.runtimeError("TypeError: issubclass() 的第二个参数必须是类或类的元组");
                 CallArgs ca;
                 ca.pos.push_back(c);
                 ca.pos.push_back(e);
@@ -253,11 +366,11 @@ void registerBuiltins(VM& vm) {
             }
             return Value(false);
         }
-        if (!c.isObj() || c.u.obj->type != ObjType::Class) return Value(false);
         // object 作为根类：issubclass(任意类, object) 成立（含内建类型与装箱类）
         if (t.isObj() && t.u.obj->type == ObjType::Func &&
             t.as<FuncObj>()->name == "object") return Value(true);
-        if (!t.isObj() || t.u.obj->type != ObjType::Class) return Value(false);
+        if (!t.isObj() || t.u.obj->type != ObjType::Class)
+            vm.runtimeError("TypeError: issubclass() 的第二个参数必须是类或类的元组");
         auto* cls = c.as<ClassObj>();
         auto* target = t.as<ClassObj>();
         if (target->isBuiltin) {

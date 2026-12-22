@@ -67,6 +67,8 @@ private:
     // ---- 语句 ----
     std::vector<ast::AST*> parseStmtList(bool allowDedentEnd = false);
     std::vector<ast::AST*> parseStatement();
+    std::vector<ast::AST*> parseStatementInner();
+    void finishNode(ast::AST* n);
     ast::AST* parseSimpleStmt();
     std::vector<ast::AST*> parseBlock();
     ast::AST* parseIf();
@@ -89,6 +91,7 @@ private:
     // ---- 表达式 ----
     ast::AST* parseExprList();          // 表达式或元组（逗号分隔）
     ast::AST* parseTest();              // 赋值右侧 / 条件表达式（lambda 优先级最低）
+    ast::AST* parseTestInner();
     ast::AST* parseOr();
     ast::AST* parseAnd();
     ast::AST* parseNot();

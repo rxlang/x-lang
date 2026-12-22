@@ -266,6 +266,8 @@ Token Lexer::readOperator() {
     };
 
     if (startsWith("<-")) take("<-");
+    else if (startsWith("??")) take("??");
+    else if (startsWith("?.")) take("?.");
     else if (startsWith(":=")) take(":=");
     else if (startsWith("//=")) take("//=");
     else if (startsWith("**=")) take("**=");

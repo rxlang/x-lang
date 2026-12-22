@@ -30,7 +30,7 @@ int runExtCommand(VM& vm, const std::string& soPath, int argc, const char** argv
 }
 
 static void printSourceLine(const std::string& filename, int targetLine, int targetCol,
-                            bool caret);
+                            bool caret, int span = 1);
 // 运行时错误输出：消息 + 出错那一行源码 + 回溯（顺序固定，方便对照）
 static void printRuntimeError(VM& vm, const char* kind, const std::string& msg);
 
@@ -197,7 +197,7 @@ static bool loadEmbeddedIR(const std::string& selfPath, std::vector<uint8_t>& ou
 
 // 编译错误定位：把出错那一行原文和脱字符打印出来。
 static void printSourceLine(const std::string& filename, int targetLine, int targetCol,
-                            bool caret) {
+                            bool caret, int span) {
     if (filename.empty() || targetLine <= 0) return;
     std::ifstream f(filename);
     if (!f) return;
@@ -232,8 +232,23 @@ static void printSourceLine(const std::string& filename, int targetLine, int tar
         std::string sp;
         for (int i = 0; i < caretCol - 1 && i < (int)line.size(); i++)
             sp += (line[i] == '\t' ? '\t' : ' ');
-        fprintf(stderr, "  %s | %s%s^%s\n", pad.c_str(), sp.c_str(),
-                col(stderr, cli_style::RED), col(stderr, cli_style::RESET));
+        // 按 span 宽度画下划线：单字符时与旧版逐字节一致（只有一个 ^）
+        std::string mark = "^";
+        int width = span > 1 ? span : 1;
+        // 不超出该行剩余显示宽度（按码点估算即可）
+        int remain = 0;
+        {
+            size_t bi = 0;
+            while (bi < line.size()) {
+                size_t nj = lax::utf8Next(line, bi);
+                if ((int)lax::utf8CharIndex(line, bi) + 1 >= caretCol) remain++;
+                bi = nj;
+            }
+        }
+        if (width > remain) width = remain;
+        for (int i = 1; i < width; i++) mark += "~";
+        fprintf(stderr, "  %s | %s%s%s%s\n", pad.c_str(), sp.c_str(),
+                col(stderr, cli_style::RED), mark.c_str(), col(stderr, cli_style::RESET));
     }
 }
 
@@ -245,7 +260,8 @@ static void printRuntimeError(VM& vm, const char* kind, const std::string& msg) 
     std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
     fprintf(stderr, "%s%s%s: %s\n",
             col(stderr, cli_style::RED), kind, col(stderr, cli_style::RESET), msg.c_str());
-    printSourceLine(vm.lastErrorFile, vm.lastErrorLine, 0, false);
+    printSourceLine(vm.lastErrorFile, vm.lastErrorLine, vm.lastErrorCol,
+                    vm.lastErrorCol > 0, vm.lastErrorSpan);
     if (!bt.empty()) fprintf(stderr, "%s回溯 (最近调用在上):%s\n%s",
             col(stderr, cli_style::DIM), col(stderr, cli_style::RESET), bt.c_str());
 }

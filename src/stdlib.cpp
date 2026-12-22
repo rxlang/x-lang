@@ -95,10 +95,12 @@ static ModuleObj* modBinascii(VM&);
 static ModuleObj* modHashlib(VM&);
 static ModuleObj* modUuid(VM&);
 static ModuleObj* modUrllib(VM&);
+static ModuleObj* modUrllibParse(VM&);
 static ModuleObj* modMath(VM&);
 static ModuleObj* modRandom(VM&);
 static ModuleObj* modTime(VM&);
 static ModuleObj* modOs(VM&);
+static ModuleObj* modOsPath(VM&);
 static ModuleObj* modStruct(VM&);
 static ModuleObj* modCsv(VM&);
 static ModuleObj* modPathlib(VM&);
@@ -416,15 +418,11 @@ static std::string pctDecode(const std::string& in, bool plusAsSpace) {
     return out;
 }
 
-static ModuleObj* modUrllib(VM& vm) {
-    // import urllib.parse 绑定名为 "urllib"，模块需暴露 .parse 子模块属性
-    auto* m = new ModuleObj("urllib");
+static ModuleObj* modUrllibParse(VM& vm) {
+    // 子模块 urllib.parse（父包 urllib 由 modUrllib 组装）
     auto* sub = new ModuleObj("urllib.parse");
-    auto regBoth = [&](const char* n, NativeFunction f) {
-        vm.registerBuiltinInModule(sub, n, f);
-        vm.registerBuiltinInModule(m, n, f);  // 也支持 from urllib import quote
-    };
-    regBoth("quote", [](VM&, CallArgs& a) -> Value {
+    auto reg = [&](const char* n, NativeFunction f) { vm.registerBuiltinInModule(sub, n, f); };
+    reg("quote", [](VM&, CallArgs& a) -> Value {
         // Python 语义：quote 用 %20 编码空格；urlEncode 产生的是 + （表单编码）
         std::string enc = xhash::detail::urlEncode(strValue(arg(a, 0, "s")));
         std::string out;
@@ -433,14 +431,14 @@ static ModuleObj* modUrllib(VM& vm) {
             else out += c;
         }
         return Value(new StrObj(out)); });
-    regBoth("quote_plus", [](VM&, CallArgs& a) -> Value {
+    reg("quote_plus", [](VM&, CallArgs& a) -> Value {
         return Value(new StrObj(xhash::detail::urlEncode(strValue(arg(a, 0, "s"))))); });
-    regBoth("unquote_plus", [](VM&, CallArgs& a) -> Value {
+    reg("unquote_plus", [](VM&, CallArgs& a) -> Value {
         return Value(new StrObj(pctDecode(strValue(arg(a, 0, "s")), true))); });
-    regBoth("unquote", [](VM&, CallArgs& a) -> Value {
+    reg("unquote", [](VM&, CallArgs& a) -> Value {
         // Python 语义：unquote 不把 '+' 当空格（那是 unquote_plus）
         return Value(new StrObj(pctDecode(strValue(arg(a, 0, "s")), false))); });
-    regBoth("urlencode", [](VM&, CallArgs& a) -> Value {
+    reg("urlencode", [](VM&, CallArgs& a) -> Value {
         Value d = arg(a, 0, "d");
         std::string out;
         if (d.isObj() && d.u.obj->type == ObjType::Dict) {
@@ -452,6 +450,17 @@ static ModuleObj* modUrllib(VM& vm) {
         }
         return Value(new StrObj(out));
     });
+    return sub;
+}
+
+static ModuleObj* modUrllib(VM& vm) {
+    // 父包 urllib：暴露 .parse 子模块；同时把函数平铺到顶层（from urllib import quote）
+    auto* m = new ModuleObj("urllib");
+    ModuleObj* sub = vm.builtinModule("urllib.parse");
+    for (auto* n : {"quote", "quote_plus", "unquote_plus", "unquote", "urlencode"}) {
+        Value f;
+        if (sub->getGlobal(n, f)) setMod(m, n, f);
+    }
     setMod(m, "parse", Value(sub));
     return m;
 }
@@ -465,11 +474,13 @@ ModuleObj* createExtendedModule(VM& vm, const std::string& name) {
     if (name == "binascii") return modBinascii(vm);
     if (name == "hashlib") return modHashlib(vm);
     if (name == "uuid") return modUuid(vm);
-    if (name == "urllib.parse") return modUrllib(vm);
+    if (name == "urllib.parse") return modUrllibParse(vm);
+    if (name == "urllib") return modUrllib(vm);
     if (name == "math") return modMath(vm);
     if (name == "random") return modRandom(vm);
     if (name == "time") return modTime(vm);
     if (name == "os") return modOs(vm);
+    if (name == "os.path") return modOsPath(vm);
     if (name == "struct") return modStruct(vm);
     if (name == "csv") return modCsv(vm);
     if (name == "pathlib") return modPathlib(vm);
@@ -848,6 +859,127 @@ static ModuleObj* modTime(VM& vm) {
 // ===========================================================================
 // os —— 文件系统与进程
 // ===========================================================================
+// ===========================================================================
+// os.path —— 路径命名空间（os.path.join / basename / dirname / ...）
+// 与 os 的扁平别名（os.path_join 等）共享同一批实现，避免两种口径漂移。
+// ===========================================================================
+static std::string osNormPathStr(const std::string& p) {
+    bool abs = !p.empty() && p[0] == '/';
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < p.size()) {
+        while (i < p.size() && p[i] == '/') i++;
+        size_t j = i;
+        while (j < p.size() && p[j] != '/') j++;
+        std::string seg = p.substr(i, j - i);
+        i = j;
+        if (seg.empty() || seg == ".") continue;
+        if (seg == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else if (!abs) parts.push_back("..");
+        } else parts.push_back(seg);
+    }
+    std::string out = abs ? "/" : "";
+    for (size_t k = 0; k < parts.size(); k++) {
+        if (k) out += "/";
+        out += parts[k];
+    }
+    if (out.empty()) out = ".";
+    return out;
+}
+
+static ModuleObj* modOsPath(VM& vm) {
+    auto* pm = new ModuleObj("os.path");
+    vm.registerBuiltinInModule(pm, "join", [](VM&, CallArgs& a) -> Value {
+        // 绝对路径段会丢弃之前的部分（与 posixpath.join 一致）
+        std::string out;
+        for (size_t i = 0; i < a.pos.size(); i++) {
+            std::string seg = strValue(a.pos[i]);
+            if (!seg.empty() && seg[0] == '/') { out = seg; continue; }
+            if (out.empty()) { out = seg; continue; }
+            if (out.back() != '/') out += "/";
+            out += seg;
+        }
+        return Value(new StrObj(out));
+    });
+    vm.registerBuiltinInModule(pm, "basename", [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        size_t pos = p.find_last_of('/');
+        return Value(new StrObj(pos == std::string::npos ? p : p.substr(pos + 1)));
+    });
+    vm.registerBuiltinInModule(pm, "dirname", [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        size_t pos = p.find_last_of('/');
+        return Value(new StrObj(pos == std::string::npos ? "" : p.substr(0, pos)));
+    });
+    vm.registerBuiltinInModule(pm, "splitext", [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        size_t slash = p.find_last_of('/');
+        size_t baseStart = slash == std::string::npos ? 0 : slash + 1;
+        size_t pos = p.find_last_of('.');
+        if (pos == std::string::npos || pos <= baseStart)
+            return listOf({Value(new StrObj(p)), Value(new StrObj(""))});
+        return listOf({Value(new StrObj(p.substr(0, pos))), Value(new StrObj(p.substr(pos)))});
+    });
+    auto normpath = [](VM&, CallArgs& a) -> Value {
+        return Value(new StrObj(osNormPathStr(strValue(arg(a, 0, "path")))));
+    };
+    vm.registerBuiltinInModule(pm, "normpath", normpath);
+    vm.registerBuiltinInModule(pm, "normalize", normpath);
+    vm.registerBuiltinInModule(pm, "isabs", [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        return Value(!p.empty() && p[0] == '/');
+    });
+    vm.registerBuiltinInModule(pm, "abspath", [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        if (!p.empty() && p[0] == '/') return Value(new StrObj(osNormPathStr(p)));
+        char buf[4096];
+        std::string cwd = getcwd(buf, sizeof buf) ? buf : ".";
+        return Value(new StrObj(osNormPathStr(cwd + "/" + p)));
+    });
+    vm.registerBuiltinInModule(pm, "realpath", [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        char* rp = realpath(p.c_str(), nullptr);
+        if (!rp) {
+            char buf[4096];
+            std::string cwd = getcwd(buf, sizeof buf) ? buf : ".";
+            return Value(new StrObj(osNormPathStr((!p.empty() && p[0] == '/') ? p : cwd + "/" + p)));
+        }
+        std::string out = rp;
+        free(rp);
+        return Value(new StrObj(out));
+    });
+    vm.registerBuiltinInModule(pm, "relpath", [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        std::string start = a.pos.size() >= 2 ? strValue(a.pos[1]) : std::string();
+        if (start.empty()) { char buf[4096]; start = getcwd(buf, sizeof buf) ? buf : "."; }
+        std::vector<std::string> ps = utf8Chars(osNormPathStr(p));
+        std::vector<std::string> ss = utf8Chars(osNormPathStr(start));
+        // 按目录段比较公共前缀（用 split('/') 的等价实现）
+        auto segs = [](const std::string& path) {
+            std::vector<std::string> out;
+            std::string cur;
+            for (char c : path) {
+                if (c == '/') { if (!cur.empty()) out.push_back(cur); cur.clear(); }
+                else cur += c;
+            }
+            if (!cur.empty()) out.push_back(cur);
+            return out;
+        };
+        auto a1 = segs(osNormPathStr(p)), a2 = segs(osNormPathStr(start));
+        bool abs1 = !p.empty() && p[0] == '/', abs2 = !start.empty() && start[0] == '/';
+        size_t k = 0;
+        while (k < a1.size() && k < a2.size() && a1[k] == a2[k]) k++;
+        if (abs1 != abs2) return Value(new StrObj(osNormPathStr(p)));
+        std::string out;
+        for (size_t i = k; i < a2.size(); i++) { if (!out.empty()) out += "/"; out += ".."; }
+        for (size_t i = k; i < a1.size(); i++) { if (!out.empty()) out += "/"; out += a1[i]; }
+        if (out.empty()) out = ".";
+        return Value(new StrObj(out));
+    });
+    return pm;
+}
+
 static ModuleObj* modOs(VM& vm) {
     auto* m = new ModuleObj("os");
     vm.registerBuiltinInModule(m, "getcwd", [](VM&, CallArgs&) -> Value {
@@ -921,59 +1053,30 @@ static ModuleObj* modOs(VM& vm) {
         std::ifstream f("/dev/urandom", std::ios::binary);
         if (f) { out.resize(n); f.read(&out[0], n); }
         return Value(new StrObj(out)); });
-    vm.registerBuiltinInModule(m, "path_join", [](VM&, CallArgs& a) -> Value {
-        std::string out;
-        for (size_t i = 0; i < a.pos.size(); i++) {
-            if (i && !out.empty() && out.back() != '/') out += "/";
-            out += strValue(a.pos[i]);
+    // ---- os.path 子命名空间：扁平别名与子对象共享同一批函数 ----
+    ModuleObj* pm = vm.builtinModule("os.path");
+    {
+        // 把已在 os 上注册的文件谓词同步到 os.path（同一函数值，行为一致）
+        for (auto* nm : {"exists", "isfile", "isdir", "getsize"}) {
+            Value f;
+            if (m->getGlobal(nm, f)) pm->setGlobal(nm, f);
         }
-        return Value(new StrObj(out)); });
-    vm.registerBuiltinInModule(m, "path_basename", [](VM&, CallArgs& a) -> Value {
-        std::string p = strValue(arg(a, 0, "path"));
-        size_t pos = p.find_last_of('/');
-        return Value(new StrObj(pos == std::string::npos ? p : p.substr(pos + 1))); });
-    vm.registerBuiltinInModule(m, "path_dirname", [](VM&, CallArgs& a) -> Value {
-        std::string p = strValue(arg(a, 0, "path"));
-        size_t pos = p.find_last_of('/');
-        return Value(new StrObj(pos == std::string::npos ? "" : p.substr(0, pos))); });
-    vm.registerBuiltinInModule(m, "path_splitext", [](VM&, CallArgs& a) -> Value {
-        std::string p = strValue(arg(a, 0, "path"));
-        // 扩展点只在 basename 内查找，且首位的点（.hidden）不算扩展名
-        size_t slash = p.find_last_of('/');
-        size_t baseStart = slash == std::string::npos ? 0 : slash + 1;
-        size_t pos = p.find_last_of('.');
-        if (pos == std::string::npos || pos <= baseStart)
-            return listOf({Value(new StrObj(p)), Value(new StrObj(""))});
-        return listOf({Value(new StrObj(p.substr(0, pos))), Value(new StrObj(p.substr(pos)))});
-    });
-    // 规范化路径：折叠重复 '/', 解析 '.' 与 '..'，保留根 '/' 或相对前缀
-    auto normpath = [](VM&, CallArgs& a) -> Value {
-        std::string p = strValue(arg(a, 0, "path"));
-        bool abs = !p.empty() && p[0] == '/';
-        std::vector<std::string> parts;
-        size_t i = 0;
-        while (i < p.size()) {
-            while (i < p.size() && p[i] == '/') i++;
-            size_t j = i;
-            while (j < p.size() && p[j] != '/') j++;
-            std::string seg = p.substr(i, j - i);
-            i = j;
-            if (seg.empty() || seg == ".") continue;
-            if (seg == "..") {
-                if (!parts.empty() && parts.back() != "..") parts.pop_back();
-                else if (!abs) parts.push_back("..");
-            } else parts.push_back(seg);
-        }
-        std::string out = abs ? "/" : "";
-        for (size_t k = 0; k < parts.size(); k++) {
-            if (k) out += "/";
-            out += parts[k];
-        }
-        if (out.empty()) out = ".";
-        return Value(new StrObj(out));
-    };
-    vm.registerBuiltinInModule(m, "path_normpath", normpath);
-    vm.registerBuiltinInModule(m, "path_normalize", normpath);
+        auto alias = [&](const char* flat, const char* name) {
+            Value f;
+            if (pm->getGlobal(name, f)) setMod(m, flat, f);
+        };
+        alias("path_join", "join");
+        alias("path_basename", "basename");
+        alias("path_dirname", "dirname");
+        alias("path_splitext", "splitext");
+        alias("path_normpath", "normpath");
+        alias("path_normalize", "normalize");
+        alias("path_abspath", "abspath");
+        alias("path_realpath", "realpath");
+        alias("path_relpath", "relpath");
+        alias("path_isabs", "isabs");
+        setMod(m, "path", Value(pm));   // 接管 builtinModule 返回的调用方引用
+    }
     // 目录树遍历：返回 [(root, dirnames, filenames), ...]，名字已排序，不跟随符号链接目录
     vm.registerBuiltinInModule(m, "walk", [](VM&, CallArgs& a) -> Value {
         std::string top = strValue(arg(a, 0, "top"));

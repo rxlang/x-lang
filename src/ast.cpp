@@ -208,7 +208,7 @@ std::vector<std::string> allNodeTypes() {
             "IfExp",
             "List", "Tuple", "Set", "Dict", "ObjectLit", "Yield", "arguments", "arg",
             "Alias", "MatchValue", "MatchSingleton", "MatchSequence", "MatchMapping",
-            "MatchAs", "MatchOr", "MatchClass",
+            "MatchAs", "MatchOr", "MatchClass", "Coalesce",
             "TypeAlias", "TypeAssert", "TypeNonNull", "TypeQuery", "Await", "Go",
             "Defer", "Select", "SelectCase", "ChanType", "Switch", "SwitchCase",
             "Labeled", "ListComp", "DictComp", "SetComp", "GenExpr", "Comprehension",

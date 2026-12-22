@@ -91,8 +91,9 @@ private:
         std::vector<std::pair<size_t, size_t>> patches;  // 操作数位置 -> 目标位置
         std::vector<LoopCtx*> loops;
         int nTemps = 0;                       // 隐藏临时 slot 计数
-        int lastLine = 0;                     // 行号表记录
-        std::vector<std::pair<uint32_t, uint32_t>> lineTable;
+        int lastLine = 0;                     // 位置表记录
+        int lastCol = 0;
+        std::vector<IRPos> lineTable;
         int compContainerSlot = -1;            // 推导式容器 slot
         std::string pendingLabel;              // 待附加到下一循环的标签
         // ---- 异常处理 ----
@@ -124,6 +125,7 @@ private:
     void assignIRIndices(FnCtx* ctx);
     void genFunction(FnCtx* ctx);
     void genStmt(ast::AST* node, Gen& g);
+    void markPos(Gen& g, ast::AST* node);
     void genTry(ast::AST* node, Gen& g);
     void genRaise(ast::AST* node, Gen& g);
     void genWith(ast::AST* node, Gen& g);
@@ -138,6 +140,8 @@ private:
     // 离开 try（return/break/continue）时就地展开 finally 体
     void emitFinallyInline(Gen& g, size_t untilLoopDepth, bool isReturn);
     void genExpr(ast::AST* node, Gen& g, bool needValue);
+    // 可选链（?. / ?[ / ?(）的短路代码生成
+    void genOptionalChain(ast::AST* node, Gen& g, bool needValue);
     void genIndexValue(ast::AST* index, Gen& g);   // 下标/切片值（Slice → BUILD_SLICE）
     void genListComp(ast::AST* node, Gen& g, bool needValue);
     void genGenExpr(ast::AST* node, Gen& g, bool needValue);
@@ -186,6 +190,15 @@ private:
     uint32_t addStrConst(const std::string& s);
     uint32_t registerModule(const std::string& modName, const std::string& fromFile, int line = 0);
     uint32_t compileModuleSource(const std::string& src, const std::string& name);
+    // ---- 包 / 命名空间模型（2.6 + 4.4）----
+    // 拆分前导点：".m" → (1, "m")；"..pkg.m" → (2, "pkg.m")；"a.b" → (0, "a.b")
+    static void splitModuleDots(const std::string& name, size_t& dots, std::string& rest);
+    // 按模块名与导入方文件解析文件系统路径；找不到返回空字符串。
+    // isPackage=true 表示命中 <name>/__init__.x；isNamespace=true 表示目录存在但无 __init__.x。
+    std::string resolveModuleFile(const std::string& modName, const std::string& fromFile,
+                                  bool& isPackage, bool& isNamespace);
+    // 模块名的各级前缀（不含纯点）。"a.b" → {"a","a.b"}；".pkg.m" → {".pkg",".pkg.m"}
+    static std::vector<std::string> modulePrefixes(const std::string& modName);
     // import 2 命名检查：导出面重名 / from-import 与作用域已有名冲突
     void checkNameConflicts(ast::AST* node, std::unordered_set<std::string>& bound, int depth);
     void optimize();
@@ -200,6 +213,11 @@ private:
     // import 预处理结果（AST 节点 → 模块表索引），代码生成期间使用
     std::unordered_map<ast::AST*, uint32_t> importMapStorage;
     std::unordered_map<ast::AST*, uint32_t>* pendingImportMap = nullptr;
+    // 包/命名空间：`from . import m` 的子模块直绑（Alias* → 子模块 idx / 所属包 idx）
+    std::unordered_map<ast::AST*, uint32_t> directModuleBind;
+    std::unordered_map<ast::AST*, uint32_t> directModulePkg;
+    // 同一文件经不同模块名（绝对/相对）导入时共享同一模块条目
+    std::unordered_map<std::string, uint32_t> modulePathCache;
 
     [[noreturn]] void err(const std::string& msg, int line = 0) {
         throw XError(strfmt(curFile, line > 0 ? strfmt(":", line) : std::string(""), ": ", msg),

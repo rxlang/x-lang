@@ -68,7 +68,16 @@ private:
 
     char cur() const { return pos < src.size() ? src[pos] : '\0'; }
     char peek(size_t n = 1) const { return pos + n < src.size() ? src[pos + n] : '\0'; }
-    void advance() { if (pos < src.size()) { if (src[pos] == '\n') { line++; col = 1; } else col++; pos++; } }
+    // 列号按 Unicode 码点计（UTF-8 续字节不增加列），与字符串切片/长度的口径一致，
+    // 也让中文源码的报错插入符能对齐。
+    void advance() {
+        if (pos < src.size()) {
+            unsigned char c = (unsigned char)src[pos];
+            if (c == '\n') { line++; col = 1; }
+            else if ((c & 0xC0) != 0x80) col++;
+            pos++;
+        }
+    }
     [[noreturn]] void err(const std::string& msg) {
         throw XError(strfmt(filename, ":", line, ":", col, ": ", msg), filename, line, col);
     }

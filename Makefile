@@ -177,7 +177,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
 	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x \
-	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x; do \
+	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
+	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -194,6 +195,16 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	   && echo "$$out" | grep -q '3 |     return items\[3\]'; then \
 		echo "  [PASS] 回溯文件名与源码行"; \
 	else echo "  [FAIL] 回溯文件名与源码行: $$out"; exit 1; fi
+	@# 位置表 (ip,line,col,span) 与运行时错误列/span 共用同一口径：反汇编标注 Lx:col-endCol，
+	@# 运行时错误的插入符对准出错列（中文源码按码点计列，不受 UTF-8 字节影响）。
+	@out=$$($(BUILD)/xen ast --disasm tests/traceback/span_err.x 2>&1 || true); \
+	if echo "$$out" | grep -q 'BINARY_ADD.*; L2:9-2:10'; then \
+		echo "  [PASS] 反汇编位置表带列/span"; \
+	else echo "  [FAIL] 反汇编位置表: $$out"; exit 1; fi
+	@out=$$($(BUILD)/xen run tests/traceback/span_err.x 2>&1 || true); \
+	if echo "$$out" | grep -q '^  2 | y = x + ' && echo "$$out" | grep -q '^    |         \^'; then \
+		echo "  [PASS] 运行时错误插入符按码点列对齐"; \
+	else echo "  [FAIL] 运行时错误插入符: $$out"; exit 1; fi
 	@echo "== 编译期拒绝（必须报错，不能崩溃）=="
 	@# 超出 int64 的整数字面量必须在编译期被拒绝：过去 strtoull 溢出后静默变 -1，
 	@# 脚本拿到一个完全不相干的值。这里同时确认进程没有异常退出（rc 必须是 1）。
@@ -215,7 +226,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x \
-	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x; do \
+	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
+	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x; do \
 		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
 		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
 		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \

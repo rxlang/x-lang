@@ -684,6 +684,8 @@ static int insnStackEffect(const DecodedInsn& d, const uint8_t* code, size_t ip)
             return -1;
         case OP_DELETE_LOCAL: case OP_RESET_CELL:
             return 0;
+        case OP_MAKE_CONCEPT: return 1;
+        case OP_IMPORT_STAR: return 0;
         case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL:
         case OP_BINARY_DIV: case OP_BINARY_MOD: case OP_BINARY_FLOORDIV:
         case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:

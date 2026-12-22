@@ -91,6 +91,8 @@ thread_local int VM::callDepth = 0;
 thread_local std::string VM::lastBacktrace;
 thread_local std::string VM::lastErrorFile;
 thread_local int VM::lastErrorLine = 0;
+thread_local int VM::lastErrorCol = 0;
+thread_local int VM::lastErrorSpan = 0;
 // 当前程序（每线程独立——见 vm.h 的说明）
 thread_local const IRProgram* VM::prog = nullptr;
 // goroutine 标志（每线程独立）；主线程初值 false，子线程在入口置 true
@@ -176,22 +178,36 @@ std::string VM::backtrace() {
         Frame* f = *it;
         if (!f || !f->fn) continue;
         std::string fnName = f->fn->name.empty() ? "<module>" : f->fn->name;
-        // 用行号表定位当前指令行
+        // 用位置表定位当前指令行列（取最后一条 ip <= frame.ip 的项）
         int lineNo = f->fn->line;
+        int colNo = 0, span = 1;
         if (!f->fn->lineTable.empty()) {
-            uint32_t best = 0;
-            for (auto& [off, ln] : f->fn->lineTable) {
-                if (off < f->ip) best = ln;
+            const IRPos* best = nullptr;
+            for (const auto& pos : f->fn->lineTable) {
+                if (pos.ip <= f->ip) best = &pos;
                 else break;
             }
-            if (best) lineNo = (int)best;
+            if (best && best->line) {
+                lineNo = (int)best->line;
+                colNo = (int)best->col;
+                if (best->col > 0) {
+                    if (best->endLine == best->line && best->endCol > best->col)
+                        span = (int)(best->endCol - best->col);
+                    else
+                        span = 1;
+                }
+            }
         }
         // 帧所属模块自带源码路径：子模块里的函数过去一律显示主脚本名，
         // 导致「报错指向 agent.x 第 105 行，而那一行是空行」这种误导。
         std::string file = prog ? prog->source_name : "?";
         if (f->module && !f->module->path.empty()) file = f->module->path;
         file = displayPath(file);
-        if (innermost) { lastErrorFile = file; lastErrorLine = lineNo; innermost = false; }
+        if (innermost) {
+            lastErrorFile = file; lastErrorLine = lineNo;
+            lastErrorCol = colNo; lastErrorSpan = span;
+            innermost = false;
+        }
         lines.push_back(strfmt("  File \"", file,
                                "\", line ", std::to_string(lineNo),
                                ", in ", fnName, "\n"));
@@ -1122,6 +1138,45 @@ Value VM::execute(Frame& frame) {
                     push(Value(loadModule(mi)));
                     break;
                 }
+                case OP_IMPORT_STAR: {
+                    uint32_t mi = frame.rdU32();
+                    Value modV(loadModule(mi));
+                    if (!frame.module)
+                        throw RuntimeError("ImportError: 当前上下文没有模块命名空间，无法 import *");
+                    ModuleObj* src = modV.as<ModuleObj>();
+                    std::vector<std::string> want;
+                    Value allV;
+                    bool useAll = src->getGlobal("__all__", allV);
+                    if (useAll) {
+                        const std::vector<Value>* items = nullptr;
+                        if (allV.isObj() && allV.u.obj->type == ObjType::List)
+                            items = &allV.as<ListObj>()->items;
+                        else if (allV.isObj() && allV.u.obj->type == ObjType::Tuple)
+                            items = &allV.as<TupleObj>()->items;
+                        if (!items)
+                            throw RuntimeError(strfmt(
+                                "ImportError: 模块 '", src->name, "' 的 __all__ 必须是字符串列表"));
+                        for (auto& it : *items) {
+                            if (!it.isObj() || it.u.obj->type != ObjType::Str)
+                                throw RuntimeError(strfmt(
+                                    "ImportError: 模块 '", src->name, "' 的 __all__ 含非字符串项"));
+                            want.push_back(it.as<StrObj>()->s);
+                        }
+                    } else {
+                        src->globals.forEach([&](uint32_t k, const Value&) {
+                            want.push_back(uidName(k));
+                        });
+                    }
+                    for (auto& nm : want) {
+                        if (!useAll && !nm.empty() && nm[0] == '_') continue;
+                        Value v;
+                        if (!src->getGlobal(nm, v))
+                            throw RuntimeError(strfmt(
+                                "ImportError: 模块 '", src->name, "' 没有属性 '", nm, "'"));
+                        frame.module->setGlobal(nm, v);
+                    }
+                    break;
+                }
                 case OP_IMPORT_ATTR: {
                     uint32_t ni = frame.rdU32();
                     Value mod = pop();
@@ -1372,6 +1427,17 @@ Value VM::execute(Frame& frame) {
                 case OP_HALT: {
                     callStack.pop_back();
                     return Value();
+                }
+                case OP_MAKE_CONCEPT: {
+                    uint32_t ni = frame.rdU32();
+                    uint32_t ci = frame.rdU32();
+                    auto* cc = new ClassObj();
+                    cc->name = names[ni];
+                    cc->isConcept = true;
+                    cc->conceptMethods = (ci < consts.size() && consts[ci].type == KC_STR)
+                                             ? consts[ci].s : std::string();
+                    push(Value(cc));
+                    break;
                 }
                 default:
                     // 不要在这里 pop：下面的 catch(RuntimeError&) 会再 pop 一次，
@@ -2210,15 +2276,8 @@ void VM::run(const IRProgram& program) {
     mainMod->setGlobal("__name__", Value(makeStr("__main__")));
     if (!program.source_name.empty())
         mainMod->setGlobal("__file__", Value(makeStr(program.source_name)));
-    // 为每个 concept 创建"概念类型对象"并注册为全局名，
-    // 使 isinstance(x, Concept) / 类型注解中的概念名可被解析。
-    for (auto& [cname, cmethods] : program.concepts) {
-        auto* cc = new ClassObj();
-        cc->name = cname;
-        cc->isConcept = true;
-        cc->conceptMethods = cmethods;
-        mainMod->setGlobal(cname, Value(cc));
-    }
+    // 概念类型对象由模块体里的 OP_MAKE_CONCEPT 绑定到各自模块命名空间；
+    // 这里只保留「概念名 → 方法集」的全局注册表供类型检查使用。
     Frame frame;
     frame.fn = &program.funcs[program.main_func];
     frame.module = mainMod;

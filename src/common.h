@@ -130,4 +130,24 @@ inline std::vector<std::string> utf8Chars(const std::string& s) {
     return out;
 }
 
+// 码点下标 → 字节偏移。下标超出范围时夹到 [0, 字节长度]。
+// 语义：charIndex 是「第几个码点」，与 len() / 切片 / match.start() 同一口径。
+inline size_t utf8ByteOffset(const std::string& s, int64_t charIndex) {
+    if (charIndex <= 0) return 0;
+    size_t i = 0;
+    for (int64_t n = 0; n < charIndex && i < s.size(); n++) i = utf8Next(s, i);
+    return i;
+}
+
+// 字节偏移 → 码点下标（落在多字节序列中间时返回该字符的起始码点下标）。
+inline size_t utf8CharIndex(const std::string& s, size_t byteOffset) {
+    if (byteOffset == 0) return 0;
+    size_t i = 0, n = 0;
+    while (i < s.size() && i < byteOffset) {
+        i = utf8Next(s, i);
+        n++;
+    }
+    return n;
+}
+
 } // namespace lax

@@ -43,6 +43,8 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"DELETE_NAME", "u32"}, {"DELETE_ATTR", "u32"}, {"DELETE_INDEX", "none"},
     {"DELETE_LOCAL", "u16"}, {"RESET_CELL", "u16"},
     {"HALT", "none"},
+    {"MAKE_CONCEPT", "u32,u32"},
+    {"IMPORT_STAR", "u32"},
 };
 
 const OpInfo& opInfo(uint8_t op) {
@@ -150,7 +152,9 @@ const char* opName(uint8_t op) {
     "OP_DELETE_INDEX",
     "OP_DELETE_LOCAL",
     "OP_RESET_CELL",
-    "OP_HALT"
+    "OP_HALT",
+    "OP_MAKE_CONCEPT",
+    "OP_IMPORT_STAR"
     };
     return op < sizeof(names)/sizeof(names[0]) ? names[op] : "?";
 }
@@ -250,6 +254,7 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
         }
         case OP_IMPORT_MODULE:
         case OP_IMPORT_ATTR:
+        case OP_IMPORT_STAR:
         case OP_TYPE_CHECK:
             if (d.op == OP_TYPE_CHECK) {
                 if (!need(5)) break;
@@ -257,6 +262,9 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
             }
             if (!need(4)) break;
             d.u32a = rdU32(p); d.length = 5; return d;
+        case OP_MAKE_CONCEPT:
+            if (!need(8)) break;
+            d.u32a = rdU32(p); d.u32b = rdU32(p + 4); d.length = 9; return d;
         case OP_BUILD_OBJECT: {
             if (!need(2)) break;
             d.u16a = rdU16(p);
@@ -455,7 +463,7 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
     // magic + version
     const char magic[6] = {'L', 'A', 'X', 'I', 'R', '\0'};
     b.insert(b.end(), magic, magic + 6);
-    w.u16(5);              // version（2: 异常处理器表；3: 模块 path；4: 包机制段；5: kwonlyStart）
+    w.u16(6);              // version（2: 异常处理器表；3: 模块 path；4: 包机制段；5: kwonlyStart；6: 位置表含列/span）
     w.u32(prog.flags);
     w.str(prog.source_name);
     w.u32(prog.main_func);
@@ -500,7 +508,10 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
         w.u32((uint32_t)f.type_params.size());
         for (auto& t : f.type_params) w.str(t);
         w.u32((uint32_t)f.lineTable.size());
-        for (auto& lp : f.lineTable) { w.u32(lp.first); w.u32(lp.second); }
+        for (auto& lp : f.lineTable) {
+            w.u32(lp.ip); w.u32(lp.line); w.u32(lp.col);
+            w.u32(lp.endLine); w.u32(lp.endCol);
+        }
         // 异常处理器表（version 2）
         w.u32((uint32_t)f.excTable.size());
         for (auto& e : f.excTable) {
@@ -564,7 +575,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
     if (memcmp(r.p, magic, 6) != 0) throw XError("不是有效的 lax IR 文件");
     r.off = 6;
     uint16_t ver = r.u16();
-    if (ver < 1 || ver > 5) throw XError(strfmt("不支持的 IR 版本: ", ver));
+    if (ver < 1 || ver > 6) throw XError(strfmt("不支持的 IR 版本: ", ver));
 
     IRProgram p;
     p.flags = r.u32();
@@ -618,7 +629,16 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
         for (auto& t : f.type_params) t = r.str();
         uint32_t nlt = r.u32();
         f.lineTable.resize(nlt);
-        for (auto& lp : f.lineTable) { lp.first = r.u32(); lp.second = r.u32(); }
+        for (auto& lp : f.lineTable) {
+            if (ver >= 6) {
+                lp.ip = r.u32(); lp.line = r.u32(); lp.col = r.u32();
+                lp.endLine = r.u32(); lp.endCol = r.u32();
+            } else {
+                // 旧版本只有 (ip, line)
+                lp.ip = r.u32(); lp.line = r.u32();
+                lp.col = 0; lp.endLine = lp.line; lp.endCol = 0;
+            }
+        }
         if (ver >= 2) {
             uint32_t ne = r.u32();
             f.excTable.resize(ne);
@@ -763,12 +783,26 @@ std::string disassemble(const IRProgram& prog) {
                 case OP_ASSERT: os << " has_msg=" << (int)d.u8a; break;
                 case OP_PUSH_TRY: os << " handler=" << d.u32a; break;
                 case OP_IMPORT_MODULE:
+                case OP_IMPORT_STAR:
                     os << " module=" << prog.modules[d.u32a].name; break;
                 case OP_IMPORT_ATTR:
                     os << " attr=" << nm(d.u32a); break;
                 case OP_TYPE_CHECK:
                     os << " type=" << constRepr(prog, d.u32a) << " mode=" << (int)d.u8a; break;
+                case OP_MAKE_CONCEPT:
+                    os << " name=" << nm(d.u32a) << " methods=" << constRepr(prog, d.u32b); break;
                 default: break;
+            }
+            // 与运行时回溯/sourcemap 共用同一份位置表：标注指令对应的源码范围
+            {
+                const IRPos* p = nullptr;
+                for (const auto& pos : f.lineTable) {
+                    if (pos.ip <= ip) p = &pos;
+                    else break;
+                }
+                if (p && p->line)
+                    os << "    ; L" << p->line << ":" << p->col << "-"
+                       << p->endLine << ":" << p->endCol;
             }
             os << "\n";
             ip += d.length;

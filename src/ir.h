@@ -90,6 +90,8 @@ enum Op : uint8_t {
     OP_DELETE_LOCAL,      // u16 slot（del 局部变量：置为未绑定哨兵；追加在末尾以保持旧字节码编号兼容）
     OP_RESET_CELL,        // u16 idx（新建空 CellObj 存入 cell 槽，供推导式每轮迭代独立 cell）
     OP_HALT,              // 主程序结束
+    OP_MAKE_CONCEPT,      // u32 name_idx, u32 methods_const_idx（压入概念类型对象）
+    OP_IMPORT_STAR,       // u32 module_idx（from m import *：按模块 __all__/公开名拷入当前模块）
     OP__COUNT
 };
 
@@ -146,6 +148,16 @@ struct ExcHandlerEntry {
     uint32_t typeIdx = UINT32_MAX;  // 类型名的 name 索引；UINT32_MAX = 裸 except
 };
 
+// 位置表项：一条字节码指令对应的源码范围（行/列/结束位置，均 1-based，列按码点计）。
+// 与 --disasm、运行时回溯、sourcemap 共用同一套位置模型。
+struct IRPos {
+    uint32_t ip = 0;
+    uint32_t line = 0;
+    uint32_t col = 0;
+    uint32_t endLine = 0;
+    uint32_t endCol = 0;
+};
+
 struct IRFunc {
     std::string name;
     uint32_t name_idx = UINT32_MAX;
@@ -165,8 +177,8 @@ struct IRFunc {
     std::vector<std::string> type_params;   // 泛型参数名
     std::vector<uint32_t> default_idx;      // 默认值相关（预留）
     int line = 0;
-    // 行号表：(code_offset, line)，只在变化时记录
-    std::vector<std::pair<uint32_t, uint32_t>> lineTable;
+    // 位置表：仅在 (line, col) 变化时记录；ip 单调递增，查找时二分即可。
+    std::vector<IRPos> lineTable;
     std::vector<ExcHandlerEntry> excTable;   // 异常处理器表
     uint16_t kwonlyStart = 0;  // 仅关键字参数的起始 slot（0 = 无；配合 FF_KWONLY）
 };

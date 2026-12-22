@@ -372,6 +372,8 @@ struct FuncObj : Obj {
     std::string returnAnno;
     std::string doc;
     std::vector<std::string> typeParams;
+    // 原生函数附带的不透明状态（解析器组合子、动态代理处理器等扩展用）
+    std::shared_ptr<void> data;
     bool isNative() const { return !native; }
     FuncObj() : Obj(ObjType::Func) {}
 };

@@ -2,7 +2,10 @@
 #include "compiler.h"
 #include "lexer.h"
 #include "obj.h"   // isBuiltinExceptionName：判定 except 类型能否静态匹配
+#include "pkg.h"   // pkgFindInstalledExport/So：命名空间目录不得遮蔽已安装包
 #include <cmath>
+#include <dirent.h>
+#include <sys/stat.h>
 
 namespace lax {
 
@@ -12,10 +15,10 @@ using namespace ast;
 bool isBuiltinModuleName(const std::string& name) {
     static const char* builtins[] = {
         // 原有模块
-        "re", "sys", "os", "argparse", "ast", "tokenize",
+        "re", "sys", "os", "os.path", "argparse", "ast", "tokenize",
         "math", "json", "time", "random",
         // 满血标准库（stdlib.cpp，单文件 C++ 库包装）
-        "base64", "binascii", "hashlib", "uuid", "urllib.parse",
+        "base64", "binascii", "hashlib", "uuid", "urllib", "urllib.parse",
         "struct", "csv", "pathlib", "collections", "itertools",
         "functools", "statistics", "heapq", "bisect", "string",
         "textwrap", "datetime", "shutil",
@@ -365,11 +368,21 @@ public:
         bindTarget(n.target);
         visit(n.iter);
         visit(n.body);
+        visit(n.orelse);
     }
     void visitImport(Import& n) override {
         for (auto* a : n.names) {
             if (auto* al = dynamic_cast<Alias*>(a)) {
-                std::string bound = al->asname.empty() ? al->name.substr(0, al->name.find('.')) : al->asname;
+                std::string bound;
+                if (!al->asname.empty()) bound = al->asname;
+                else {
+                    // 绑定顶层包名：相对名 ".pkg.m" / ".m" 去掉前导点后再取第一段
+                    std::string nm = al->name;
+                    size_t d = 0;
+                    while (d < nm.size() && nm[d] == '.') d++;
+                    size_t dot = nm.find('.', d);
+                    bound = dot == std::string::npos ? nm.substr(d) : nm.substr(d, dot - d);
+                }
                 bind(bound);
             }
         }
@@ -377,6 +390,7 @@ public:
     void visitImportFrom(ImportFrom& n) override {
         for (auto* a : n.names) {
             if (auto* al = dynamic_cast<Alias*>(a)) {
+                if (al->name == "*") continue;   // import * 的名字编译期未知
                 std::string bound = al->asname.empty() ? al->name : al->asname;
                 bind(bound);
             }
@@ -593,6 +607,7 @@ public:
         }
         if (auto* mp = dynamic_cast<MatchMapping*>(p)) {
             for (auto* x : mp->patterns) collectPattern(x);
+            if (!mp->rest.empty() && mp->rest != "_") bind(mp->rest);
             return;
         }
         if (auto* mo = dynamic_cast<MatchOr*>(p)) {
@@ -1224,11 +1239,26 @@ void Compiler::genTry(AST* node, Gen& g) {
 }
 
 // ---------------------------------------------------------------- 语句生成
-void Compiler::genStmt(AST* node, Gen& g) {
-    if (node->line != g.lastLine) {
-        g.lineTable.push_back({(uint32_t)g.code.size(), (uint32_t)node->line});
-        g.lastLine = node->line;
+void Compiler::markPos(Gen& g, AST* node) {
+    if (!node || node->line <= 0) return;
+    if (node->line == g.lastLine && node->col == g.lastCol) return;
+    IRPos p;
+    p.ip = (uint32_t)g.code.size();
+    p.line = (uint32_t)node->line;
+    p.col = (uint32_t)(node->col > 0 ? node->col : 1);
+    p.endLine = (uint32_t)(node->endLine > 0 ? node->endLine : node->line);
+    p.endCol = (uint32_t)(node->endCol > 0 ? node->endCol : (int)p.col + 1);
+    if (p.endLine < p.line || (p.endLine == p.line && p.endCol <= p.col)) {
+        p.endLine = p.line;
+        p.endCol = p.col + 1;
     }
+    g.lineTable.push_back(p);
+    g.lastLine = node->line;
+    g.lastCol = node->col;
+}
+
+void Compiler::genStmt(AST* node, Gen& g) {
+    markPos(g, node);
     if (auto* s = dynamic_cast<ExprStmt*>(node)) {
         genExpr(s->value, g, false);
         return;
@@ -1464,10 +1494,14 @@ void Compiler::genStmt(AST* node, Gen& g) {
         // 回到循环开始
         size_t backJmp = emitJump(g, OP_JUMP);
         patchTo(g, backJmp, loopStart);
-        patchTo(g, exitJmp, g.code.size());
-        for (auto j : lc.breakJumps) patchTo(g, j, g.code.size());
+        // 正常退出（条件为假）→ 进入 else 子句；break 则跳过 else
+        size_t normalExit = g.code.size();
+        patchTo(g, exitJmp, normalExit);
+        g.loops.pop_back();   // else 里的 break/continue 属于外层循环
+        for (auto* b : s->orelse) genStmt(b, g);
+        size_t end = g.code.size();
+        for (auto j : lc.breakJumps) patchTo(g, j, end);
         for (auto j : lc.continueJumps) patchTo(g, j, lc.continueTarget);
-        g.loops.pop_back();
         return;
     }
 
@@ -1497,10 +1531,14 @@ void Compiler::genStmt(AST* node, Gen& g) {
         // continue → 回到 FOR_ITER
         size_t backJmp = emitJump(g, OP_JUMP);
         patchTo(g, backJmp, loopStart);
-        patchTo(g, exitJmp, g.code.size());
-        for (auto j : lc.breakJumps) patchTo(g, j, g.code.size());
+        // 迭代正常耗尽 → 进入 else 子句；break 则跳过 else
+        size_t normalExit = g.code.size();
+        patchTo(g, exitJmp, normalExit);
+        g.loops.pop_back();   // else 里的 break/continue 属于外层循环
+        for (auto* b : s->orelse) genStmt(b, g);
+        size_t end = g.code.size();
+        for (auto j : lc.breakJumps) patchTo(g, j, end);
         for (auto j : lc.continueJumps) patchTo(g, j, lc.continueTarget);
-        g.loops.pop_back();
         return;
     }
 
@@ -1538,17 +1576,51 @@ void Compiler::genStmt(AST* node, Gen& g) {
         for (auto* a : s->names) {
             auto* al = dynamic_cast<Alias*>(a);
             if (!al) continue;
-            uint32_t modIdx = 0;
-            if (pendingImportMap) {
-                auto it = pendingImportMap->find(al);
-                modIdx = it != pendingImportMap->end() ? it->second : registerModule(al->name, curFile, s->line);
+            auto prefixes = modulePrefixes(al->name);
+            if (prefixes.empty()) continue;
+            // `import a.b.c` 绑定顶层名 a，并逐级把子模块挂到父模块的命名空间上；
+            // 带 as 时直接绑定别名到最末级模块（Python 语义）。
+            // 相对形式 `.pkg.m` / `.m` 同理，绑定的顶层名是去掉前导点后的第一段。
+            auto loadMod = [&](const std::string& mn) {
+                uint32_t idx = 0;
+                if (pendingImportMap) {
+                    auto it = pendingImportMap->find(al);
+                    if (it != pendingImportMap->end() && mn == al->name) idx = it->second;
+                    else idx = registerModule(mn, curFile, s->line);
+                } else {
+                    idx = registerModule(mn, curFile, s->line);
+                }
+                emit(g, OP_IMPORT_MODULE);
+                emitU32(g, idx);
+            };
+            auto topSegment = [](const std::string& nm) {
+                size_t d = 0;
+                while (d < nm.size() && nm[d] == '.') d++;
+                size_t end = nm.find('.', d);
+                return end == std::string::npos ? nm.substr(d) : nm.substr(d, end - d);
+            };
+            if (!al->asname.empty()) {
+                loadMod(al->name);
+                emitStoreName(g, al->asname, al->line);
+            } else if (prefixes.size() == 1) {
+                loadMod(prefixes[0]);
+                emitStoreName(g, topSegment(prefixes[0]), al->line);
             } else {
-                modIdx = registerModule(al->name, curFile, s->line);
+                // 先绑定顶层模块
+                std::string first = prefixes[0];
+                loadMod(first);
+                emitStoreName(g, topSegment(first), al->line);
+                // 逐级挂接： parent 载入 → child 载入 → STORE_ATTR
+                std::string prev = first;
+                for (size_t i = 1; i < prefixes.size(); i++) {
+                    loadMod(prev);
+                    loadMod(prefixes[i]);
+                    std::string seg = prefixes[i].substr(prefixes[i].find_last_of('.') + 1);
+                    emit(g, OP_STORE_ATTR);
+                    emitU32(g, prog.addName(seg));
+                    prev = prefixes[i];
+                }
             }
-            std::string bound = al->asname.empty() ? al->name.substr(0, al->name.find('.')) : al->asname;
-            emit(g, OP_IMPORT_MODULE);
-            emitU32(g, modIdx);
-            emitStoreName(g, bound, al->line);
         }
         return;
     }
@@ -1562,6 +1634,29 @@ void Compiler::genStmt(AST* node, Gen& g) {
                 modIdx = it != pendingImportMap->end() ? it->second : registerModule(s->module, curFile, s->line);
             } else {
                 modIdx = registerModule(s->module, curFile, s->line);
+            }
+            if (al->name == "*") {
+                // from m import *：按模块 __all__ / 公开名拷入当前模块命名空间
+                emit(g, OP_IMPORT_STAR);
+                emitU32(g, modIdx);
+                continue;
+            }
+            // from pkg import sub / from . import sub：子模块直绑（并挂到包命名空间）
+            auto bindIt = directModuleBind.find(al);
+            if (bindIt != directModuleBind.end()) {
+                uint32_t subIdx = bindIt->second;
+                auto pkgIt = directModulePkg.find(al);
+                if (pkgIt != directModulePkg.end()) {
+                    emit(g, OP_IMPORT_MODULE); emitU32(g, pkgIt->second);
+                    emit(g, OP_IMPORT_MODULE); emitU32(g, subIdx);
+                    emit(g, OP_STORE_ATTR);
+                    emitU32(g, prog.addName(al->name));
+                }
+                emit(g, OP_IMPORT_MODULE);
+                emitU32(g, subIdx);
+                std::string bound = al->asname.empty() ? al->name : al->asname;
+                emitStoreName(g, bound, al->line);
+                continue;
             }
             std::string bound = al->asname.empty() ? al->name : al->asname;
             emit(g, OP_IMPORT_MODULE);
@@ -1879,6 +1974,12 @@ void Compiler::genStmt(AST* node, Gen& g) {
         }
         conceptRegistry[s->name] = methods;
         prog.concepts.push_back({s->name, methods});
+        // 运行时把概念类型对象绑定到当前模块的命名空间（供 dir(mod) /
+        // getattr(mod, "Cls") 与 from mod import Cls 使用）。
+        emit(g, OP_MAKE_CONCEPT);
+        emitU32(g, prog.addName(s->name));
+        emitU32(g, addStrConst(methods));
+        emitStoreName(g, s->name, s->line);
         return;
     }
     if (auto* s = dynamic_cast<ConstexprDecl*>(node)) {
@@ -2080,12 +2181,114 @@ void Compiler::genIndexValue(AST* index, Gen& g) {
 }
 
 // ---------------------------------------------------------------- 表达式生成
+// 可选链（?. / ?[ / ?(）：链中一旦出现 optional 标记，之后任一步取值为 None
+// 就短路，整条表达式返回 None（后续步骤与参数表达式都不再求值）。
+void Compiler::genOptionalChain(ast::AST* node, Gen& g, bool needValue) {
+    std::vector<AST*> ops;
+    AST* base = node;
+    while (base) {
+        if (auto* at = dynamic_cast<Attribute*>(base)) { ops.push_back(base); base = at->value; }
+        else if (auto* sb = dynamic_cast<Subscript*>(base)) { ops.push_back(base); base = sb->value; }
+        else if (auto* c = dynamic_cast<Call*>(base)) { ops.push_back(base); base = c->func; }
+        else break;
+    }
+    std::reverse(ops.begin(), ops.end());
+    int slot = g.scope->allocSlot();
+    genExpr(base, g, true);
+    emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+    std::vector<size_t> noneJumps;
+    bool optSeen = false;
+    auto emitNoneConst = [&]() {
+        IRConst nc; nc.type = KC_NONE;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+    };
+    for (AST* op : ops) {
+        bool isOpt = false;
+        if (auto* at = dynamic_cast<Attribute*>(op)) isOpt = at->optional;
+        else if (auto* sb = dynamic_cast<Subscript*>(op)) isOpt = sb->optional;
+        else if (auto* c = dynamic_cast<Call*>(op)) isOpt = c->optional;
+        if (isOpt) optSeen = true;
+        if (optSeen) {
+            // 当前槽值为 None → 跳到末尾返回 None
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
+            emitNoneConst();
+            emit(g, OP_COMPARE_IS);
+            noneJumps.push_back(emitJump(g, OP_JUMP_IF_TRUE));
+        }
+        if (auto* at = dynamic_cast<Attribute*>(op)) {
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
+            emit(g, OP_LOAD_ATTR); emitU32(g, prog.addName(at->attr));
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+        } else if (auto* sb = dynamic_cast<Subscript*>(op)) {
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
+            genIndexValue(sb->index, g);
+            emit(g, OP_LOAD_INDEX);
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+        } else if (auto* c = dynamic_cast<Call*>(op)) {
+            bool expand = c->expandLast && !c->args.empty();
+            size_t nFixed = expand ? c->args.size() - 1 : c->args.size();
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
+            for (size_t i = 0; i < nFixed; i++) genExpr(c->args[i], g, true);
+            if (expand) genExpr(c->args.back(), g, true);
+            for (auto* k : c->kw_values) genExpr(k, g, true);
+            if (expand) emit(g, OP_CALL_EXPAND); else emit(g, OP_CALL);
+            emitU16(g, (uint16_t)nFixed);
+            emitU16(g, (uint16_t)c->kw_names.size());
+            for (auto& k : c->kw_names) emitU32(g, prog.addName(k));
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+        }
+    }
+    emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
+    size_t endJmp = emitJump(g, OP_JUMP);
+    size_t noneLabel = g.code.size();
+    for (auto j : noneJumps) patchTo(g, j, noneLabel);
+    emitNoneConst();
+    size_t end = g.code.size();
+    patchTo(g, endJmp, end);
+    if (!needValue) emit(g, OP_POP);
+}
+
 void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
+    if (!node) return;
+    markPos(g, node);
     // 常量折叠
     FieldValue folded;
     if (constFoldExpr(node, folded)) {
         if (needValue) emitConst(g, folded);
         return;
+    }
+
+    // 空值合并 ??：左值非 None 时保留左值，否则求右值（短路）
+    if (auto* co = dynamic_cast<Coalesce*>(node)) {
+        genExpr(co->left, g, true);
+        emit(g, OP_DUP);
+        { IRConst nc; nc.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc)); }
+        emit(g, OP_COMPARE_IS);
+        size_t keep = emitJump(g, OP_JUMP_IF_FALSE);
+        emit(g, OP_POP);
+        genExpr(co->right, g, true);
+        size_t end = g.code.size();
+        patchTo(g, keep, end);
+        if (!needValue) emit(g, OP_POP);
+        return;
+    }
+    // 可选链：postfix 链上带 ?. / ?[ / ?( 标记 → 走短路生成
+    if (dynamic_cast<Attribute*>(node) || dynamic_cast<Subscript*>(node) ||
+        dynamic_cast<Call*>(node)) {
+        bool hasOpt = false;
+        for (AST* cur = node; cur;) {
+            if (auto* at = dynamic_cast<Attribute*>(cur)) {
+                if (at->optional) { hasOpt = true; break; }
+                cur = at->value;
+            } else if (auto* sb = dynamic_cast<Subscript*>(cur)) {
+                if (sb->optional) { hasOpt = true; break; }
+                cur = sb->value;
+            } else if (auto* c = dynamic_cast<Call*>(cur)) {
+                if (c->optional) { hasOpt = true; break; }
+                cur = c->func;
+            } else break;
+        }
+        if (hasOpt) { genOptionalChain(node, g, needValue); return; }
     }
 
     if (auto* c = dynamic_cast<Constant*>(node)) {
@@ -2328,16 +2531,42 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
         return;
     }
     if (auto* d = dynamic_cast<Dict*>(node)) {
+        bool hasSpread = false;
+        for (auto* k : d->keys) if (!k) { hasSpread = true; break; }
         if (!needValue) {
-            for (auto* k : d->keys) genExpr(k, g, false);
-            for (auto* v : d->values) genExpr(v, g, false);
+            for (size_t i = 0; i < d->keys.size(); i++) {
+                if (d->keys[i]) genExpr(d->keys[i], g, false);
+                genExpr(d->values[i], g, false);
+            }
             return;
         }
-        for (size_t i = 0; i < d->keys.size(); i++) {
-            genExpr(d->keys[i], g, true);
-            genExpr(d->values[i], g, true);
+        if (!hasSpread) {
+            for (size_t i = 0; i < d->keys.size(); i++) {
+                genExpr(d->keys[i], g, true);
+                genExpr(d->values[i], g, true);
+            }
+            emit(g, OP_BUILD_DICT); emitU16(g, (uint16_t)d->keys.size());
+            return;
         }
-        emit(g, OP_BUILD_DICT); emitU16(g, (uint16_t)d->keys.size());
+        // 含 ** 展开：先建空字典，再逐项写入 / 合并（后者覆盖前者）
+        int slot = g.scope->allocSlot();
+        emit(g, OP_BUILD_DICT); emitU16(g, 0);
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+        for (size_t i = 0; i < d->keys.size(); i++) {
+            if (d->keys[i]) {
+                emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
+                genExpr(d->keys[i], g, true);
+                genExpr(d->values[i], g, true);
+                emit(g, OP_STORE_INDEX);
+            } else {
+                emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("__dict_merge__"));
+                emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
+                genExpr(d->values[i], g, true);
+                emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+                emit(g, OP_POP);
+            }
+        }
+        emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot);
         return;
     }
     if (auto* ol = dynamic_cast<ObjectLit*>(node)) {
@@ -2707,6 +2936,20 @@ void Compiler::genPatternBind(AST* p, Gen& g, const SubjectLoader& load) {
             };
             genPatternBind(mp->patterns[i], g, valLoader);
         }
+        // **rest：绑定「去掉已匹配键后的剩余字典」
+        if (!mp->rest.empty() && mp->rest != "_") {
+            emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("__match_rest__"));
+            load(g);
+            for (auto* k : mp->keys) {
+                auto* kc = dynamic_cast<Constant*>(k);
+                std::string keyStr = (kc && std::holds_alternative<std::string>(kc->value))
+                                         ? std::get<std::string>(kc->value) : std::string();
+                emitConst(g, keyStr);
+            }
+            emit(g, OP_BUILD_TUPLE); emitU16(g, (uint16_t)mp->keys.size());
+            emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+            emitStoreName(g, mp->rest, p->line);
+        }
         return;
     }
     if (auto* mo = dynamic_cast<MatchOr*>(p)) {
@@ -2792,6 +3035,7 @@ void Compiler::genFunction(FnCtx* ctx) {
             auto* fctx = findCtxFor(g.ctx, fd);
             if (!fctx) continue;
             auto& fnScope = *fctx->scope;
+            markPos(g, fd);
             emit(g, OP_MAKE_FUNCTION);
             emitU32(g, fctx->irIdx);
             emitU16(g, 0);   // nDefaults = 0
@@ -2952,6 +3196,7 @@ void Compiler::checkNameConflicts(ast::AST* node, std::unordered_set<std::string
         for (auto* a : imf->names) {
             auto* al = dynamic_cast<Alias*>(a);
             if (!al) continue;
+            if (al->name == "*") continue;   // import * 的名字编译期未知
             addBinding(al->asname.empty() ? al->name : al->asname, al->line, EXK_ANY, true);
         }
         return;
@@ -2960,8 +3205,15 @@ void Compiler::checkNameConflicts(ast::AST* node, std::unordered_set<std::string
         for (auto* a : im->names) {
             auto* al = dynamic_cast<Alias*>(a);
             if (!al) continue;
-            std::string bn = al->asname.empty() ? al->name.substr(0, al->name.find('.'))
-                                                : al->asname;
+            std::string bn;
+            if (!al->asname.empty()) bn = al->asname;
+            else {
+                std::string nm = al->name;
+                size_t d = 0;
+                while (d < nm.size() && nm[d] == '.') d++;
+                size_t dot = nm.find('.', d);
+                bn = dot == std::string::npos ? nm.substr(d) : nm.substr(d, dot - d);
+            }
             addBinding(bn, al->line, EXK_ANY, false);
         }
         return;
@@ -3056,36 +3308,182 @@ void Compiler::checkNameConflicts(ast::AST* node, std::unordered_set<std::string
 }
 
 // ---------------------------------------------------------------- import 注册
+
+// 拆分前导点：".m" → dots=1, rest="m"；"..pkg.m" → dots=2, rest="pkg.m"；"a.b" → dots=0
+void Compiler::splitModuleDots(const std::string& name, size_t& dots, std::string& rest) {
+    dots = 0;
+    while (dots < name.size() && name[dots] == '.') dots++;
+    rest = name.substr(dots);
+}
+
+std::vector<std::string> Compiler::modulePrefixes(const std::string& modName) {
+    size_t dots = 0;
+    std::string rest;
+    splitModuleDots(modName, dots, rest);
+    std::vector<std::string> out;
+    if (rest.empty()) return out;
+    std::string acc = modName.substr(0, dots);
+    size_t start = 0;
+    while (true) {
+        size_t d = rest.find('.', start);
+        if (d == std::string::npos) {
+            out.push_back(acc + rest.substr(start));
+            break;
+        }
+        acc += rest.substr(start, d - start);
+        out.push_back(acc);
+        acc += ".";
+        start = d + 1;
+    }
+    return out;
+}
+
+// 解析模块名 → 文件系统路径。
+// 规则：
+//   · 相对名（前导点）：从 fromFile 目录起步，每多一个点向上一级；rest 为空表示包自身
+//     （找 <dir>/__init__.x）。
+//   · 绝对名：先查 fromFile 目录，再查 searchDirs；按 <name>.x → <name>/__init__.x 顺序。
+//   · 目录存在但无 __init__.x → 命名空间包（isNamespace=true，返回目录路径）。
+std::string Compiler::resolveModuleFile(const std::string& modName, const std::string& fromFile,
+                                        bool& isPackage, bool& isNamespace) {
+    isPackage = false;
+    isNamespace = false;
+    size_t dots = 0;
+    std::string rest;
+    splitModuleDots(modName, dots, rest);
+
+    std::vector<std::string> roots;
+    if (dots > 0) {
+        std::string base;
+        auto slash = fromFile.find_last_of('/');
+        if (slash != std::string::npos) base = fromFile.substr(0, slash);
+        for (size_t i = 1; i < dots; i++) {
+            if (base.empty()) return std::string();
+            auto s2 = base.find_last_of('/');
+            base = (s2 == std::string::npos) ? std::string() : base.substr(0, s2);
+        }
+        roots.push_back(base);
+        if (rest.empty()) {
+            std::string p = base.empty() ? "__init__.x" : base + "/__init__.x";
+            FILE* f = fopen(p.c_str(), "rb");
+            if (f) { fclose(f); isPackage = true; return p; }
+            return std::string();
+        }
+    } else {
+        auto slash = fromFile.find_last_of('/');
+        roots.push_back(slash == std::string::npos ? std::string() : fromFile.substr(0, slash));
+        for (auto& d : opts.searchDirs) roots.push_back(d);
+    }
+
+    std::string rel = rest;
+    for (char& c : rel)
+        if (c == '.') c = '/';   // 点路径 → 目录分隔（"." 不能写成 +=，否则是 46+47）
+    auto existsFile = [](const std::string& p) {
+        FILE* f = fopen(p.c_str(), "rb");
+        if (f) { fclose(f); return true; }
+        return false;
+    };
+    auto joinPath = [](const std::string& dir, const std::string& relp) {
+        return dir.empty() ? relp : dir + "/" + relp;
+    };
+    for (auto& root : roots) {
+        std::string cand = joinPath(root, rel + ".x");
+        if (existsFile(cand)) return cand;
+        std::string pkgInit = joinPath(root, rel + "/__init__.x");
+        if (existsFile(pkgInit)) { isPackage = true; return pkgInit; }
+    }
+    // 目录当且仅当"看起来像子模块容器"时才算命名空间包：直接含 .x 文件，或
+    // 含子包/命名空间子目录；纯资源/工程目录（如 `xen init demo` 的脚手架或
+    // 装 .so 的扩展目录）不算，否则会遮蔽同名已安装包/扩展。
+    std::function<bool(const std::string&)> looksLikeNs = [&](const std::string& dirp) -> bool {
+        DIR* d = opendir(dirp.c_str());
+        if (!d) return false;
+        bool hit = false;
+        struct dirent* ent;
+        while ((ent = readdir(d)) != nullptr) {
+            std::string nm = ent->d_name;
+            if (nm == "." || nm == "..") continue;
+            std::string p = dirp + "/" + nm;
+            struct stat st;
+            if (stat(p.c_str(), &st) != 0) continue;
+            if (S_ISREG(st.st_mode)) {
+                if (nm.size() > 2 && nm.compare(nm.size() - 2, 2, ".x") == 0) { hit = true; break; }
+            } else if (S_ISDIR(st.st_mode)) {
+                if (existsFile(p + "/__init__.x") || looksLikeNs(p)) { hit = true; break; }
+            }
+        }
+        closedir(d);
+        return hit;
+    };
+    for (auto& root : roots) {
+        std::string rp = joinPath(root, rel);
+        struct stat st;
+        if (stat(rp.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            // 既是工程根（x.mod.json/x.json）又不含子模块的，不作为命名空间包
+            bool projectRoot = existsFile(rp + "/x.mod.json") || existsFile(rp + "/x.json");
+            if (!projectRoot && looksLikeNs(rp)) {
+                isNamespace = true;
+                return rp;
+            }
+        }
+    }
+    return std::string();
+}
+
 uint32_t Compiler::registerModule(const std::string& modName, const std::string& fromFile, int line) {
-    auto it = opts.moduleNameCache.find(modName);
+    size_t dots = 0;
+    std::string rest;
+    splitModuleDots(modName, dots, rest);
+
+    // 相对名以「起点目录 + 原名」作缓存键，避免不同目录的 ".m" 互相串
+    std::string cacheKey = modName;
+    if (dots > 0) {
+        auto slash = fromFile.find_last_of('/');
+        std::string dir = slash == std::string::npos ? std::string() : fromFile.substr(0, slash);
+        cacheKey = "@rel:" + dir + "|" + modName;
+    }
+    auto it = opts.moduleNameCache.find(cacheKey);
     if (it != opts.moduleNameCache.end()) return it->second;
 
-    if (isBuiltinModuleName(modName)) {
+    if (dots == 0 && isBuiltinModuleName(modName)) {
         IRModuleEntry e;
         e.name = modName;
         e.kind = IRMOD_BUILTIN;
         prog.modules.push_back(e);
         uint32_t idx = (uint32_t)(prog.modules.size() - 1);
-        opts.moduleNameCache[modName] = idx;
+        opts.moduleNameCache[cacheKey] = idx;
         return idx;
     }
 
-    // 文件模块：a.b → a/b.x
-    std::string rel = modName;
-    for (char& c : rel) if (c == '.') c += '/';   // '.'(46) → '/'(47)
-    rel += ".x";
+    bool isPkg = false, isNs = false;
+    std::string found = resolveModuleFile(modName, fromFile, isPkg, isNs);
 
-    std::string found;
-    auto tryDir = [&](const std::string& dir) {
-        if (!found.empty()) return;
-        std::string path = dir.empty() ? rel : dir + "/" + rel;
-        FILE* f = fopen(path.c_str(), "rb");
-        if (f) { fclose(f); found = path; }
-    };
-    // 当前文件所在目录
-    auto slash = fromFile.find_last_of('/');
-    tryDir(slash == std::string::npos ? std::string() : fromFile.substr(0, slash));
-    for (auto& d : opts.searchDirs) tryDir(d);
+    // 命名空间目录（无 __init__.x 的目录）不得遮蔽同名已安装包/原生包：
+    // 例如 `xen init demo` 会在当前目录留下 demo/ 脚手架目录，若仅凭
+    // "目录存在" 就判为命名空间包，已安装的 demo 包会变成空模块。
+    if (isNs && dots == 0) {
+        std::vector<uint8_t> pkBytes;
+        std::string soPath;
+        if (pkgFindInstalledExport(modName, pkBytes) || pkgFindInstalledSo(modName, &soPath)) {
+            found.clear();
+            isNs = false;
+        }
+    }
+
+    // 同一文件（绝对路径）经不同名字导入时共享同一模块条目
+    if (!found.empty() && !isNs) {
+        auto pit = modulePathCache.find(found);
+        if (pit != modulePathCache.end()) {
+            opts.moduleNameCache[cacheKey] = pit->second;
+            return pit->second;
+        }
+    } else if (isNs) {
+        auto pit = modulePathCache.find(found);
+        if (pit != modulePathCache.end()) {
+            opts.moduleNameCache[cacheKey] = pit->second;
+            return pit->second;
+        }
+    }
 
     if (found.empty()) {
         // 未知模块 → 按内置模块处理（运行时由扩展或注册表提供；否则 ImportError）
@@ -3094,31 +3492,38 @@ uint32_t Compiler::registerModule(const std::string& modName, const std::string&
         e.kind = IRMOD_BUILTIN;
         prog.modules.push_back(e);
         uint32_t idx = (uint32_t)(prog.modules.size() - 1);
-        opts.moduleNameCache[modName] = idx;
+        opts.moduleNameCache[cacheKey] = idx;
         return idx;
     }
-    if (opts.sourceLog) opts.sourceLog->push_back(found);
+    if (opts.sourceLog && !isNs) opts.sourceLog->push_back(found);
 
     // 先占位（防循环 import），编译后填充 func_idx
     IRModuleEntry e;
     e.name = modName;
     e.kind = IRMOD_FILE;
-    e.path = found;
+    e.path = isNs ? std::string() : found;
     prog.modules.push_back(e);
     uint32_t modIdx = (uint32_t)(prog.modules.size() - 1);
-    opts.moduleNameCache[modName] = modIdx;
+    opts.moduleNameCache[cacheKey] = modIdx;
+    modulePathCache[found] = modIdx;
 
-    std::string src = opts.readFile(found);
     std::string prevFile = curFile;
-    curFile = found;
     // 子模块编译失败时标注「是在哪个文件的哪一行导入的」——否则用户只看到一个
     // 陌生文件的错误行号，会误以为是自己正在看的那份源码。
     std::string viaSite = fromFile + ":" + std::to_string(line);
     uint32_t fnIdx = 0;
     try {
-        fnIdx = compileModuleSource(src, found);
-    } catch (XError& e) {
-        if (e.via.empty()) e.via = viaSite;
+        if (isNs) {
+            // 命名空间包：目录存在但没有 __init__.x，合成空模块
+            curFile = fromFile;
+            fnIdx = compileModuleSource("", modName);
+        } else {
+            std::string src = opts.readFile(found);
+            curFile = found;
+            fnIdx = compileModuleSource(src, found);
+        }
+    } catch (XError& ex) {
+        if (ex.via.empty()) ex.via = viaSite;
         curFile = prevFile;
         throw;
     }
@@ -3175,17 +3580,76 @@ uint32_t Compiler::compileModuleSource(const std::string& src, const std::string
         }
     }
 
-    // import 预处理：注册模块（递归编译），避免代码生成期间 prog.funcs 增长
+    // import 预处理：注册模块（递归编译），避免代码生成期间 prog.funcs 增长。
+    // 嵌套 import 会递归进入该函数，先保存/清空本层状态，退出时恢复。
+    auto savedImportMap = std::move(importMapStorage);
+    auto* savedPending = pendingImportMap;
+    auto savedDirectBind = std::move(directModuleBind);
+    auto savedDirectPkg = std::move(directModulePkg);
     importMapStorage.clear();
+    directModuleBind.clear();
+    directModulePkg.clear();
+    pendingImportMap = nullptr;
+
+    auto isRealModule = [&](uint32_t idx) {
+        return idx < prog.modules.size() && prog.modules[idx].kind != IRMOD_BUILTIN;
+    };
+
     for (auto* cn : mod->walk()) {
         auto* n = const_cast<AST*>(cn);
         if (auto* im = dynamic_cast<Import*>(n)) {
-            for (auto* a : im->names)
-                if (auto* al = dynamic_cast<Alias*>(a))
+            for (auto* a : im->names) {
+                if (auto* al = dynamic_cast<Alias*>(a)) {
+                    // 点路径/相对路径模块的各级前缀也注册（import a.b 需要绑定顶层包 a，
+                    // 并把子模块挂到父包命名空间上）。
+                    for (auto& pfx : modulePrefixes(al->name))
+                        registerModule(pfx, name, im->line);
                     importMapStorage[al] = registerModule(al->name, name, im->line);
+                }
+            }
         } else if (auto* imf = dynamic_cast<ImportFrom*>(n)) {
-            uint32_t midx = registerModule(imf->module, name, imf->line);
-            for (auto* a : imf->names) importMapStorage[a] = midx;
+            size_t dots = 0;
+            std::string rest;
+            splitModuleDots(imf->module, dots, rest);
+            if (dots > 0 && rest.empty()) {
+                // from . import m / from .. import m：
+                // 包自身可能没有 __init__.x；每个导入名优先解析为同目录/上跳目录下的子模块
+                uint32_t pkgIdx = registerModule(imf->module, name, imf->line);
+                bool pkgValid = isRealModule(pkgIdx);
+                for (auto* a : imf->names) {
+                    auto* al = dynamic_cast<Alias*>(a);
+                    if (!al) continue;
+                    if (al->name == "*") { importMapStorage[al] = pkgIdx; continue; }
+                    std::string subName = imf->module + al->name;
+                    uint32_t subIdx = registerModule(subName, name, imf->line);
+                    if (isRealModule(subIdx)) {
+                        directModuleBind[al] = subIdx;
+                        if (pkgValid) directModulePkg[al] = pkgIdx;
+                        importMapStorage[al] = subIdx;
+                    } else {
+                        importMapStorage[al] = pkgIdx;
+                    }
+                }
+            } else {
+                uint32_t midx = registerModule(imf->module, name, imf->line);
+                for (auto* a : imf->names) {
+                    auto* al = dynamic_cast<Alias*>(a);
+                    if (!al) continue;
+                    importMapStorage[a] = midx;
+                    if (al->name == "*") continue;
+                    // from pkg import sub：若 pkg 下的 sub 是真实子模块，直接绑定模块对象
+                    // （与 Python 一致地自动导入子模块并挂到包命名空间）
+                    if (dots == 0 && midx < prog.modules.size() &&
+                        prog.modules[midx].kind == IRMOD_FILE) {
+                        uint32_t subIdx = registerModule(imf->module + "." + al->name, name, imf->line);
+                        if (isRealModule(subIdx)) {
+                            directModuleBind[al] = subIdx;
+                            directModulePkg[al] = midx;
+                            importMapStorage[al] = subIdx;
+                        }
+                    }
+                }
+            }
         }
     }
     pendingImportMap = &importMapStorage;
@@ -3198,7 +3662,10 @@ uint32_t Compiler::compileModuleSource(const std::string& src, const std::string
     };
     genAll(ctx);
 
-    pendingImportMap = nullptr;
+    pendingImportMap = savedPending;
+    importMapStorage = std::move(savedImportMap);
+    directModuleBind = std::move(savedDirectBind);
+    directModulePkg = std::move(savedDirectPkg);
     uint32_t mainIdx = ctx->irIdx;
     rootCtx = prevRoot;
     typeAliases = savedAliases;
@@ -3241,6 +3708,9 @@ IRProgram Compiler::compileSource(const std::string& src, const std::string& sou
     prog = IRProgram{};
     opts.moduleNameCache.clear();
     opts.moduleCache.clear();
+    modulePathCache.clear();
+    directModuleBind.clear();
+    directModulePkg.clear();
     curFile = sourceName;
     prog.source_name = sourceName;
     // exportMode：重名检查只针对导出面文件本身（被 import 的子模块不查）
