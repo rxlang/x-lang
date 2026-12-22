@@ -118,6 +118,7 @@ private:
     void collectScopes(ast::AST* node, FnCtx* ctx);
     void resolveScope(FnCtx* ctx);
     void resolveInScope(Scope* s);
+    void propagateFreeVars(FnCtx* ctx);
 
     // 代码生成
     void assignIRIndices(FnCtx* ctx);
@@ -202,7 +203,9 @@ private:
     friend class ScopeBuilder;
 };
 
-// 类型注解 → 可读字符串（如 List[int]）
-std::string typeReprStr(ast::AST* n);
+// 类型注解 → 可读字符串（如 List[int]）；aliases 非空时编译期展开类型别名
+std::string typeReprStr(ast::AST* n,
+                        const std::unordered_map<std::string, ast::AST*>* aliases = nullptr,
+                        std::unordered_set<std::string>* seen = nullptr);
 
 } // namespace lax

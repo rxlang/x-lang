@@ -637,8 +637,32 @@ void Compiler::resolveInScope(Scope* s) {
     }
 }
 
+// 方法与类体的词法父（Scope::parent）跳过类作用域，但运行时闭包 cell 沿
+// FnCtx::parent 物理嵌套链逐层传递：outer(cell) → class body(derefs) → 方法(derefs)。
+// 因此把每个 freevar 沿物理父链补到真正持有 cell 的祖先之前，否则 collectCells
+// 会在类体帧/中间函数帧里找不到该 cell，报「闭包变量绑定失败」。
+void Compiler::propagateFreeVars(FnCtx* ctx) {
+    for (auto& fv : ctx->scope->freevars) {
+        for (FnCtx* p = ctx->parent; p; p = p->parent) {
+            bool ownsCell = false;
+            for (auto& cv : p->scope->cellvars) if (cv == fv) { ownsCell = true; break; }
+            if (ownsCell) break;   // cell 已在此作用域，透传链到此为止
+            bool has = false;
+            for (auto& existing : p->scope->freevars) if (existing == fv) { has = true; break; }
+            if (!has) {
+                VarInfo vi;
+                vi.kind = VarKind::Free;
+                vi.index = (int)p->scope->freevars.size();
+                p->scope->freevars.push_back(fv);
+                if (!p->scope->vars.count(fv)) p->scope->vars[fv] = vi;
+            }
+        }
+    }
+}
+
 void Compiler::resolveScope(FnCtx* ctx) {
     resolveInScope(ctx->scope);
+    propagateFreeVars(ctx);
     for (auto* ch : ctx->children) resolveScope(ch);
 }
 
@@ -1362,7 +1386,7 @@ void Compiler::genStmt(AST* node, Gen& g) {
         }
         // 注解存元数据（编译期字符串化）
         if (auto* nm = dynamic_cast<Name*>(s->target)) {
-            std::string anno = typeReprStr(s->annotation);
+            std::string anno = typeReprStr(s->annotation, &typeAliases);
             uint32_t annoIdx = addStrConst(anno);
             uint32_t nameIdx = prog.addName(nm->id);
             if (g.ctx->isModule) prog.moduleVarAnnots.push_back({nameIdx, annoIdx});
@@ -1794,7 +1818,7 @@ void Compiler::genStmt(AST* node, Gen& g) {
             if (simple) {
                 emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName(bindName));
             } else {
-                emitConst(g, typeReprStr(ty));
+                emitConst(g, typeReprStr(ty, &typeAliases));
             }
             emitStoreName(g, s->name, s->line);
         }
@@ -1866,16 +1890,31 @@ Compiler::FnCtx* Compiler::findCtxFor(FnCtx* from, AST* node) {
 }
 
 // ---------------------------------------------------------------- 类型注解字符串化
-std::string typeReprStr(AST* n) {
+// aliases 非空时，把 `type X = T` 定义的别名在编译期展开为 T 的字符串表示；
+// seen 记录已展开的别名，防止 type A = B / type B = A 循环展开。
+static std::string typeReprStrImpl(AST* n,
+                                   const std::unordered_map<std::string, AST*>* aliases,
+                                   std::unordered_set<std::string> seen) {
     if (!n) return "";
+    auto expandAlias = [&](const std::string& name, std::string& out) -> bool {
+        if (!aliases) return false;
+        auto it = aliases->find(name);
+        if (it == aliases->end() || seen.count(name)) return false;
+        auto nextSeen = seen;
+        nextSeen.insert(name);
+        out = typeReprStrImpl(it->second, aliases, nextSeen);
+        return true;
+    };
     // ---- 新类型节点 ----
     if (auto* tn = dynamic_cast<TypeName*>(n)) {
+        std::string expanded;
+        if (tn->typeArgs.empty() && expandAlias(tn->name, expanded)) return expanded;
         std::string s = tn->name;
         if (!tn->typeArgs.empty()) {
             s += "<";
             for (size_t i = 0; i < tn->typeArgs.size(); i++) {
                 if (i) s += ", ";
-                s += typeReprStr(tn->typeArgs[i]);
+                s += typeReprStrImpl(tn->typeArgs[i], aliases, seen);
             }
             s += ">";
         }
@@ -1890,12 +1929,13 @@ std::string typeReprStr(AST* n) {
         if (auto* p = std::get_if<bool>(&tl->value)) return *p ? "true" : "false";
         return "null";
     }
-    if (auto* to = dynamic_cast<TypeOptional*>(n)) return typeReprStr(to->inner) + "?";
+    if (auto* to = dynamic_cast<TypeOptional*>(n))
+        return typeReprStrImpl(to->inner, aliases, seen) + "?";
     if (auto* tu = dynamic_cast<TypeUnion*>(n)) {
         std::string s;
         for (size_t i = 0; i < tu->types.size(); i++) {
             if (i) s += " | ";
-            s += typeReprStr(tu->types[i]);
+            s += typeReprStrImpl(tu->types[i], aliases, seen);
         }
         return s;
     }
@@ -1903,35 +1943,41 @@ std::string typeReprStr(AST* n) {
         std::string s;
         for (size_t i = 0; i < ti->types.size(); i++) {
             if (i) s += " & ";
-            s += typeReprStr(ti->types[i]);
+            s += typeReprStrImpl(ti->types[i], aliases, seen);
         }
         return s;
     }
-    if (auto* tk = dynamic_cast<TypeKeyof*>(n)) return "keyof " + typeReprStr(tk->inner);
+    if (auto* tk = dynamic_cast<TypeKeyof*>(n))
+        return "keyof " + typeReprStrImpl(tk->inner, aliases, seen);
     if (auto* tq = dynamic_cast<TypeQuery*>(n)) {
         return "typeof " + (tq->expr ? tq->expr->repr() : std::string("?"));
     }
     if (auto* tc = dynamic_cast<TypeConditional*>(n)) {
         // 编译期简化：无法判定时返回 then 分支（宽松）
-        return typeReprStr(tc->thenType);
+        return typeReprStrImpl(tc->thenType, aliases, seen);
     }
     if (auto* tm = dynamic_cast<TypeMapped*>(n)) {
-        return "{[" + tm->keyVar + " in " + typeReprStr(tm->sourceType) + "]: " +
-               typeReprStr(tm->valueType) + "}";
+        return "{[" + tm->keyVar + " in " + typeReprStrImpl(tm->sourceType, aliases, seen) + "]: " +
+               typeReprStrImpl(tm->valueType, aliases, seen) + "}";
     }
     if (auto* ti2 = dynamic_cast<TypeInfer*>(n)) return "infer " + ti2->name;
     if (auto* tt = dynamic_cast<TypeTemplate*>(n)) {
         std::string s = "`";
         for (size_t i = 0; i < tt->literals.size(); i++) {
             s += tt->literals[i];
-            if (i < tt->types.size()) s += "${" + typeReprStr(tt->types[i]) + "}";
+            if (i < tt->types.size()) s += "${" + typeReprStrImpl(tt->types[i], aliases, seen) + "}";
         }
         return s + "`";
     }
-    if (auto* ct = dynamic_cast<ChanType*>(n)) return "chan " + typeReprStr(ct->elem);
-    if (auto* nm = dynamic_cast<Name*>(n)) return nm->id;
+    if (auto* ct = dynamic_cast<ChanType*>(n))
+        return "chan " + typeReprStrImpl(ct->elem, aliases, seen);
+    if (auto* nm = dynamic_cast<Name*>(n)) {
+        std::string expanded;
+        if (expandAlias(nm->id, expanded)) return expanded;
+        return nm->id;
+    }
     if (auto* at = dynamic_cast<Attribute*>(n))
-        return typeReprStr(at->value) + "." + at->attr;
+        return typeReprStrImpl(at->value, aliases, seen) + "." + at->attr;
     if (auto* c = dynamic_cast<Constant*>(n)) {
         if (auto* p = std::get_if<std::string>(&c->value)) return *p;
         if (auto* p = std::get_if<int64_t>(&c->value)) return std::to_string(*p);
@@ -1942,26 +1988,32 @@ std::string typeReprStr(AST* n) {
         return "None";
     }
     if (auto* sb = dynamic_cast<Subscript*>(n)) {
-        std::string base = typeReprStr(sb->value);
+        std::string base = typeReprStrImpl(sb->value, aliases, seen);
         if (auto* t = dynamic_cast<Tuple*>(sb->index)) {
             std::string inner;
             for (size_t i = 0; i < t->elts.size(); i++) {
                 if (i) inner += ", ";
-                inner += typeReprStr(t->elts[i]);
+                inner += typeReprStrImpl(t->elts[i], aliases, seen);
             }
             return base + "[" + inner + "]";
         }
-        return base + "[" + typeReprStr(sb->index) + "]";
+        return base + "[" + typeReprStrImpl(sb->index, aliases, seen) + "]";
     }
     if (auto* t = dynamic_cast<Tuple*>(n)) {
         std::string s;
         for (size_t i = 0; i < t->elts.size(); i++) {
             if (i) s += ", ";
-            s += typeReprStr(t->elts[i]);
+            s += typeReprStrImpl(t->elts[i], aliases, seen);
         }
         return "(" + s + (t->elts.size() == 1 ? "," : "") + ")";
     }
     return n->repr();
+}
+
+std::string typeReprStr(AST* n,
+                        const std::unordered_map<std::string, AST*>* aliases,
+                        std::unordered_set<std::string>* seen) {
+    return typeReprStrImpl(n, aliases, seen ? *seen : std::unordered_set<std::string>{});
 }
 
 // 下标/切片值生成
@@ -2278,7 +2330,7 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
     // ==================== 新特性表达式 ====================
     if (auto* ta = dynamic_cast<TypeAssert*>(node)) {
         genExpr(ta->value, g, true);
-        std::string desc = typeReprStr(ta->type);
+        std::string desc = typeReprStr(ta->type, &typeAliases);
         emit(g, OP_TYPE_CHECK);
         emitU32(g, addStrConst(desc));
         emitU8(g, ta->satisfies ? 1 : 0);
@@ -2311,7 +2363,7 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
     }
     if (auto* io = dynamic_cast<Instanceof*>(node)) {
         genExpr(io->value, g, true);
-        std::string desc = typeReprStr(io->type);
+        std::string desc = typeReprStr(io->type, &typeAliases);
         emit(g, OP_TYPE_CHECK);
         emitU32(g, addStrConst(desc));
         emitU8(g, 2);   // instanceof
@@ -2320,14 +2372,14 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
     }
     if (auto* tn = dynamic_cast<TypeName*>(node)) {
         // 类型字面量（表达式上下文）→ 类型描述字符串
-        if (needValue) emitConst(g, typeReprStr(tn));
+        if (needValue) emitConst(g, typeReprStr(tn, &typeAliases));
         return;
     }
     if (dynamic_cast<TypeUnion*>(node) || dynamic_cast<TypeIntersect*>(node) ||
         dynamic_cast<TypeOptional*>(node) || dynamic_cast<TypeLiteral*>(node) ||
         dynamic_cast<TypeKeyof*>(node) || dynamic_cast<TypeTemplate*>(node) ||
         dynamic_cast<ChanType*>(node) || dynamic_cast<TypeQuery*>(node)) {
-        if (needValue) emitConst(g, typeReprStr(node));
+        if (needValue) emitConst(g, typeReprStr(node, &typeAliases));
         return;
     }
     if (auto* lc = dynamic_cast<ListComp*>(node)) {
@@ -2678,12 +2730,12 @@ void Compiler::genFunction(FnCtx* ctx) {
         auto& f = prog.funcs[idx];
         f.doc_idx = extractDoc(fd->body);
         f.type_params = fd->type_params;
-        if (fd->returns) f.return_anno_idx = addStrConst(typeReprStr(fd->returns));
+        if (fd->returns) f.return_anno_idx = addStrConst(typeReprStr(fd->returns, &typeAliases));
         auto* args = dynamic_cast<arguments*>(fd->args);
         if (args) {
             for (auto* a : args->args) {
                 auto* A = dynamic_cast<arg*>(a);
-                if (A && A->annotation) f.param_anno_idx.push_back(addStrConst(typeReprStr(A->annotation)));
+                if (A && A->annotation) f.param_anno_idx.push_back(addStrConst(typeReprStr(A->annotation, &typeAliases)));
                 else f.param_anno_idx.push_back(UINT32_MAX);
             }
         }
@@ -3009,8 +3061,15 @@ uint32_t Compiler::compileModuleSource(const std::string& src, const std::string
     }
 
     FnCtx* prevRoot = rootCtx;
+    auto savedAliases = typeAliases;   // 模块级别名表隔离，避免递归 import 互相污染
     FnCtx* ctx = buildCtxTree(mod);
     rootCtx = ctx;
+
+    // 类型别名预收集：使 `type X = T` 在编译期对全模块可见（含先使用后定义）
+    for (auto* cn : mod->walk()) {
+        if (auto* ta = dynamic_cast<TypeAlias*>(const_cast<AST*>(cn)))
+            typeAliases[ta->name] = ta->type;
+    }
 
     // pass1：global 声明覆盖（自顶向下）
     std::function<void(FnCtx*)> passG = [&](FnCtx* c) {
@@ -3063,6 +3122,7 @@ uint32_t Compiler::compileModuleSource(const std::string& src, const std::string
     pendingImportMap = nullptr;
     uint32_t mainIdx = ctx->irIdx;
     rootCtx = prevRoot;
+    typeAliases = savedAliases;
     return mainIdx;
 }
 

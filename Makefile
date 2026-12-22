@@ -176,7 +176,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
-	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x; do \
+	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x \
+	          tests/type_alias_closure.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -200,6 +201,11 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	if [ $$rc -eq 1 ] && echo "$$out" | grep -q '整数常量超出 64 位有符号范围'; then \
 		echo "  [PASS] 整数字面量溢出被拒绝"; \
 	else echo "  [FAIL] 整数字面量溢出检查: rc=$$rc $$out"; exit 1; fi
+	@# 实现限制：必填仅关键字参数（无默认值）由编译器显式拒绝
+	@out=$$($(BUILD)/xen run tests/kwonly_required_rejected.x 2>&1); rc=$$?; \
+	if [ $$rc -eq 1 ] && echo "$$out" | grep -q '仅关键字参数 .* 必须有默认值'; then \
+		echo "  [PASS] 必填仅关键字参数按限制拒绝"; \
+	else echo "  [FAIL] 必填仅关键字参数限制检查: rc=$$rc $$out"; exit 1; fi
 	@echo "== JIT 一致性 =="
 	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
 	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
@@ -208,7 +214,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
-	          tests/random_module.x tests/bytearray.x tests/fixes.x; do \
+	          tests/random_module.x tests/bytearray.x tests/fixes.x \
+	          tests/type_alias_closure.x; do \
 		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
 		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
 		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \

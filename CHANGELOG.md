@@ -4,6 +4,14 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（类型别名编译期展开 + nonlocal 跨类 cell 链）
+
+- 修复：`type X = T` 此前仅注册运行时名，`typeReprStr` 对 `TypeName` 直接返回名字，导致 `42 satisfies MyInt` / `3.7 as MyInt` 失败。现 `typeReprStr` 支持传入别名表并在编译期递归展开（链式别名、联合/可空等复合类型、注解、`as`/`satisfies`/`instanceof` 均生效，带 `seen` 环保护）；`compileModuleSource` 预收集全模块别名且按模块隔离，支持先使用后定义。
+- 修复：方法与类体的词法父（`Scope::parent`）跳过类作用域，但运行时闭包 cell 沿 `FnCtx::parent` 物理嵌套链逐层传递，导致 `nonlocal` 跳过 class 后类体帧/中间函数帧缺少 freevar，`collectCells` 报「闭包变量绑定失败」。新增 `Compiler::propagateFreeVars`，把每个 freevar 沿物理父链补到真正持有 cell 的祖先之前；覆盖 `nonlocal` 读写、类体内嵌函数直接读外层、多层函数/类嵌套及类属性同名场景。
+- 修复：`_x_` `.e` 缓存此前仅按源码 path+mtime+size 指纹，升级 xen 后旧 IR 仍会命中，掩盖新编译器的修复。缓存头升至 ver=2，加入编译器构建标识（`LAX_BUILD_DATE`），旧缓存自动失效。
+- 文档明确实现限制：必填的仅关键字参数（如 `def f(a, *, k)`，无默认值）暂不支持，编译期显式拒绝；仅支持带默认值的 `def f(a, *, k=1)`，需必填语义可用 `def f(a, *, k=None)` 并在函数体内校验。见 `docs/FEATURES.md`、`docs/api/LANGUAGE.md`。
+- 新增 `tests/type_alias_closure.x`（接入功能测试与 JIT 一致性）、`tests/kwonly_required_rejected.x`（接入编译期拒绝检查），全套 `make test` 通过。
+
 ### 2026-12-22（defer 异常/生成器 + 装箱自定义运算）
 
 - 修复：defer 此前仅在 `OP_RETURN` 执行，未捕获异常展开与生成器耗尽时均不执行。提取 `VM::runDefers`（LIFO、吞掉 defer 内异常），在 `propagateExc` 与 `catch(RuntimeError&)`/`catch(...)` 弹帧前统一调用；`GeneratorObj` 增加 `defers` 字段，yield 保存、resume 恢复，生成器正常/异常耗尽时执行。多层调用栈按内→外展开，defer 内异常不覆盖原异常或返回值；生成器提前丢弃不触发（无 close/终结器）。含 defer 的函数不进 JIT，全部走解释器。

@@ -419,8 +419,21 @@ bool xeRead(const std::vector<uint8_t>& blob, XePkg& out, std::string* err) {
 }
 
 // ---------------------------------------------------------------- _x_ 缓存
-// 格式: "XECCH\0\0\0" | u32 ver | u32 nsrc | nsrc × { u16 pathLen | path | i64 mtime | u64 size }
-//       | u32 irLen | irBytes
+// 格式: "XECCH\0\0\0" | u32 ver | u16 buildLen | buildId | u32 nsrc
+//       | nsrc × { u16 pathLen | path | i64 mtime | u64 size } | u32 irLen | irBytes
+// buildId 取当前可执行文件（xen）的 mtime+size：升级/重编 xen 后旧 IR 缓存
+// 自动失效，避免新编译器的修复被旧缓存掩盖（仅靠源码 mtime+size 指纹
+// 无法感知编译器自身变化）。非 Linux 平台回退到构建时间标识。
+static std::string xcacheBuildId() {
+    int64_t mtime = 0; uint64_t size = 0;
+    if (fileStat("/proc/self/exe", mtime, size))
+        return strfmt("exe:", mtime, ":", size);
+#ifdef LAX_BUILD_DATE
+    return LAX_BUILD_DATE;
+#else
+    return "dev";
+#endif
+}
 static std::string cachePathFor(const std::string& entryPath) {
     return pathJoin(pathJoin(dirName(entryPath), "_x_"), baseNameNoExt(entryPath) + ".e");
 }
@@ -433,7 +446,10 @@ bool xcacheLoad(const std::string& entryPath, std::vector<uint8_t>& irOut) {
     if (memcmp(blob.data(), magic, 8) != 0) return false;
     r.off = 8;
     uint32_t ver = r.u32();
-    if (ver != 1) return false;
+    if (ver != 2) return false;
+    uint16_t blen = r.u16();
+    std::string bid = r.str(blen);
+    if (r.bad || bid != xcacheBuildId()) return false;
     uint32_t nsrc = r.u32();
     if (r.bad || nsrc > 4096) return false;
     for (uint32_t i = 0; i < nsrc; i++) {
@@ -458,7 +474,10 @@ void xcacheStore(const std::string& entryPath, const std::vector<uint8_t>& irByt
     std::vector<uint8_t> b;
     const char magic[8] = {'X', 'E', 'C', 'C', 'H', '\0', '\0', '\0'};
     b.insert(b.end(), magic, magic + 8);
-    putU32(b, 1);
+    putU32(b, 2);
+    std::string bid = xcacheBuildId();
+    putU16(b, (uint16_t)bid.size());
+    b.insert(b.end(), bid.begin(), bid.end());
     // 指纹按路径去重排序，保证同一组源码总产出同一份缓存布局
     std::vector<std::string> uniq = sources;
     std::sort(uniq.begin(), uniq.end());
