@@ -4,6 +4,16 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（字符串字面量/UTF-8 切片/textwrap/异常接口边界修复）
+
+- 逐项检查三引号 `"""`、`f"..."`、`r"..."`、`textwrap`、切片 / `split`/`join`/`replace`/`trim`、`try/except/else/finally` + `except E`、`raise`/裸 `raise`、自定义异常类，修复 4 处真实缺陷并补齐 `trim`：
+- 修复：字符串下标、切片、`len` 与迭代按 UTF-8 字节进行，中文产生 U+FFFD 乱码（`"你好世界abc"[0:2]`、`[::-1]`、`len("你好") == 6`）。现统一按 Unicode 码点（`utf8Next`/`utf8CharCount`/`utf8Chars`），`bytearray`/`bytes` 保持字节语义。
+- 修复：`rf"..."` / `fr"..."` 双前缀字符串无法识别（词法器 `doublePrefix` 分支位于要求紧跟引号的条件内，永不可达）。现正确解析 raw+f-string 组合。
+- 修复：`textwrap.wrap` / `fill` 宽度按字节计，中文折行过早。改为按码点计宽。
+- 修复：自定义异常类实例缺 `e.type` / `e.args`（与内建 `ExceptionObj` 接口及文档不一致），现补齐。
+- 补齐：`str.trim([chars])` 作为 `strip` 别名。
+- 新增 `tests/strings_exceptions.x`，接入功能测试与 JIT 一致性，`make test` 全绿。
+
 ### 2026-12-22（文件/路径/UTF-8 AST/元编程边界修复）
 
 - 逐项检查 `open`/`with`、`file`/`dir`/`path`（`read_text`/`write_text`/`exists`/`join`/`normalize`/`walk`）、UTF-8 字符串 `ast.parse/dump/walk`、`tokenize`、`compile/exec/eval/locals/globals`，修复 4 处真实缺陷并补齐 2 个路径函数：

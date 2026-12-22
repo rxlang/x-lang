@@ -98,4 +98,36 @@ inline std::string jsonEscape(const std::string& s) {
     return out;
 }
 
+// UTF-8 码点推进：给定码点起始字节偏移 i，返回下一个码点的起始偏移。
+// 非法/孤立的续字节或截断的多字节序列按单字节推进，避免死循环与越界读取。
+inline size_t utf8Next(const std::string& s, size_t i) {
+    if (i >= s.size()) return s.size();
+    unsigned char c = (unsigned char)s[i];
+    size_t extra = 0;
+    if ((c & 0xE0) == 0xC0) extra = 1;
+    else if ((c & 0xF0) == 0xE0) extra = 2;
+    else if ((c & 0xF8) == 0xF0) extra = 3;
+    else return i + 1;   // ASCII 或孤立续字节
+    if (i + 1 + extra > s.size()) return i + 1;   // 尾部截断
+    for (size_t k = 1; k <= extra; k++)
+        if (((unsigned char)s[i + k] & 0xC0) != 0x80) return i + 1;   // 非法续字节
+    return i + 1 + extra;
+}
+
+inline size_t utf8CharCount(const std::string& s) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.size(); i = utf8Next(s, i)) n++;
+    return n;
+}
+
+inline std::vector<std::string> utf8Chars(const std::string& s) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < s.size();) {
+        size_t j = utf8Next(s, i);
+        out.push_back(s.substr(i, j - i));
+        i = j;
+    }
+    return out;
+}
+
 } // namespace lax

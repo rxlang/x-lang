@@ -98,7 +98,7 @@ void registerBuiltins(VM& vm) {
         Value v = argAt(a, 0, "obj");
         if (v.isObj()) {
             switch (v.u.obj->type) {
-                case ObjType::Str: return Value((int64_t)v.as<StrObj>()->s.size());
+                case ObjType::Str: return Value((int64_t)utf8CharCount(v.as<StrObj>()->s));
                 case ObjType::List: return Value((int64_t)v.as<ListObj>()->items.size());
                 case ObjType::Tuple: return Value((int64_t)v.as<TupleObj>()->items.size());
                 case ObjType::Dict: return Value((int64_t)v.as<DictObj>()->entries.size());

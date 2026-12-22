@@ -55,9 +55,10 @@ c = """三引号
 多行字符串"""
 d = r"\d+"                      # 原始串，不转义
 e = f"Hello, {name}! {1+2}"     # 插值串，{} 内为表达式
+g = rf"\d+={n}"                 # 原始插值串（rf / fr 均可）
 ```
 
-支持常见转义：`\n`、`\t`、`\r`、`\\`、`\"`、`\'` 等。
+支持常见转义：`\n`、`\t`、`\r`、`\\`、`\"`、`\'` 等。字符串按 UTF-8 Unicode 字符计长、下标与切片（`len("你好") == 2`、`"你好世界"[::-1] == "界世好你"`）；`bytearray` / `bytes` 按字节语义。
 
 ### 1.5 字面量容器
 
@@ -611,6 +612,8 @@ Exception ├ ArithmeticError ── ZeroDivisionError / OverflowError
 
 异常对象接口：`str(e)` → 消息、`repr(e)` → `ValueError('坏值')`、
 `e.type` / `e.message` / `e.args`、`type(e)` → 异常类、`isinstance(e, ValueError)`。
+自定义异常类（继承内建异常）的实例同样提供 `e.type` / `e.message` / `e.args`，
+`str(e)` 取其 `message`（不调用自定义 `__str__`），`repr(e)` 返回 `<类名 object>`。
 
 内置的运行时错误（除零、越界、缺键、未定义名、类型错误、断言失败…）与 `raise`
 走同一条通路，因此同样可以捕获。

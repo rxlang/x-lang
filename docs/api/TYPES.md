@@ -4,13 +4,15 @@
 
 ## 1. 字符串 `str`
 
+字符串以 UTF-8 存储，`len` / 下标 / 切片 / 迭代均按 Unicode 字符（码点）计；`bytearray` / `bytes` 按字节计。
+
 ### 大小写与空白
 
 | 方法 | 说明 |
 |------|------|
 | `upper()` / `lower()` | 转大写/小写 |
 | `title()` / `capitalize()` | 标题化/首字母大写 |
-| `strip([chars])` / `lstrip([chars])` / `rstrip([chars])` | 去除两端/左/右空白或指定字符 |
+| `strip([chars])` / `trim([chars])` / `lstrip([chars])` / `rstrip([chars])` | 去除两端/左/右空白或指定字符（`trim` 为 `strip` 别名） |
 | `center(width[, fill])` / `zfill(width)` | 居中填充/左补零 |
 | `expandtabs([tabsize])` | 展开制表符，默认 8 |
 

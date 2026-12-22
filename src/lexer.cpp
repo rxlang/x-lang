@@ -409,20 +409,28 @@ std::vector<Token> Lexer::tokenize() {
             lastWasNewline = false;
             continue;
         }
-        if ((c == 'r' || c == 'f' || c == 'R' || c == 'F') &&
-            (peek() == '"' || peek() == '\'')) {
+        if (c == 'r' || c == 'R' || c == 'f' || c == 'F') {
             bool raw = (c == 'r' || c == 'R');
             bool fstr = (c == 'f' || c == 'F');
-            char p2 = peek(), p3 = peek(2);
-            bool doublePrefix = ((p2 == 'r' || p2 == 'R' || p2 == 'f' || p2 == 'F') &&
-                                 (p3 == '"' || p3 == '\''));
-            if (doublePrefix) {
-                if (p2 == 'r' || p2 == 'R') raw = true;
-                if (p2 == 'f' || p2 == 'F') fstr = true;
-                advance(); advance();
-            } else {
-                advance();
+            char p1 = peek();
+            int quoteOff = 1;
+            if (p1 == 'r' || p1 == 'R' || p1 == 'f' || p1 == 'F') {
+                // 双前缀 rf / fr：仅当第二前缀后紧跟引号时生效，否则按普通标识符
+                char p2 = peek(2);
+                if (p2 != '"' && p2 != '\'') {
+                    out.push_back(readName());
+                    lastWasNewline = false;
+                    continue;
+                }
+                if (p1 == 'r' || p1 == 'R') raw = true;
+                if (p1 == 'f' || p1 == 'F') fstr = true;
+                quoteOff = 2;
+            } else if (p1 != '"' && p1 != '\'') {
+                out.push_back(readName());
+                lastWasNewline = false;
+                continue;
             }
+            for (int k = 0; k < quoteOff; k++) advance();
             Token t = readString('\0');
             t.raw = raw; t.fstring = fstr;
             if (raw) t.strVal = t.text;   // raw：保留原始内容

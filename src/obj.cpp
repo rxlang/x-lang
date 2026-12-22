@@ -730,18 +730,20 @@ static bool normalizeIndex(int64_t i, size_t len, size_t& out) {
 bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
     (void)vm;
     if (container.isObj() && container.u.obj->type == ObjType::Str) {
-        auto& s = container.as<StrObj>()->s;
+        // 字符串按 UTF-8 码点索引/切片（Python 语义）；bytearray/bytes 才按字节。
+        std::vector<std::string> chars = utf8Chars(container.as<StrObj>()->s);
+        int64_t len = (int64_t)chars.size();
         if (idx.isInt()) {
-            size_t i;
-            if (!normalizeIndex(idx.u.i, s.size(), i)) {
+            int64_t i = idx.u.i;
+            if (i < 0) i += len;
+            if (i < 0 || i >= len) {
                 vm.runtimeError(strfmt("IndexError: 字符串下标越界: ", idx.u.i));
             }
-            out = Value(makeStr(std::string(1, s[i])));
+            out = Value(makeStr(chars[(size_t)i]));
             return true;
         }
         if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
             auto* sl = idx.as<SliceObj>();
-            int64_t len = (int64_t)s.size();
             int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
             if (step == 0) vm.runtimeError("ValueError: 切片步长不能为 0");
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
@@ -759,9 +761,9 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             stop = fix(stop);
             std::string r;
             if (step > 0)
-                for (int64_t i = start; i < stop; i += step) r += s[i];
+                for (int64_t i = start; i < stop; i += step) r += chars[(size_t)i];
             else
-                for (int64_t i = start; i > stop; i += step) r += s[i];
+                for (int64_t i = start; i > stop; i += step) r += chars[(size_t)i];
             out = Value(makeStr(r));
             return true;
         }
@@ -1179,6 +1181,9 @@ const std::unordered_map<std::string, NativeMethod>& strMethods() {
             if (b == std::string::npos) return Value(makeStr(""));
             size_t e = str.find_last_not_of(set);
             return Value(makeStr(str.substr(b, e - b + 1)));
+        }},
+        {"trim", [](VM& vm, Value s, CallArgs& a) -> Value {
+            return strMethods().at("strip")(vm, s, a);
         }},
         {"lstrip", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
@@ -3166,6 +3171,21 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         if (name == "__methods__" && inst->cls && inst->cls->isConcept) {
             out = conceptMethodsValue(inst->cls); return true;
         }
+        // 自定义异常类实例：与内建 ExceptionObj 对齐的 e.type / e.args 接口
+        // （e.message 由用户 __init__ 自行设置；实例槽已在上面优先命中）
+        if (inst->cls && inst->cls->isException) {
+            if (name == "type" || name == "exc_type" || name == "__name__") {
+                out = Value(makeStr(inst->cls->name));
+                return true;
+            }
+            if (name == "args") {
+                auto* l = new ListObj();
+                Value* mv = inst->attr(LAX_UID("message"));
+                if (mv && !mv->isNone()) l->items.push_back(*mv);
+                out = Value(l);
+                return true;
+            }
+        }
         if (uid == kUidClass) {
             // cls 是借来的裸指针，必须 acquire（incref）后再交给 Value，
             // 否则 Value 析构时会把类的引用计数减到 0 —— 第二次访问 __class__ 即 UAF。
@@ -4154,7 +4174,9 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
         case IteratorObj::StrIt: {
             auto& s = it->src.as<StrObj>()->s;
             if (it->index >= s.size()) return false;
-            out = Value(makeStr(std::string(1, s[it->index++])));
+            size_t next = utf8Next(s, it->index);
+            out = Value(makeStr(s.substr(it->index, next - it->index)));
+            it->index = next;
             hasValue = true;
             return true;
         }

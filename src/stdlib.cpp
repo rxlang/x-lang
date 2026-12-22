@@ -1746,7 +1746,7 @@ static ModuleObj* modTextwrap(VM& vm) {
         std::vector<Value> out; std::string cur;
         std::istringstream is(text); std::string word;
         while (is >> word) {
-            if (!cur.empty() && cur.size() + 1 + word.size() > (size_t)width) {
+            if (!cur.empty() && utf8CharCount(cur) + 1 + utf8CharCount(word) > (size_t)width) {
                 out.push_back(Value(new StrObj(cur))); cur = word;
             } else { if (!cur.empty()) cur += ' '; cur += word; }
         }
@@ -1767,7 +1767,7 @@ static Value modTextwrapWrapHelper(VM& vm, CallArgs& a) {
     std::vector<Value> out; std::string cur;
     std::istringstream is(text); std::string word;
     while (is >> word) {
-        if (!cur.empty() && cur.size() + 1 + word.size() > (size_t)width) {
+        if (!cur.empty() && utf8CharCount(cur) + 1 + utf8CharCount(word) > (size_t)width) {
             out.push_back(Value(new StrObj(cur))); cur = word;
         } else { if (!cur.empty()) cur += ' '; cur += word; }
     }
