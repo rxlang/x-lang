@@ -372,7 +372,9 @@ class Circle(Shape):
         return 3.14
 ```
 
-`class C(Interface):` 会在编译期检查接口方法是否齐全，缺失则报编译错误。
+`class C implements Interface:` 会在编译期检查接口方法是否齐全，缺失则报编译错误；
+括号形式的 `class C(Interface):` 只建立基类继承与反射元数据（`C.__bases__` / `interfaces`），
+不做方法齐全的编译期检查。
 
 ### 6.3 枚举
 

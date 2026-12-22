@@ -149,6 +149,9 @@ private:
     void genCompLevel(Gen& g, const std::vector<ast::AST*>& gens, size_t level,
                       ast::AST* elt, uint8_t buildOp, const char* methodName,
                       const std::vector<ast::AST*>& extraKeys);
+    // 收集循环目标中的所有绑定名（Name / Tuple / List 解包），对其中被 cell 化的变量发
+    // OP_RESET_CELL，保证推导式/生成器表达式每轮迭代的 cell 独立（Python 3 语义）。
+    void resetTargetCells(ast::AST* target, Gen& g);
     // 推导式函数体（独立作用域）：建容器 + 展开 genCompLevel + 返回容器
     void genCompBody(ast::AST* node, Gen& g);
     // 供 genCompBody 使用的辅助：MAKE_FUNCTION + CALL 一个推导式子函数

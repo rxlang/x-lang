@@ -4,6 +4,14 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（推导式 cell 化补全 + 局部类 super + 接口文档对齐）
+
+- 核对「class/参数属性、interface/implements、enum、super()、list/dict/tuple/set、Object {...}、推导式 cell 化」逐项实现状态，修复 3 处真实缺口：
+- 修复：推导式 cell 化此前只对简单 `Name` 循环目标发 `OP_RESET_CELL`，解包目标 `[lambda: a for a, b in pairs]` 得到 `[3,3,3]`；生成器表达式 `list(lambda: i for i in range(3))` 完全未重置 cell，得到 `[2,2,2]`。新增 `Compiler::resetTargetCells` 递归收集目标中的所有绑定名（Name/Tuple/List）并对 Cell 变量重置，覆盖列表/集合/字典推导式与生成器表达式，均符合 Python 3 每轮独立 cell 语义。
+- 修复：类定义在函数内部时，方法里的零参 `super()` 编译期改写为 `Base.method(self, ...)`，但基类 `Base` 是 AST 隐式引用（源码无对应 Name 节点），作用域解析未登记 reads，导致外层局部基类退化为全局查找而报 `NameError`。`ScopeBuilder::visitClassDef` 现对含零参 `super()` 的方法把直接基类名字注入其 reads，使其正确解析为外层 cell/free。
+- 文档：`docs/api/LANGUAGE.md`、`docs/FEATURES.md` 修正接口检查表述——编译期方法齐全检查仅对 `class C implements I:` 子句生效，括号形式的 `class C(I):` 仅建立继承与反射元数据（与既有语义一致）。
+- 新增 `tests/oop_comp_cell.x`（接入功能测试与 JIT 一致性），全套 `make test` 通过。
+
 ### 2026-12-22（类型别名编译期展开 + nonlocal 跨类 cell 链）
 
 - 修复：`type X = T` 此前仅注册运行时名，`typeReprStr` 对 `TypeName` 直接返回名字，导致 `42 satisfies MyInt` / `3.7 as MyInt` 失败。现 `typeReprStr` 支持传入别名表并在编译期递归展开（链式别名、联合/可空等复合类型、注解、`as`/`satisfies`/`instanceof` 均生效，带 `seen` 环保护）；`compileModuleSource` 预收集全模块别名且按模块隔离，支持先使用后定义。

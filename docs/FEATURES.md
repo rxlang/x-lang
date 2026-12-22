@@ -137,7 +137,7 @@ Exception
 ## 4. 面向对象
 
 - `class` 定义类，支持继承、实例属性、方法、`self`
-- `interface` 定义接口；`class C(I):` 的 `implements` 由编译器在编译期检查接口方法是否存在
+- `interface` 定义接口；`class C implements I:` 由编译器在编译期检查接口方法是否存在（括号形式的 `class C(I):` 仅建立继承与反射元数据，不做方法齐全检查）
 - `enum` 定义枚举，成员自动/显式赋值
 - 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
 - 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）；`isinstance(Box(7), Integer)` / `issubclass(Box, Integer)` 亦成立（类型别名指向内建标量时同样识别）。标量方法可直接调用（`Integer(5).bit_length() == 3`、`String("abc").upper() == "ABC"`），属性查找在自身与类层次未命中时回退到拆箱后的标量；自身同名成员优先，`__class__`/`__ops__`/`__dict__` 等特殊属性不被拆箱覆盖；子类自定义的 `__add__`/`__eq__` 等运算符优先于自动拆箱（无自定义运算时仍自动拆箱）

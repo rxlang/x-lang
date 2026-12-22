@@ -501,6 +501,26 @@ public:
         cur = prev;
     }
 
+    // 检测函数体内是否含零参 super() 调用（`super` / `super()` 后跟成员访问）；
+    // 这类调用在 genSuperCall 里被编译期改写为 `Base.method(self, ...)`，
+    // 其中的 Base 是 AST 隐式引用（源码里没有对应的 Name 节点）。
+    static bool usesZeroArgSuper(const ast::AST* root) {
+        if (!root) return false;
+        for (const ast::AST* p : root->walk()) {
+            auto* at = dynamic_cast<const ast::Attribute*>(p);
+            if (!at) continue;
+            const ast::AST* v = at->value;
+            if (auto* nm = dynamic_cast<const ast::Name*>(v)) {
+                if (nm->id == "super") return true;
+            } else if (auto* cl = dynamic_cast<const ast::Call*>(v)) {
+                if (auto* fn = dynamic_cast<const ast::Name*>(cl->func))
+                    if (fn->id == "super" && cl->kw_names.empty() && cl->args.size() <= 2)
+                        return true;
+            }
+        }
+        return false;
+    }
+
     void visitClassDef(ClassDef& n) override {
         bind(n.name);
         for (auto* d : n.decorator_list) visit(d);
@@ -509,6 +529,18 @@ public:
         auto* prev = cur;
         cur = child;
         visit(n.body);
+        // 若方法使用零参 super()，把直接基类的名字登记进方法作用域的 reads，
+        // 使 resolveInScope 能把外层局部基类解析为 cell/free（类定义在函数内时）。
+        // 否则 genSuperCall 的 emitLoadName 找不到基类，退化为全局查找而 NameError。
+        if (!n.bases.empty()) {
+            if (auto* bn = dynamic_cast<Name*>(n.bases[0])) {
+                for (auto* fc : child->children) {
+                    if (fc->scope && dynamic_cast<FunctionDef*>(fc->node) &&
+                        usesZeroArgSuper(fc->node))
+                        fc->scope->reads.insert(bn->id);
+                }
+            }
+        }
         cur = prev;
     }
 
@@ -3180,6 +3212,27 @@ IRProgram Compiler::compileFile(const std::string& path) {
 
 
 // ==================== 推导式编译 ====================
+// 收集循环目标中的所有绑定名（Name / Tuple / List 解包），对其中被 cell 化的变量
+// 发 OP_RESET_CELL，使每轮迭代的 cell 独立（Python 3 语义）。
+// FOR_ITER 成功时迭代器与 item 留在求值栈上；OP_RESET_CELL 只改写 cell 槽、
+// 不触碰求值栈，故可安全插在 FOR_ITER 与 bindTargetStore 之间。
+void Compiler::resetTargetCells(ast::AST* target, Gen& g) {
+    std::vector<std::string> names;
+    std::function<void(ast::AST*)> collect = [&](ast::AST* t) {
+        if (!t) return;
+        if (auto* nm = dynamic_cast<ast::Name*>(t)) { names.push_back(nm->id); return; }
+        if (auto* tup = dynamic_cast<ast::Tuple*>(t)) { for (auto* e : tup->elts) collect(e); return; }
+        if (auto* lst = dynamic_cast<ast::List*>(t)) { for (auto* e : lst->elts) collect(e); return; }
+    };
+    collect(target);
+    for (auto& nm : names) {
+        auto it = g.scope->vars.find(nm);
+        if (it != g.scope->vars.end() && it->second.kind == VarKind::Cell) {
+            emit(g, OP_RESET_CELL); emitU16(g, (uint16_t)it->second.index);
+        }
+    }
+}
+
 // 结构（单层）：
 //   BUILD_LIST 0 → slot C；<iter> GET_ITER → slot I
 // loop:
@@ -3205,14 +3258,10 @@ void Compiler::genCompLevel(Gen& g, const std::vector<AST*>& gens, size_t level,
     size_t exitJmp = emitJump(g, OP_FOR_ITER);
     // 推导式是独立作用域（见 visitComp），循环变量是该作用域的私有局部变量，
     // 不泄漏到外层。若被体内 lambda 捕获，resolve 阶段已把它标为 Cell。
-    // 每轮迭代先重置该 cell（新 CellObj），使每个 lambda 捕获到独立的迭代值——
-    // 这正是 Python 3 的 `[lambda: x for x in range(3)] == [0,1,2]` 语义。
-    if (auto* nm = dynamic_cast<Name*>(gen->target)) {
-        auto it = g.scope->vars.find(nm->id);
-        if (it != g.scope->vars.end() && it->second.kind == VarKind::Cell) {
-            emit(g, OP_RESET_CELL); emitU16(g, (uint16_t)it->second.index);
-        }
-    }
+    // 每轮迭代先重置这些 cell（新 CellObj），使每个 lambda 捕获到独立的迭代值——
+    // 这正是 Python 3 的 `[lambda: x for x in range(3)] == [0,1,2]` 语义；
+    // 解包目标（如 `for a, b in pairs`）同样对其中每个 cell 变量重置。
+    resetTargetCells(gen->target, g);
     bindTargetStore(gen->target, g);
 
     // ifs 过滤（失败 → 回到循环开始）
@@ -3274,6 +3323,9 @@ void Compiler::genGenExprLevel(Gen& g, const std::vector<AST*>& gens, size_t lev
     emit(g, OP_GET_ITER);
     size_t loopStart = g.code.size();
     size_t exitJmp = emitJump(g, OP_FOR_ITER);
+    // 生成器表达式与推导式同为 Python 3 独立 cell 语义：
+    // `list(lambda: i for i in range(3))` 应得 [0,1,2]，每轮重置循环目标的 cell。
+    resetTargetCells(gen->target, g);
     bindTargetStore(gen->target, g);
 
     std::vector<size_t> contJumps;
