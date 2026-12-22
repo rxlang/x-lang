@@ -15,7 +15,7 @@ using namespace ast;
 bool isBuiltinModuleName(const std::string& name) {
     static const char* builtins[] = {
         // 原有模块
-        "re", "sys", "os", "os.path", "argparse", "ast", "tokenize",
+        "re", "sys", "os", "os.path", "argparse", "ast", "tokenize", "peg",
         "math", "json", "time", "random",
         // 满血标准库（stdlib.cpp，单文件 C++ 库包装）
         "base64", "binascii", "hashlib", "uuid", "urllib", "urllib.parse",

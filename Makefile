@@ -178,7 +178,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
 	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
-	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x; do \
+	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -227,7 +227,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
-	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x; do \
+	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x; do \
 		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
 		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
 		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \

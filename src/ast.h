@@ -1,6 +1,7 @@
 // ast.h - x-lang AST 节点类体系（ast.AST / _fields / _field_types / Visitor）
 #pragma once
 #include "common.h"
+#include <map>
 
 namespace lax {
 namespace ast {
@@ -9,9 +10,14 @@ class AST;
 class Visitor;
 
 // 统一字段值（供反射与 dump 使用）
+struct FieldList;
 using FieldValue = std::variant<std::nullptr_t, AST*, std::vector<AST*>, std::string,
                                 int64_t, double, bool, std::vector<std::string>,
-                                std::vector<int64_t>>;
+                                std::vector<int64_t>, std::shared_ptr<FieldList>>;
+// 嵌套列表（外部语法节点字段可能是列表的列表/混合列表）
+struct FieldList {
+    std::vector<FieldValue> items;
+};
 
 // 操作符枚举
 enum BinOpType : int64_t {
@@ -114,6 +120,8 @@ public:
     LAX_VISIT_DEFAULT(ChanRecv) LAX_VISIT_DEFAULT(ChanSend)
     LAX_VISIT_DEFAULT(Try) LAX_VISIT_DEFAULT(ExceptHandler) LAX_VISIT_DEFAULT(Raise)
     LAX_VISIT_DEFAULT(With) LAX_VISIT_DEFAULT(WithItem) LAX_VISIT_DEFAULT(Del)
+    // 外部语法（PEG 等）产出的通用带位置节点
+    virtual void visitGeneric(class GenericNode& n);
 #undef LAX_VISIT_DEFAULT
 };
 
@@ -1643,6 +1651,31 @@ public:
 };
 
 
+// ---------------------------------------------------------------- 通用节点
+// 外部语法（PEG / 解析组合子）与运行时构造的语法节点：字段表动态、
+// 自带位置与源码范围（startOffset/endOffset 为码点偏移，-1 表示未知）。
+// 与内建 AST 共用同一套 dump / repr / walk / ast.walk / 反射接口。
+class GenericNode : public AST {
+public:
+    std::string tag;
+    std::vector<std::string> fieldNames;
+    std::map<std::string, FieldValue> fieldValues;
+    std::shared_ptr<std::string> source;   // 产出时的源码（.text 属性用）
+    int64_t startOffset = -1;              // 码点偏移（含）
+    int64_t endOffset = -1;                // 码点偏移（不含）
+
+    const char* clsName() const override { return tag.c_str(); }
+    void accept(Visitor& v) override { v.visitGeneric(*this); }
+    std::vector<std::string> fields() const override { return fieldNames; }
+    std::vector<std::string> fieldTypes() const override;
+    std::vector<AST*> children() const override;
+    bool getField(const std::string& name, FieldValue& out) const override;
+    bool setField(const std::string& name, const FieldValue& v) override;
+
+    // 追加/覆盖字段（首次出现时登记到 fieldNames，保持声明顺序）
+    void addField(const std::string& name, const FieldValue& v);
+};
+
 // Visitor 默认实现（需要完整节点类型）
 #define LAX_VISIT_IMPL(T) inline void Visitor::visit##T(T& n) { visit(n.children()); }
 LAX_VISIT_IMPL(Module) LAX_VISIT_IMPL(ExprStmt) LAX_VISIT_IMPL(Assign)
@@ -1677,6 +1710,7 @@ LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate)
 LAX_VISIT_IMPL(ChanRecv) LAX_VISIT_IMPL(ChanSend)
 LAX_VISIT_IMPL(Try) LAX_VISIT_IMPL(ExceptHandler) LAX_VISIT_IMPL(Raise)
 LAX_VISIT_IMPL(With) LAX_VISIT_IMPL(WithItem) LAX_VISIT_IMPL(Del)
+inline void Visitor::visitGeneric(GenericNode& n) { visit(n.children()); }
 #undef LAX_VISIT_IMPL
 
 // 所有节点类型名列表（反射用）

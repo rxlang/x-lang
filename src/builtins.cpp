@@ -949,10 +949,13 @@ ModuleObj* createExtendedModule(VM& vm, const std::string& name);
 ModuleObj* createSqlRegistryModule(VM& vm, const std::string& name);
 // 轻量动态链接（ext_api.cpp）：ffi.load 运行时 dlopen ABI2 .so
 ModuleObj* createFfiModule(VM& vm);
+// PEG / 解析组合子（pegmod.cpp，愿望清单 4.1）
+ModuleObj* createPegModule(VM& vm);
 
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (ModuleObj* ext = createExtendedModule(vm, name)) return ext;
     if (ModuleObj* sq = createSqlRegistryModule(vm, name)) return sq;
+    if (name == "peg") return createPegModule(vm);
     if (name == "ffi") return createFfiModule(vm);
     if (name == "sys") {
         auto* m = new ModuleObj("sys");
@@ -1357,9 +1360,8 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     // ---- ast 模块 ----
     if (name == "ast") {
         auto* m = new ModuleObj("ast");
-        vm.registerBuiltinInModule(m, "parse", [](VM&, CallArgs& a) -> Value {
-            std::string src = strValue(a.pos[0]);
-            std::string fn = a.pos.size() >= 2 ? strValue(a.pos[1]) : "<string>";
+        // 解析 x 自身源码 → AST 节点（内建默认语法）
+        auto parseX = [](const std::string& src, const std::string& fn) -> Value {
             try {
                 Lexer lx(src, fn);
                 Parser p(lx.tokenize(), fn);
@@ -1374,6 +1376,71 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             } catch (XError& e) {
                 throw RuntimeError(strfmt("SyntaxError: ", e.what()));
             }
+        };
+        // 可插拔语法注册表：名字 → 解析函数(src, filename) -> 节点/值
+        Value grammars(new DictObj());
+        {
+            auto* xfn = new FuncObj();
+            xfn->name = "x";
+            xfn->native = [parseX](VM&, CallArgs& a) -> Value {
+                std::string src = a.pos.empty() ? std::string() : strValue(a.pos[0]);
+                std::string fn = a.pos.size() >= 2 ? strValue(a.pos[1]) : "<string>";
+                return parseX(src, fn);
+            };
+            grammars.as<DictObj>()->set(Value(new StrObj("x")), Value(xfn));
+        }
+        auto isStrV = [](const Value& v) {
+            return v.isObj() && v.u.obj->type == ObjType::Str;
+        };
+        vm.registerBuiltinInModule(m, "parse", [parseX, grammars, isStrV](VM& vm2, CallArgs& a) -> Value {
+            if (a.pos.empty() || !isStrV(a.pos[0]))
+                throw RuntimeError("TypeError: ast.parse() 需要源码字符串");
+            std::string src = strValue(a.pos[0]);
+            std::string fn = "<string>";
+            Value grammar;
+            bool hasGrammar = false;
+            if (a.has("filename")) fn = strValue(a.get("filename", 0));
+            if (a.has("grammar")) { grammar = a.get("grammar", 0); hasGrammar = true; }
+            if (a.pos.size() >= 2) {
+                if (isStrV(a.pos[1])) fn = strValue(a.pos[1]);
+                else { grammar = a.pos[1]; hasGrammar = true; }
+            }
+            if (a.pos.size() >= 3) { grammar = a.pos[2]; hasGrammar = true; }
+            if (!hasGrammar || grammar.isNone()) return parseX(src, fn);
+            Value target = grammar;
+            if (isStrV(grammar)) {
+                std::string gname = strValue(grammar);
+                Value found;
+                if (!grammars.as<DictObj>()->get(Value(new StrObj(gname)), found) ||
+                    found.isNone())
+                    throw RuntimeError(strfmt("ValueError: 未注册的语法 '", gname, "'"));
+                target = found;
+            } else if (grammar.isObj() && grammar.u.obj->type == ObjType::Instance) {
+                // 带 .parse 方法的语法对象（例如 peg 规则）
+                Value method;
+                if (loadAttr(vm2, grammar, "parse", method)) target = method;
+            }
+            if (!target.isObj() ||
+                (target.u.obj->type != ObjType::Func &&
+                 target.u.obj->type != ObjType::BoundMethod))
+                throw RuntimeError("TypeError: grammar 须为已注册语法名、解析函数或带 parse() 的对象");
+            CallArgs ca;
+            ca.pos.push_back(Value(new StrObj(src)));
+            ca.pos.push_back(Value(new StrObj(fn)));
+            return vm2.callValue(target, ca);
+        });
+        vm.registerBuiltinInModule(m, "register_grammar", [grammars, isStrV](VM&, CallArgs& a) -> Value {
+            if (a.pos.size() < 2 || !isStrV(a.pos[0]))
+                throw RuntimeError("TypeError: ast.register_grammar(name, fn) 需要语法名与解析函数");
+            std::string gname = strValue(a.pos[0]);
+            grammars.as<DictObj>()->set(Value(new StrObj(gname)), a.pos[1]);
+            return a.pos[1];
+        });
+        vm.registerBuiltinInModule(m, "grammars", [grammars](VM&, CallArgs&) -> Value {
+            auto* l = new ListObj();
+            for (auto& e : grammars.as<DictObj>()->entries)
+                l->items.push_back(e.first);
+            return Value(l);
         });
         vm.registerBuiltinInModule(m, "dump", [](VM&, CallArgs& a) -> Value {
             Value node = a.pos[0];

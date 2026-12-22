@@ -66,6 +66,17 @@ static void valueToJSON(const FieldValue& v, int indent, std::string& out) {
         out += "]";
         return;
     }
+    if (auto* p = std::get_if<std::shared_ptr<FieldList>>(&v)) {
+        out += "[";
+        if (*p) {
+            for (size_t i = 0; i < (*p)->items.size(); i++) {
+                if (i) out += ", ";
+                valueToJSON((*p)->items[i], indent, out);
+            }
+        }
+        out += "]";
+        return;
+    }
     out += "null";
 }
 
@@ -159,6 +170,17 @@ static void valueToRepr(const FieldValue& v, std::string& out) {
         out += "]";
         return;
     }
+    if (auto* p = std::get_if<std::shared_ptr<FieldList>>(&v)) {
+        out += "[";
+        if (*p) {
+            for (size_t i = 0; i < (*p)->items.size(); i++) {
+                if (i) out += ", ";
+                valueToRepr((*p)->items[i], out);
+            }
+        }
+        out += "]";
+        return;
+    }
     out += "None";
 }
 
@@ -197,6 +219,60 @@ std::vector<const AST*> AST::walk() const {
     };
     rec(this);
     return out;
+}
+
+// ---------------------------------------------------------------- GenericNode
+std::vector<std::string> GenericNode::fieldTypes() const {
+    std::vector<std::string> out;
+    for (auto& n : fieldNames) {
+        auto it = fieldValues.find(n);
+        if (it == fieldValues.end()) { out.push_back("any"); continue; }
+        const FieldValue& v = it->second;
+        if (std::holds_alternative<AST*>(v)) out.push_back("expr");
+        else if (std::holds_alternative<std::vector<AST*>>(v)) out.push_back("expr*");
+        else if (std::holds_alternative<std::string>(v)) out.push_back("str");
+        else if (std::holds_alternative<int64_t>(v)) out.push_back("int");
+        else if (std::holds_alternative<double>(v)) out.push_back("float");
+        else if (std::holds_alternative<bool>(v)) out.push_back("bool");
+        else if (std::holds_alternative<std::vector<std::string>>(v)) out.push_back("str*");
+        else if (std::holds_alternative<std::shared_ptr<FieldList>>(v)) out.push_back("list");
+        else out.push_back("any");
+    }
+    return out;
+}
+
+std::vector<AST*> GenericNode::children() const {
+    std::vector<AST*> out;
+    std::function<void(const FieldValue&)> rec = [&](const FieldValue& v) {
+        if (auto* p = std::get_if<AST*>(&v)) { if (*p) out.push_back(*p); }
+        else if (auto* p = std::get_if<std::vector<AST*>>(&v)) {
+            for (auto* c : *p) if (c) out.push_back(c);
+        } else if (auto* p = std::get_if<std::shared_ptr<FieldList>>(&v)) {
+            if (*p) for (auto& item : (*p)->items) rec(item);
+        }
+    };
+    for (auto& n : fieldNames) {
+        auto it = fieldValues.find(n);
+        if (it != fieldValues.end()) rec(it->second);
+    }
+    return out;
+}
+
+bool GenericNode::getField(const std::string& name, FieldValue& out) const {
+    auto it = fieldValues.find(name);
+    if (it == fieldValues.end()) return false;
+    out = it->second;
+    return true;
+}
+
+bool GenericNode::setField(const std::string& name, const FieldValue& v) {
+    addField(name, v);
+    return true;
+}
+
+void GenericNode::addField(const std::string& name, const FieldValue& v) {
+    if (!fieldValues.count(name)) fieldNames.push_back(name);
+    fieldValues[name] = v;
 }
 
 std::vector<std::string> allNodeTypes() {

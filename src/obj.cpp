@@ -3147,6 +3147,13 @@ bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out)
 
 // AST 字段值 → 运行时值（节点包装共享 arena 保活）
 static Value fieldValueToValue(const ast::FieldValue& v, std::shared_ptr<void> arena) {
+    if (auto* p = std::get_if<std::shared_ptr<ast::FieldList>>(&v)) {
+        auto* r = new ListObj();
+        if (*p)
+            for (auto& item : (*p)->items)
+                r->items.push_back(fieldValueToValue(item, arena));
+        return Value(r);
+    }
     if (auto* p = std::get_if<ast::AST*>(&v)) {
         if (!*p) return Value();
         auto* o = new AstNodeObj();
@@ -3531,8 +3538,37 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         case ObjType::AstNode: {
             auto* n = static_cast<AstNodeObj*>(o);
             auto* node = static_cast<ast::AST*>(n->node);
-            if (name == "type" || name == "_type") {
+            if (name == "type" || name == "_type" || name == "kind") {
                 out = Value(makeStr(n->typeName));
+                return true;
+            }
+            // 统一位置模型（与 1.5 位置表 / 4.6 sourcemap 同一口径：行/列 1-based 按码点，
+            // 偏移 0-based 按码点）。普通编译期 AST 只有 line/col/end_*；PEG 节点另有 start/end/span/text。
+            if (name == "line") { out = Value((int64_t)node->line); return true; }
+            if (name == "col") { out = Value((int64_t)node->col); return true; }
+            if (name == "end_line") { out = Value((int64_t)node->endLine); return true; }
+            if (name == "end_col") { out = Value((int64_t)node->endCol); return true; }
+            if (name == "start" || name == "end" || name == "span" || name == "text") {
+                auto* g = dynamic_cast<ast::GenericNode*>(node);
+                if (!g || g->startOffset < 0) {
+                    if (name == "text") out = Value();
+                    else if (name == "span") out = Value();
+                    else out = Value((int64_t)-1);
+                    return true;
+                }
+                if (name == "start") { out = Value(g->startOffset); return true; }
+                if (name == "end") { out = Value(g->endOffset); return true; }
+                if (name == "span") {
+                    auto* t = new TupleObj();
+                    t->items.push_back(Value(g->startOffset));
+                    t->items.push_back(Value(g->endOffset));
+                    out = Value(t);
+                    return true;
+                }
+                if (!g->source) { out = Value(); return true; }
+                size_t b0 = utf8ByteOffset(*g->source, g->startOffset);
+                size_t b1 = utf8ByteOffset(*g->source, g->endOffset);
+                out = Value(new StrObj(g->source->substr(b0, b1 > b0 ? b1 - b0 : 0)));
                 return true;
             }
             if (name == "_fields") {
