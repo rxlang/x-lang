@@ -951,11 +951,14 @@ ModuleObj* createSqlRegistryModule(VM& vm, const std::string& name);
 ModuleObj* createFfiModule(VM& vm);
 // PEG / 解析组合子（pegmod.cpp，愿望清单 4.1）
 ModuleObj* createPegModule(VM& vm);
+// 代码准引用 / hygienic codegen（quotemod.cpp，愿望清单 4.2）
+ModuleObj* createQuoteModule(VM& vm);
 
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (ModuleObj* ext = createExtendedModule(vm, name)) return ext;
     if (ModuleObj* sq = createSqlRegistryModule(vm, name)) return sq;
     if (name == "peg") return createPegModule(vm);
+    if (name == "quote") return createQuoteModule(vm);
     if (name == "ffi") return createFfiModule(vm);
     if (name == "sys") {
         auto* m = new ModuleObj("sys");
