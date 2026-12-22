@@ -28,8 +28,15 @@ class Box(Integer):
 bx = Box(9)
 assert bx + 1 == 10
 assert isinstance(bx, Integer) and issubclass(Box, Integer)
-# 拆箱取标量（int(Integer(5)) 得标量后可调用标量方法）
-assert int(Integer(5).value) == 5
+# 拆箱后标量方法直接可用（装箱实例属性查找回退到拆箱标量）
+assert Integer(5).bit_length() == 3
+assert String("abc").upper() == "ABC"
+assert Double(3.5).is_integer() == False
+assert Box(7).bit_length() == 3          # 装箱子类继承标量方法
+assert Integer(5).value == 5             # 自身属性仍可访问
+assert Integer(5).__class__ == Integer   # 特殊属性不被拆箱覆盖
+f = Integer(6).bit_length
+assert f() == 3                          # 方法作为值取出再调用
 
 # ==================== 2. 生成器 ====================
 def gen2():

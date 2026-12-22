@@ -3113,6 +3113,9 @@ static Value conceptMethodsValue(ClassObj* cls) {
     return Value(l);
 }
 
+// 装箱值拆箱（定义见下方）；loadAttr 的兜底回退需要引用它。
+static bool unboxValue(const Value& v, Value& out);
+
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
               Value* methodSelf, uint32_t uid) {
     // 名字 id：热路径由调用方预计算（VM::nameIdOf），这里只兜底慢路径。
@@ -3409,6 +3412,16 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
         out = Value(nf);
         return true;
+    }
+    // 装箱实例（Integer(5) / class Box(Integer) 等）：自身的类方法与内建方法表
+    // 都没有该成员时，回退到拆箱后的标量再查一次，让 Integer(5).bit_length()
+    // 这类标量原生方法对装箱实例可用。methodSelf 透传，保证方法调用时 self
+    // 是拆箱后的标量（原生方法按标量 self 实现）。uid 已解析，直接透传避免重复 intern。
+    Value unboxed;
+    if (unboxValue(obj, unboxed)) {
+        // 防止用户把 .value 改成自引用（b.value = b）导致无限递归
+        if (!unboxed.isObj() || unboxed.u.obj != obj.u.obj)
+            return loadAttr(vm, unboxed, name, out, methodSelf, uid);
     }
     return false;
 }

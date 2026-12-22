@@ -4,6 +4,10 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（装箱方法转发）
+
+- 修复：装箱实例此前调不到标量原生方法（`Integer(5).bit_length()` 报 AttributeError）。`loadAttr` 在自身槽、类层次、内建方法表都未命中后，回退到拆箱后的标量再查一次，并透传 `methodSelf`；`Integer`/`Double`/`Boolean`/`String` 及其子类均可直接调用 `.bit_length()` / `.upper()` / `.is_integer()` 等。自身同名成员优先，`__class__`/`__ops__`/`__dict__` 保持装箱实例的语义；加了自引用 `.value` 的递归保护。扩展 `tests/feature_matrix.x` 装箱章节。
+
 ### 2026-12-22（特性矩阵测试）
 
 - 新增 `tests/feature_matrix.x`，针对 7 个核心特性做正向 + 边界验证并接入 `make test`：装箱（自动拆箱四则/比较、装箱子类）、生成器（`yield`/`next`/惰性/闭包/生成器表达式）、联合与可选类型（`int | string`、`T?`、`satisfies`、`!`）、泛型（`f<T>`、concept 约束 `f<T: C>`）、运算符重载（算术/比较/反向 `__radd__`）、推导式（列/集/字典、过滤、嵌套、不泄漏、cell 化）、链式比较（逐段短路、中间值只求值一次）。全套 `make test` 通过。

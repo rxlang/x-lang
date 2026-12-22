@@ -140,7 +140,7 @@ Exception
 - `interface` 定义接口；`class C(I):` 的 `implements` 由编译器在编译期检查接口方法是否存在
 - `enum` 定义枚举，成员自动/显式赋值
 - 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
-- 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）；`isinstance(Box(7), Integer)` / `issubclass(Box, Integer)` 亦成立（类型别名指向内建标量时同样识别）
+- 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）；`isinstance(Box(7), Integer)` / `issubclass(Box, Integer)` 亦成立（类型别名指向内建标量时同样识别）。标量方法可直接调用（`Integer(5).bit_length() == 3`、`String("abc").upper() == "ABC"`），属性查找在自身与类层次未命中时回退到拆箱后的标量；自身同名成员优先，`__class__`/`__ops__`/`__dict__` 等特殊属性不被拆箱覆盖
 - **运行时自描述**：`C.__ops__` 返回类重载的运算符名列表（自身及祖先显式定义的 `__add__`/`__eq__`/`__lt__` 等 dunder + 内建标量类型 `Integer`/`Double`/`Boolean`/`String` 及小写 `int`/`float`/`bool`/`str` 靠拆箱支持的隐式标量运算）；`dir(C)` 可见，实例同样可查（`x.__ops__` / `x.__class__.__ops__` / `getattr` 等价）
 - 类模式位置参数：`case Point(1, 2)` 按 `__init__` 形参推导的 `__match_args__` 顺序匹配属性；`case Point(x, y)` 按属性名匹配并绑定
 - `super()` 调用父类实现：`super().__init__(...)`、`super().method(...)`（编译期改写为
