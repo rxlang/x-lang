@@ -953,12 +953,19 @@ ModuleObj* createFfiModule(VM& vm);
 ModuleObj* createPegModule(VM& vm);
 // 代码准引用 / hygienic codegen（quotemod.cpp，愿望清单 4.2）
 ModuleObj* createQuoteModule(VM& vm);
+// Cordis 插件框架 / SPI / 动态代理（愿望清单 3 + 4.3）
+ModuleObj* createCordisModule(VM& vm);
+ModuleObj* createUtilModule(VM& vm);
+ModuleObj* createProxyModule(VM& vm);
 
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (ModuleObj* ext = createExtendedModule(vm, name)) return ext;
     if (ModuleObj* sq = createSqlRegistryModule(vm, name)) return sq;
     if (name == "peg") return createPegModule(vm);
     if (name == "quote") return createQuoteModule(vm);
+    if (name == "cordis") return createCordisModule(vm);
+    if (name == "util") return createUtilModule(vm);
+    if (name == "proxy") return createProxyModule(vm);
     if (name == "ffi") return createFfiModule(vm);
     if (name == "sys") {
         auto* m = new ModuleObj("sys");

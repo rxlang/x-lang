@@ -444,9 +444,42 @@ void VM::opLoadMethod(Frame& f, uint32_t nameIdx) {
     Value obj = opPop(f);
     Value out;
     Value self;   // 免分配的 self 回传（类的实例方法）
-    if (!loadAttr(*this, obj, name, out, &self, nameIdOf(nameIdx)))
+    if (!loadAttr(*this, obj, name, out, &self, nameIdOf(nameIdx))) {
+        // __getattr__ fallback（动态方法解析）：代理等对象按需吐出一个可调用值
+        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+            auto* inst = obj.as<InstanceObj>();
+            if (inst->cls) {
+                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                    auto it = c->methods.find(LAX_UID("__getattr__"));
+                    if (it != c->methods.end()) {
+                        BoundMethodObj* bm = new BoundMethodObj();
+                        bm->self = obj;
+                        bm->func = it->second;
+                        Value bmv(bm);
+                        CallArgs ca;
+                        ca.pos.push_back(Value(makeStr(name)));
+                        out = callValue(bmv, ca);
+                        return true;
+                    }
+                    for (auto* b : c->bases) if (find(b)) return true;
+                    return false;
+                };
+                if (find(inst->cls)) {
+                    if (out.isObj() && out.u.obj->type == ObjType::BoundMethod) {
+                        auto* bm = out.as<BoundMethodObj>();
+                        opPush(f, bm->func);
+                        opPush(f, bm->self);
+                    } else {
+                        opPush(f, out);
+                        opPush(f, Value());
+                    }
+                    return;
+                }
+            }
+        }
         throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
                                   "' 没有属性 '", name, "'"));
+    }
     if (!self.isNone()) {
         // 类方法：直接把 (函数, self) 压栈，跳过 BoundMethodObj 的分配
         opPush(f, out);
