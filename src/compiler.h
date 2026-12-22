@@ -162,6 +162,9 @@ private:
     void genPatternBind(ast::AST* pattern, Gen& g, const SubjectLoader& load);
     // 把 subject 类型的 __match_args__[i]（属性名字符串）压栈，供类模式位置参数使用
     void emitMatchArgName(Gen& g, const SubjectLoader& load, size_t index);
+    // 检查 __match_args__ 存在且长度足够；否则加入 fails 使该 case 优雅回落
+    void emitMatchArgsAvailable(Gen& g, const SubjectLoader& load, size_t need,
+                                std::vector<size_t>& fails);
     bool constFoldExpr(ast::AST* node, ast::FieldValue& out);
 
     // 工具

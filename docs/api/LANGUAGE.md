@@ -177,7 +177,8 @@ match value:
 
 **类模式**：`case Point(x=0, y=yy)` 按属性名匹配（先 `isinstance` 检查，再取属性比对）；
 `case Point(x, y)` 中的 `x` / `y` 同样是属性名，匹配成功后把属性值绑定到同名变量。
-字面量位置参数（`case Point(1, 2)`）暂不支持。
+字面量位置参数（`case Point(1, 2)`）按类 `__init__` 形参顺序推导的 `__match_args__` 依次取属性比对；
+`__match_args__` 缺失或长度不足时该 case 不匹配并回落到后续 case（不抛异常）。
 
 **`as` 绑定**：`case [a, b] as pair:` 先按内部模式匹配，再把被匹配对象整体绑定到 `pair`。
 

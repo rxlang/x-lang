@@ -238,9 +238,21 @@ void registerBuiltins(VM& vm) {
         return Value(false);
     });
 
-    vm.registerBuiltin("issubclass", [](VM&, CallArgs& a) -> Value {
+    vm.registerBuiltin("issubclass", [](VM& vm, CallArgs& a) -> Value {
         Value c = argAt(a, 0, "class");
         Value t = argAt(a, 1, "class");
+        // 元组形式 issubclass(C, (A, B))，与 isinstance(x, (A, B)) 对称
+        if (t.isObj() && t.u.obj->type == ObjType::Tuple) {
+            for (auto& e : t.as<TupleObj>()->items) {
+                CallArgs ca;
+                ca.pos.push_back(c);
+                ca.pos.push_back(e);
+                Value fn;
+                if (!vm.builtins.get(LAX_UID("issubclass"), fn)) return Value(false);
+                if (truthy(vm.callValue(fn, ca))) return Value(true);
+            }
+            return Value(false);
+        }
         if (!c.isObj() || c.u.obj->type != ObjType::Class) return Value(false);
         // object 作为根类：issubclass(任意类, object) 成立（含内建类型与装箱类）
         if (t.isObj() && t.u.obj->type == ObjType::Func &&
@@ -280,7 +292,7 @@ void registerBuiltins(VM& vm) {
         Value out;
         if (loadAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")), out))
             return out;
-        if (a.get("default", 2, Value()).tag != 0xDEAD && a.pos.size() >= 3)
+        if (a.pos.size() >= 3)
             return a.pos[2];
         if (a.has("default")) return a.get("default", 2, Value());
         vm2.runtimeError(strfmt("AttributeError: ", strValue(argAt(a, 1, "name"))));

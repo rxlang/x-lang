@@ -4,6 +4,17 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（反射/模式匹配/标签控制流边界修复）
+
+- 逐项检查 `dir/getattr/setattr/hasattr/isinstance/issubclass/type/id/callable`、`__annotations__/__match_args__/__methods__/__ops__`、`match/case`、`switch/case`、标签 `break/continue`、`if/elif/else`、`for/while`，修复 5 处真实缺陷：
+- 修复：带标签 `continue outer` 未弹出内层 `for` 的求值栈迭代器，导致 `FOR_ITER` 消费错对象、陷入死循环直至 OOM。现 `Continue` 带标签分支发 `popIters(depth + 1)` 弹掉所有比目标更内层的 for 迭代器（保留目标自身迭代器继续迭代）。
+- 修复：`match` 的 `guard` 此前在 `genPatternBind` 之前求值，`case [a, b] if a > 10:` 引用绑定名报 `NameError`。改为 test → bind → guard，guard 可正常引用模式绑定变量。
+- 修复：无 `__init__` 或无形参 `__init__` 的类做位置类模式 `case P(1, 2)` 时，`getattr(type(subject), "__match_args__")` 抛 `AttributeError` 直接崩溃。新增 `Compiler::emitMatchArgsAvailable`，在 `__match_args__` 缺失或长度不足时令该 case 失败并回落到后续 case。
+- 修复：`outer: switch ...` 中 `break outer` 报「未找到标签」——`Switch` 的 `LoopCtx` 此前未接收 `pendingLabel`。
+- 补齐：`issubclass(C, (A, B))` 支持类元组第二参数，与 `isinstance(x, (A, B))` 对称；清理 `getattr` 中恒为真的 `0xDEAD` 死判断。
+- 文档：`docs/api/LANGUAGE.md` 修正过时的「`case Point(1, 2)` 暂不支持」表述，说明 `__match_args__` 映射与缺失回落规则。
+- 新增 `tests/reflect_control.x`（接入功能测试与 JIT 一致性），全套 `make test` 通过。
+
 ### 2026-12-22（推导式 cell 化补全 + 局部类 super + 接口文档对齐）
 
 - 核对「class/参数属性、interface/implements、enum、super()、list/dict/tuple/set、Object {...}、推导式 cell 化」逐项实现状态，修复 3 处真实缺口：

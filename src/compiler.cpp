@@ -1266,6 +1266,14 @@ void Compiler::genStmt(AST* node, Gen& g) {
             for (size_t i = g.loops.size(); i-- > 0;)
                 if (g.loops[i]->label == s->label) { target = g.loops[i]; depth = i; break; }
             if (!target) err(strfmt("未找到标签 '", s->label, "'"), s->line);
+            // 带标签 continue 跳到目标循环的下一次迭代，必须弹出所有比目标更内层的
+            // for 迭代器（保留目标自身的迭代器，它要继续 FOR_ITER）。否则求值栈上
+            // 残留内层迭代器，FOR_ITER 会消费错对象导致死循环 / 栈泄漏。
+            auto popIters = [&](size_t from) {
+                for (size_t i = g.loops.size(); i-- > from;)
+                    if (g.loops[i]->isFor) emit(g, OP_POP);
+            };
+            popIters(depth + 1);
             emitFinallyInline(g, depth, false);
             target->continueJumps.push_back(emitJump(g, OP_JUMP));
         } else {
@@ -1508,11 +1516,13 @@ void Compiler::genStmt(AST* node, Gen& g) {
             auto* cse = dynamic_cast<MatchCase*>(cs);
             std::vector<size_t> fails;
             genPatternTest(cse->pattern, g, fails, loader);
+            // 先绑定模式变量再求值 guard：guard 需要能引用模式中绑定的名字
+            // （如 `case [a, b] if a > 10:`），否则会 NameError。
+            genPatternBind(cse->pattern, g, loader);
             if (cse->guard) {
                 genExpr(cse->guard, g, true);
                 fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
             }
-            genPatternBind(cse->pattern, g, loader);
             for (auto* b : cse->body) genStmt(b, g);
             endJumps.push_back(emitJump(g, OP_JUMP));
             size_t nextCase = g.code.size();
@@ -1772,7 +1782,9 @@ void Compiler::genStmt(AST* node, Gen& g) {
         int subjSlot = g.scope->allocSlot();
         genExpr(s->subject, g, true);
         emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)subjSlot);
-        LoopCtx lc;   // switch 支持 break
+        LoopCtx lc;   // switch 支持 break / 带标签 break
+        lc.label = g.pendingLabel;
+        g.pendingLabel.clear();
         g.loops.push_back(&lc);
         std::vector<size_t> endJumps;
         // 收集 default（放最后执行）
@@ -2467,6 +2479,30 @@ void Compiler::emitMatchArgName(Gen& g, const SubjectLoader& load, size_t index)
     emit(g, OP_LOAD_INDEX);                                   // [index]
 }
 
+void Compiler::emitMatchArgsAvailable(Gen& g, const SubjectLoader& load, size_t need,
+                                      std::vector<size_t>& fails) {
+    // hasattr(type(subject), "__match_args__")
+    emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("hasattr"));
+    emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("type"));
+    load(g);
+    emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
+    emitConst(g, std::string("__match_args__"));
+    emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+    fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+    // len(getattr(type(subject), "__match_args__")) >= need
+    emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("len"));
+    emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("getattr"));
+    emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("type"));
+    load(g);
+    emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
+    emitConst(g, std::string("__match_args__"));
+    emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+    emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
+    emitConst(g, (int64_t)need);
+    emit(g, OP_COMPARE_GE);
+    fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+}
+
 void Compiler::genPatternTest(AST* p, Gen& g, std::vector<size_t>& fails, const SubjectLoader& load) {
     if (auto* mv = dynamic_cast<MatchValue*>(p)) {
         load(g);
@@ -2551,6 +2587,17 @@ void Compiler::genPatternTest(AST* p, Gen& g, std::vector<size_t>& fails, const 
         emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName(mc->className));
         emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
         fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        // 若位置参数含非裸名模式（如 Point(1, 2) / Point(x, 2)），需要按
+        // __match_args__[i] 映射属性名。缺失或过短时不能抛 AttributeError，
+        // 应让本 case 失败并回落到后续 case。
+        bool needsMatchArgs = false;
+        for (auto* pat : mc->patterns) {
+            auto* sub = dynamic_cast<MatchAs*>(pat);
+            bool bareName = sub && !sub->pattern && !sub->name.empty() && sub->name != "_";
+            if (!bareName) { needsMatchArgs = true; break; }
+        }
+        if (needsMatchArgs)
+            emitMatchArgsAvailable(g, load, mc->patterns.size(), fails);
         // 位置参数：裸名（Point(x, y)）按属性名匹配；其它模式（Point(1, 2)）
         // 按 __match_args__[i] 取属性名（由类 __init__ 形参推导）。
         for (size_t i = 0; i < mc->patterns.size(); i++) {
