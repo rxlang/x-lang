@@ -122,6 +122,7 @@ public:
     // 参数已绑定后的执行（JIT 命中 / 解释执行），两条调用路径共用
     Value execFrame(FuncObj* fn, Frame& frame);
     Value execute(Frame& frame);                         // 执行帧直到 RETURN
+    void runDefers(Frame& frame);                        // LIFO 执行帧的 defer 列表
 
     // ---- 待传播异常槽 ----
     // execute 在本帧找不到 handler 时不再抛 C++ 异常，而是把异常对象放进这里

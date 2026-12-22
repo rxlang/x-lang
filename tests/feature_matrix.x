@@ -8,6 +8,7 @@
 #   5. 运算符重载（算术/比较/反射、反向运算）
 #   6. 推导式（列表/集合/字典、if 过滤、嵌套、cell 化）
 #   7. 链式比较（逐段短路、中间值只求值一次）
+#   8. defer LIFO（正常/隐式返回、异常展开、多层调用栈、生成器耗尽、defer 内异常）
 #
 # 全部为确定性断言；无异常时打印 "FEATURE MATRIX PASSED"。
 
@@ -37,6 +38,14 @@ assert Integer(5).value == 5             # 自身属性仍可访问
 assert Integer(5).__class__ == Integer   # 特殊属性不被拆箱覆盖
 f = Integer(6).bit_length
 assert f() == 3                          # 方法作为值取出再调用
+# 装箱子类自定义运算符优先于拆箱
+class MyBox(Integer):
+    def __init__(self, v): self.value = v
+    def __add__(self, o): return 999
+    def __eq__(self, o): return True
+assert MyBox(1) + 2 == 999               # 自定义 __add__ 覆盖拆箱
+assert MyBox(1) == MyBox(999)            # 自定义 __eq__ 覆盖拆箱
+assert Box(3) + Box(4) == 7              # 无自定义运算的装箱子类仍拆箱
 
 # ==================== 2. 生成器 ====================
 def gen2():
@@ -163,5 +172,100 @@ assert cnt2 == 0
 # 对照：第一段为真时第三段才求值
 assert 1 < 6 < side2()
 assert cnt2 == 1
+
+# ==================== 8. defer LIFO ====================
+dtrace = []
+def d_normal():
+    defer dtrace.append("a")
+    defer dtrace.append("b")
+    defer dtrace.append("c")
+    return 1
+assert d_normal() == 1
+assert dtrace == ["c", "b", "a"]          # 正常 return 按 LIFO
+
+# 隐式 return（无显式 return）
+dtrace2 = []
+def d_implicit():
+    defer dtrace2.append("x")
+    defer dtrace2.append("y")
+    dtrace2.append("body")
+d_implicit()
+assert dtrace2 == ["body", "y", "x"]
+
+# 异常 unwind 退出时 defer 仍按 LIFO 执行
+dtrace3 = []
+def d_exc():
+    defer dtrace3.append("a")
+    defer dtrace3.append("b")
+    raise ValueError("boom")
+try:
+    d_exc()
+except ValueError:
+    pass
+assert dtrace3 == ["b", "a"]             # 异常路径 LIFO
+
+# 异常在函数内被捕获后正常 return：defer 只执行一次
+dtrace4 = []
+def d_caught():
+    defer dtrace4.append("cleanup")
+    try:
+        raise ValueError("inner")
+    except ValueError:
+        pass
+    return 1
+assert d_caught() == 1
+assert dtrace4 == ["cleanup"]
+
+# 多层调用栈展开：各帧 defer 按从内到外执行
+dtrace5 = []
+def d_inner():
+    defer dtrace5.append("inner")
+    raise ValueError("deep")
+def d_outer():
+    defer dtrace5.append("outer")
+    d_inner()
+try:
+    d_outer()
+except ValueError:
+    pass
+assert dtrace5 == ["inner", "outer"]
+
+# defer 内抛异常不覆盖原异常 / 正常返回值
+dtrace6 = []
+def d_baddefer():
+    dtrace6.append("defer-throw")
+    raise RuntimeError("defer-boom")
+def d_orig():
+    defer d_baddefer()
+    raise ValueError("original")
+r_err = "none"
+try:
+    d_orig()
+except ValueError as e:
+    r_err = "ValueError"
+except RuntimeError:
+    r_err = "RuntimeError"
+assert r_err == "ValueError" and dtrace6 == ["defer-throw"]
+
+# 生成器耗尽（正常 / 异常）时执行 defer
+dtrace7 = []
+def d_gen():
+    defer dtrace7.append("gen-done")
+    yield 1
+    yield 2
+list(d_gen())
+assert dtrace7 == ["gen-done"]
+dtrace8 = []
+def d_gen_exc():
+    defer dtrace8.append("gen-cleanup")
+    yield 1
+    raise ValueError("gen-boom")
+gg = d_gen_exc()
+next(gg)
+try:
+    next(gg)
+except ValueError:
+    pass
+assert dtrace8 == ["gen-cleanup"]
 
 print("FEATURE MATRIX PASSED")

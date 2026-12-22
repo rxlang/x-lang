@@ -140,7 +140,7 @@ Exception
 - `interface` 定义接口；`class C(I):` 的 `implements` 由编译器在编译期检查接口方法是否存在
 - `enum` 定义枚举，成员自动/显式赋值
 - 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
-- 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）；`isinstance(Box(7), Integer)` / `issubclass(Box, Integer)` 亦成立（类型别名指向内建标量时同样识别）。标量方法可直接调用（`Integer(5).bit_length() == 3`、`String("abc").upper() == "ABC"`），属性查找在自身与类层次未命中时回退到拆箱后的标量；自身同名成员优先，`__class__`/`__ops__`/`__dict__` 等特殊属性不被拆箱覆盖
+- 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）；`isinstance(Box(7), Integer)` / `issubclass(Box, Integer)` 亦成立（类型别名指向内建标量时同样识别）。标量方法可直接调用（`Integer(5).bit_length() == 3`、`String("abc").upper() == "ABC"`），属性查找在自身与类层次未命中时回退到拆箱后的标量；自身同名成员优先，`__class__`/`__ops__`/`__dict__` 等特殊属性不被拆箱覆盖；子类自定义的 `__add__`/`__eq__` 等运算符优先于自动拆箱（无自定义运算时仍自动拆箱）
 - **运行时自描述**：`C.__ops__` 返回类重载的运算符名列表（自身及祖先显式定义的 `__add__`/`__eq__`/`__lt__` 等 dunder + 内建标量类型 `Integer`/`Double`/`Boolean`/`String` 及小写 `int`/`float`/`bool`/`str` 靠拆箱支持的隐式标量运算）；`dir(C)` 可见，实例同样可查（`x.__ops__` / `x.__class__.__ops__` / `getattr` 等价）
 - 类模式位置参数：`case Point(1, 2)` 按 `__init__` 形参推导的 `__match_args__` 顺序匹配属性；`case Point(x, y)` 按属性名匹配并绑定
 - `super()` 调用父类实现：`super().__init__(...)`、`super().method(...)`（编译期改写为
@@ -179,7 +179,7 @@ Exception
 | 通道 | `ch = make(chan int, 4)`、`ch <- v`、`<-ch` |
 | 非阻塞收发 | `ch.try_send(v)`、`ch.try_recv()` |
 | 多路选择 | `select` + `case ch <- v:`（发送）/ `case v := <-ch:`（接收并绑定）/ `case <-ch:`（接收不绑定）/ `default:` |
-| 延迟执行 | `defer f()` — 函数返回前按 LIFO 执行 |
+| 延迟执行 | `defer f()` — 函数退出前按 LIFO 执行（正常/隐式返回、未捕获异常展开、生成器耗尽均触发；defer 内异常打印后吞掉，不覆盖原异常或返回值；生成器提前丢弃不触发） |
 
 **线程安全**：对象引用计数为原子操作；全局命名空间 `ModuleObj.attrs` 加锁保护；JIT 引擎状态加锁；goroutine 标志为 `thread_local`。共享可变对象由使用者通过 `Lock` 显式同步。
 

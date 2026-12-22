@@ -3549,15 +3549,10 @@ static bool unboxValue(const Value& v, Value& out) {
 }
 
 bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
-    // 自动拆箱（装箱类型参与运算）
-    Value ua, ub;
-    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
-    if (aBox || bBox) {
-        const Value& aa = aBox ? ua : a;
-        const Value& bb = bBox ? ub : b;
-        return binaryOpValues(op, aa, bb, out, vm);
-    }
-    // 运算符重载：a.__op__(b)
+    // 运算符重载优先：a.__op__(b)
+    // 必须先于自动拆箱，否则继承内建标量类的子类（class Box(Integer)）自定义的
+    // __add__ 等会被拆箱静默绕过。普通装箱类没有自定义 dunder，loadAttr 查不到
+    // （标量方法表无运算符 dunder），会自然落到下方的拆箱路径，行为不变。
     if (a.isObj() && a.u.obj->type == ObjType::Instance) {
         const char* mm = overloadingMethod(op);
         if (mm) {
@@ -3583,6 +3578,14 @@ bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) 
                 return true;
             }
         }
+    }
+    // 自动拆箱（装箱类型参与运算）——放在自定义运算符之后
+    Value ua, ub;
+    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
+    if (aBox || bBox) {
+        const Value& aa = aBox ? ua : a;
+        const Value& bb = bBox ? ub : b;
+        return binaryOpValues(op, aa, bb, out, vm);
     }
     // 字符串拼接/重复
     if (op == OP_BINARY_ADD) {
@@ -3824,15 +3827,7 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
 
 // ---------------------------------------------------------------- 比较
 bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
-    // 自动拆箱（装箱类或其子类参与比较）
-    Value ua, ub;
-    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
-    if (aBox || bBox) {
-        const Value& aa = aBox ? ua : a;
-        const Value& bb = bBox ? ub : b;
-        return compareOpValues(op, aa, bb, out, vm);
-    }
-    // 比较运算符重载：a.__eq__(b) 等
+    // 比较运算符重载优先：a.__eq__(b) 等，必须先于自动拆箱（理由同 binaryOpValues）。
     if (a.isObj() && a.u.obj->type == ObjType::Instance) {
         const char* mm = overloadingMethod(op);
         if (mm) {
@@ -3858,6 +3853,14 @@ bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm)
                 return true;
             }
         }
+    }
+    // 自动拆箱（装箱类或其子类参与比较）——放在自定义运算符之后
+    Value ua, ub;
+    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
+    if (aBox || bBox) {
+        const Value& aa = aBox ? ua : a;
+        const Value& bb = bBox ? ub : b;
+        return compareOpValues(op, aa, bb, out, vm);
     }
     switch (op) {
         case OP_COMPARE_EQ: out = Value(equalValue(a, b)); return true;

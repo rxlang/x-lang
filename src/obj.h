@@ -481,6 +481,8 @@ struct GeneratorObj : Obj {
     std::vector<std::pair<uint32_t, uint32_t>> tryStack;
     Value curExc;
     ModuleObj* module = nullptr;
+    // 挂起期间保留的未执行 defer（生成器结束/异常时按 LIFO 执行）
+    std::vector<std::pair<Value, CallArgs>> defers;
     GeneratorObj() : Obj(ObjType::Generator) {}
 };
 

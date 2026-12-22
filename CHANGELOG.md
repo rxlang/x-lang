@@ -4,6 +4,12 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（defer 异常/生成器 + 装箱自定义运算）
+
+- 修复：defer 此前仅在 `OP_RETURN` 执行，未捕获异常展开与生成器耗尽时均不执行。提取 `VM::runDefers`（LIFO、吞掉 defer 内异常），在 `propagateExc` 与 `catch(RuntimeError&)`/`catch(...)` 弹帧前统一调用；`GeneratorObj` 增加 `defers` 字段，yield 保存、resume 恢复，生成器正常/异常耗尽时执行。多层调用栈按内→外展开，defer 内异常不覆盖原异常或返回值；生成器提前丢弃不触发（无 close/终结器）。含 defer 的函数不进 JIT，全部走解释器。
+- 修复：装箱子类自定义运算符此前被自动拆箱静默覆盖（`class MyBox(Integer): def __add__...` 不生效）。将 `binaryOpValues`/`compareOpValues` 的运算符重载分派提到拆箱之前——普通装箱类无自定义 dunder，loadAttr 查不到仍走拆箱，行为不变；自定义 `__add__`/`__eq__`/`__radd__` 等生效。
+- 扩展 `tests/feature_matrix.x` 至 8 节（新增 defer LIFO 全场景 + 装箱自定义运算覆盖），全套 `make test` 通过；更新 `docs/FEATURES.md`。
+
 ### 2026-12-22（装箱方法转发）
 
 - 修复：装箱实例此前调不到标量原生方法（`Integer(5).bit_length()` 报 AttributeError）。`loadAttr` 在自身槽、类层次、内建方法表都未命中后，回退到拆箱后的标量再查一次，并透传 `methodSelf`；`Integer`/`Double`/`Boolean`/`String` 及其子类均可直接调用 `.bit_length()` / `.upper()` / `.is_integer()` 等。自身同名成员优先，`__class__`/`__ops__`/`__dict__` 保持装箱实例的语义；加了自引用 `.value` 的递归保护。扩展 `tests/feature_matrix.x` 装箱章节。

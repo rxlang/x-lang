@@ -632,6 +632,23 @@ void VM::opUnpack(Frame& f, uint16_t n) {
     for (int i = (int)n - 1; i >= 0; i--) opPush(f, items[(size_t)i]);
 }
 
+// LIFO 执行帧的 defer 列表。先整体移出并清空，避免 defer 内部重入或异常路径重复执行；
+// defer 内抛出的异常打印后吞掉，不覆盖正常返回值或正在传播的异常（与既有 OP_RETURN 行为一致）。
+void VM::runDefers(Frame& frame) {
+    if (frame.defers.empty()) return;
+    auto defers = std::move(frame.defers);
+    frame.defers.clear();
+    for (auto it = defers.rbegin(); it != defers.rend(); ++it) {
+        try {
+            callValue(it->first, it->second);
+        } catch (XError& e) {
+            fprintf(stderr, "defer 执行错误: %s\n", e.what());
+        } catch (RaisedException& e) {
+            fprintf(stderr, "defer 执行错误: %s\n", e.what());
+        }
+    }
+}
+
 Value VM::execute(Frame& frame) {
     const IRFunc& fn = *frame.fn;
     // 剖析：本帧执行的指令数（剖析关闭时零成本）
@@ -663,6 +680,9 @@ Value VM::execute(Frame& frame) {
     auto propagateExc = [&](Value exc) -> Value {
         if (lastBacktrace.empty()) lastBacktrace = backtrace();
         bool outermost = (callStack.size() <= 1) && !inGoroutine;
+        // 异常使本帧提前退出：按 LIFO 执行 defer（此时 pendingExc 槽空闲，
+        // defer 内的子调用可安全使用它）。defer 内异常由 runDefers 吞掉。
+        runDefers(frame);
         callStack.pop_back();
         if (outermost) throw UncaughtException(exceptionToString(exc));
         setPendingExc(std::move(exc));
@@ -1062,15 +1082,7 @@ Value VM::execute(Frame& frame) {
                 }
                 case OP_RETURN: {
                     Value v = pop();
-                    // 执行 defer（LIFO）
-                    for (auto it = frame.defers.rbegin(); it != frame.defers.rend(); ++it) {
-                        try {
-                            callValue(it->first, it->second);
-                        } catch (XError& e) {
-                            fprintf(stderr, "defer 执行错误: %s\n", e.what());
-                        }
-                    }
-                    frame.defers.clear();
+                    runDefers(frame);   // LIFO
                     callStack.pop_back();
                     return v;
                 }
@@ -1088,6 +1100,7 @@ Value VM::execute(Frame& frame) {
                     g->tryStack = frame.tryStack;
                     g->curExc = frame.curExc;
                     g->module = frame.module;
+                    g->defers = std::move(frame.defers);
                     g->started = true;
                     callStack.pop_back();
                     g_yieldedValue = yielded;
@@ -1378,10 +1391,12 @@ Value VM::execute(Frame& frame) {
             continue;
         }
         if (lastBacktrace.empty()) lastBacktrace = backtrace();
+        runDefers(frame);
         callStack.pop_back();
         throw;
       } catch (...) {
         if (lastBacktrace.empty()) lastBacktrace = backtrace();
+        runDefers(frame);
         callStack.pop_back();
         throw;
       }
@@ -1954,6 +1969,7 @@ Value VM::generatorNext(GeneratorObj* g) {
         frame.locals = std::move(g->locals);
         frame.cells = std::move(g->cells);
         frame.derefs = g->derefs;
+        frame.defers = std::move(g->defers);
         frame.ip = 0;
         g->started = true;
     } else {
@@ -1965,6 +1981,7 @@ Value VM::generatorNext(GeneratorObj* g) {
         frame.tryStack = g->tryStack;
         frame.curExc = g->curExc;
         frame.module = g->module;
+        frame.defers = std::move(g->defers);
     }
     Value result = execute(frame);
     if (isExcMark(result)) {
