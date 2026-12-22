@@ -4,6 +4,17 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（文件/路径/UTF-8 AST/元编程边界修复）
+
+- 逐项检查 `open`/`with`、`file`/`dir`/`path`（`read_text`/`write_text`/`exists`/`join`/`normalize`/`walk`）、UTF-8 字符串 `ast.parse/dump/walk`、`tokenize`、`compile/exec/eval/locals/globals`，修复 4 处真实缺陷并补齐 2 个路径函数：
+- 修复：`ast.NodeVisitor.visit` / `generic_visit` 使用 `loadAttr` 取得的方法（BoundMethod 或裸 FuncObj）参数约定不一致——字节码 BoundMethod 自动注入 self、native BoundMethod 不注入，导致子类 `visit_Name(self, node)` 报参数过多或 `generic_visit` 报「visit() 需要 AST 节点」，NodeVisitor 实际不可用。现按 `BoundMethod` 是否包装 native 统一分派，visit/generic_visit 均正常工作。
+- 修复：`compile()` 遇语法错误时裸 `XError` 绕过 try/except 直接终止进程，与 `ast.parse`/`tokenize` 不一致。`VM::doCompile` 现捕获编译期 `XError` 转为 `RuntimeError("SyntaxError: ...")`，可被脚本捕获。
+- 修复：`os.path_splitext` 在整个路径上找最后一个 `.`，导致 `"/a.b/c"` → `["/a", ".b/c"]`、`.hidden` → `["", ".hidden"]`。改为只在 basename 内查找且忽略首位点。
+- 修复：文本模式 `open(p, "r")` 的 `f.read(n)` 按字节读取，会把 UTF-8 多字节字符截断产生 U+FFFD。文本模式现按 UTF-8 码点读取 n 个字符，二进制模式仍按字节。
+- 补齐：`os.path_normpath` / `os.path_normalize`（折叠 `/`、解析 `.`/`..`）与 `os.walk(top)`（返回排序后的 `[(root, dirnames, filenames), ...]`）。
+- 文档：`docs/api/STDLIB.md` 登记新增函数与 `path_splitext` 规则。
+- 新增 `tests/file_metaprogramming.x`（接入功能测试与 JIT 一致性），全套 `make test` 通过。
+
 ### 2026-12-22（反射/模式匹配/标签控制流边界修复）
 
 - 逐项检查 `dir/getattr/setattr/hasattr/isinstance/issubclass/type/id/callable`、`__annotations__/__match_args__/__methods__/__ops__`、`match/case`、`switch/case`、标签 `break/continue`、`if/elif/else`、`for/while`，修复 5 处真实缺陷：

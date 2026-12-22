@@ -1353,9 +1353,31 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             auto* visitorCls = new ClassObj();
             visitorCls->name = "NodeVisitor";
             visitorCls->isBuiltin = true;
+            // 调用 loadAttr 得到的方法（可能是 BoundMethod 或裸 FuncObj）。
+            // 注意：VM 对 BoundMethod 包装的 native 方法不自动注入 self（假定
+            // native 已捕获 self），故此处显式拆开并按需补 self；字节码 BoundMethod
+            // 则会自动注入 self，不能再重复传。
+            auto callVisitorMethod = [](VM& v, const Value& self, const Value& node,
+                                        const Value& fn) -> Value {
+                CallArgs ca;
+                if (fn.isObj() && fn.u.obj->type == ObjType::BoundMethod) {
+                    auto* bm = fn.as<BoundMethodObj>();
+                    if (bm->func.isObj() && bm->func.u.obj->type == ObjType::Func &&
+                        bm->func.as<FuncObj>()->native) {
+                        ca.pos.push_back(bm->self);
+                        ca.pos.push_back(node);
+                        return v.callValue(bm->func, ca);
+                    }
+                    ca.pos.push_back(node);
+                    return v.callValue(fn, ca);
+                }
+                ca.pos.push_back(self);
+                ca.pos.push_back(node);
+                return v.callValue(fn, ca);
+            };
             auto* visitFn = new FuncObj();
             visitFn->name = "visit";
-            visitFn->native = [](VM& v, CallArgs& a) -> Value {
+            visitFn->native = [callVisitorMethod](VM& v, CallArgs& a) -> Value {
                 Value self = a.pos[0];
                 Value node = a.pos.size() >= 2 ? a.pos[1] : Value();
                 if (!node.isObj() || node.u.obj->type != ObjType::AstNode)
@@ -1363,25 +1385,17 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
                 std::string clsName = node.as<AstNodeObj>()->typeName;
                 std::string mname = "visit_" + clsName;
                 Value method;
-                if (loadAttr(v, self, mname, method)) {
-                    CallArgs ca;
-                    ca.pos.push_back(self);
-                    ca.pos.push_back(node);
-                    return v.callValue(method, ca);
-                }
-                // generic_visit
-                CallArgs ca;
-                ca.pos.push_back(self);
-                ca.pos.push_back(node);
+                if (loadAttr(v, self, mname, method))
+                    return callVisitorMethod(v, self, node, method);
                 Value generic;
                 if (loadAttr(v, self, "generic_visit", generic))
-                    return v.callValue(generic, ca);
+                    return callVisitorMethod(v, self, node, generic);
                 return Value();
             };
             // generic_visit：遍历子节点
             auto* genericFn = new FuncObj();
             genericFn->name = "generic_visit";
-            genericFn->native = [](VM& v, CallArgs& a) -> Value {
+            genericFn->native = [callVisitorMethod](VM& v, CallArgs& a) -> Value {
                 Value self = a.pos[0];
                 Value node = a.pos.size() >= 2 ? a.pos[1] : Value();
                 if (node.isObj() && node.u.obj->type == ObjType::AstNode) {
@@ -1392,11 +1406,9 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
                         o->node = c;
                         o->typeName = c->clsName();
                         o->arena = n->arena;
-                        CallArgs ca;
-                        ca.pos.push_back(self);
-                        ca.pos.push_back(Value(o));
                         Value m;
-                        if (loadAttr(v, self, "visit", m)) v.callValue(m, ca);
+                        if (loadAttr(v, self, "visit", m))
+                            callVisitorMethod(v, self, Value(o), m);
                     }
                 }
                 return Value();

@@ -30,7 +30,9 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 | `exists(path)` / `isfile(path)` / `isdir(path)` / `getsize(path)` | 路径探测 |
 | `getenv(key[,default])` / `putenv(key,value)` | 环境变量 |
 | `getpid()` / `cpu_count()` / `urandom(n)` | 进程 / CPU / 随机字节 |
-| `path_join(*parts)` / `path_basename(p)` / `path_dirname(p)` / `path_splitext(p)` | 路径操作 |
+| `path_join(*parts)` / `path_basename(p)` / `path_dirname(p)` / `path_splitext(p)` | 路径操作（`path_splitext` 仅在 basename 内找扩展点，忽略首位点） |
+| `path_normpath(p)` / `path_normalize(p)` | 规范化路径（折叠重复 `/`、解析 `.` 与 `..`） |
+| `walk(top)` | 目录树遍历，返回 `[(root, dirnames, filenames), ...]`，名字已排序、不跟随符号链接目录 |
 | `sep` / `linesep` / `name` | 分隔符与平台名常量 |
 
 ## 3. `math` — 数学

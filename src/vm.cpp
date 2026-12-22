@@ -2141,7 +2141,16 @@ Value VM::doCompile(const std::string& src, const std::string& filename,
     Compiler c;
     // eval 模式：表达式须变成 return，doExec 才能拿到求值结果
     std::string actualSrc = (mode == "eval") ? "return (" + src + ")" : src;
-    auto progPtr = std::make_shared<IRProgram>(c.compileSource(actualSrc, filename));
+    std::shared_ptr<IRProgram> progPtr;
+    try {
+        progPtr = std::make_shared<IRProgram>(c.compileSource(actualSrc, filename));
+    } catch (RuntimeError&) {
+        throw;
+    } catch (XError& e) {
+        // 语法错误必须转成脚本层可捕获的 RuntimeError，与 ast.parse/tokenize 一致；
+        // 否则裸 XError 会绕过 try/except 直接终止进程。
+        throw RuntimeError(strfmt("SyntaxError: ", e.what()));
+    }
     auto* code = new CodeObj();
     code->prog = progPtr;
     code->funcIdx = progPtr->main_func;

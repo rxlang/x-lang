@@ -938,9 +938,74 @@ static ModuleObj* modOs(VM& vm) {
         return Value(new StrObj(pos == std::string::npos ? "" : p.substr(0, pos))); });
     vm.registerBuiltinInModule(m, "path_splitext", [](VM&, CallArgs& a) -> Value {
         std::string p = strValue(arg(a, 0, "path"));
+        // 扩展点只在 basename 内查找，且首位的点（.hidden）不算扩展名
+        size_t slash = p.find_last_of('/');
+        size_t baseStart = slash == std::string::npos ? 0 : slash + 1;
         size_t pos = p.find_last_of('.');
-        if (pos == std::string::npos) return listOf({Value(new StrObj(p)), Value(new StrObj(""))});
+        if (pos == std::string::npos || pos <= baseStart)
+            return listOf({Value(new StrObj(p)), Value(new StrObj(""))});
         return listOf({Value(new StrObj(p.substr(0, pos))), Value(new StrObj(p.substr(pos)))});
+    });
+    // 规范化路径：折叠重复 '/', 解析 '.' 与 '..'，保留根 '/' 或相对前缀
+    auto normpath = [](VM&, CallArgs& a) -> Value {
+        std::string p = strValue(arg(a, 0, "path"));
+        bool abs = !p.empty() && p[0] == '/';
+        std::vector<std::string> parts;
+        size_t i = 0;
+        while (i < p.size()) {
+            while (i < p.size() && p[i] == '/') i++;
+            size_t j = i;
+            while (j < p.size() && p[j] != '/') j++;
+            std::string seg = p.substr(i, j - i);
+            i = j;
+            if (seg.empty() || seg == ".") continue;
+            if (seg == "..") {
+                if (!parts.empty() && parts.back() != "..") parts.pop_back();
+                else if (!abs) parts.push_back("..");
+            } else parts.push_back(seg);
+        }
+        std::string out = abs ? "/" : "";
+        for (size_t k = 0; k < parts.size(); k++) {
+            if (k) out += "/";
+            out += parts[k];
+        }
+        if (out.empty()) out = ".";
+        return Value(new StrObj(out));
+    };
+    vm.registerBuiltinInModule(m, "path_normpath", normpath);
+    vm.registerBuiltinInModule(m, "path_normalize", normpath);
+    // 目录树遍历：返回 [(root, dirnames, filenames), ...]，名字已排序，不跟随符号链接目录
+    vm.registerBuiltinInModule(m, "walk", [](VM&, CallArgs& a) -> Value {
+        std::string top = strValue(arg(a, 0, "top"));
+        auto* result = new ListObj();
+        std::function<void(const std::string&)> rec = [&](const std::string& dir) {
+            std::vector<std::string> dirs, files;
+            if (DIR* d = opendir(dir.c_str())) {
+                while (struct dirent* e = readdir(d)) {
+                    std::string n = e->d_name;
+                    if (n == "." || n == "..") continue;
+                    std::string full = (!dir.empty() && dir.back() == '/') ? dir + n : dir + "/" + n;
+                    struct stat st;
+                    if (lstat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) dirs.push_back(n);
+                    else files.push_back(n);
+                }
+                closedir(d);
+            }
+            std::sort(dirs.begin(), dirs.end());
+            std::sort(files.begin(), files.end());
+            auto* dirList = new ListObj();
+            for (auto& n : dirs) dirList->items.push_back(Value(new StrObj(n)));
+            auto* fileList = new ListObj();
+            for (auto& n : files) fileList->items.push_back(Value(new StrObj(n)));
+            auto* tup = new TupleObj();
+            tup->items.push_back(Value(new StrObj(dir)));
+            tup->items.push_back(Value(dirList));
+            tup->items.push_back(Value(fileList));
+            result->items.push_back(Value(tup));
+            for (auto& n : dirs) rec((!dir.empty() && dir.back() == '/') ? dir + n : dir + "/" + n);
+        };
+        rec(top);
+        return Value(result);
     });
     setMod(m, "sep", Value(new StrObj("/")));
     setMod(m, "linesep", Value(new StrObj("\n")));

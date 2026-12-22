@@ -2099,6 +2099,29 @@ const std::unordered_map<std::string, NativeMethod>& genMethods() {
     return m;
 }
 
+// 文本模式 read(n)：按 UTF-8 码点读取 n 个字符（不截断多字节字符）
+static std::string readTextChars(FILE* fp, size_t n) {
+    std::string out;
+    size_t chars = 0;
+    while (chars < n) {
+        int c = fgetc(fp);
+        if (c == EOF) break;
+        out.push_back((char)c);
+        unsigned char uc = (unsigned char)c;
+        size_t extra = 0;
+        if ((uc & 0xE0) == 0xC0) extra = 1;
+        else if ((uc & 0xF0) == 0xE0) extra = 2;
+        else if ((uc & 0xF8) == 0xF0) extra = 3;
+        for (size_t k = 0; k < extra; k++) {
+            int cc = fgetc(fp);
+            if (cc == EOF) break;
+            out.push_back((char)cc);
+        }
+        chars++;
+    }
+    return out;
+}
+
 const std::unordered_map<std::string, NativeMethod>& fileMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"read", [](VM& vm, Value self, CallArgs& a) -> Value {
@@ -2106,6 +2129,8 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
             if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             if (a.get("size", 0, Value()).isInt()) {
                 size_t n = (size_t)a.get("size", 0, Value()).u.i;
+                if (f->mode.find('b') == std::string::npos)
+                    return Value(makeStr(readTextChars(f->fp, n)));
                 std::string buf(n, '\0');
                 size_t got = n ? fread(&buf[0], 1, n, f->fp) : 0;
                 buf.resize(got);
