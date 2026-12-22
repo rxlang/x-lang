@@ -584,14 +584,15 @@ struct PatternObj : Obj {
     static const ObjType TYPE = ObjType::Pattern;
     void* regex = nullptr;              // std::regex*
     std::string pattern;
+    int flags = 0;                      // re.DOTALL(1) | re.IGNORECASE(2) | re.MULTILINE(4)
     PatternObj() : Obj(ObjType::Pattern) {}
     ~PatternObj() override;
 };
 
 struct RegexMatchObj : Obj {
     static const ObjType TYPE = ObjType::RegexMatch;
-    void* smatch = nullptr;             // std::smatch*
-    std::string subject;
+    std::string subject;                // 原始 subject 持久副本
+    std::vector<std::pair<bool, std::pair<size_t, size_t>>> spans; // 各组的 (matched, 起始, 长度)
     PatternObj* pattern = nullptr;
     RegexMatchObj() : Obj(ObjType::RegexMatch) {}
     ~RegexMatchObj() override;
@@ -788,8 +789,22 @@ bool typeCheckDesc(VM& vm, const std::string& desc, const Value& v);
 // 运算符重载魔术方法名（OP_BINARY_ADD → "__add__" 等）
 const char* overloadingMethod(int op);
 uint32_t overloadingMethodUid(int op);   // 同上，但返回名字 id（热路径用）
-// 正则匹配创建（subject 存入对象成员，smatch 指向该持久副本）
-// mode: 0=search, 1=match(锚定开头), 2=fullmatch；失败返回 None
+// 按 flags（re.DOTALL/IGNORECASE/MULTILINE）编译正则；失败抛 RuntimeError("re.error: ...")
+void* compileRegexWithFlags(const std::string& pat, int flags);
+
+// 正则命中：组 0 为整体匹配，组 1..n 为捕获组，均为在原始 subject 中的绝对 (起始, 长度)
+struct RegexHit {
+    std::vector<std::pair<bool, std::pair<size_t, size_t>>> groups;
+};
+// mode: 0=search(首命中), 1=match(锚定开头), 2=fullmatch(整串), 3=findall(全部命中)
+std::vector<RegexHit> regexFindAll(PatternObj* p, const std::string& subj, int mode);
+// findall 的单项结果（单组取该组、多组取元组、无组取整体）
+Value regexFindallItem(const RegexHit& h, const std::string& subj);
+// sub 替换模板展开（\1..\9 与 $1..$9）
+std::string expandRegexReplacement(const std::string& repl, const RegexHit& h, const std::string& subj);
+
+// 正则匹配创建（subject 与各组绝对偏移存入对象，失败返回 None）
+// mode: 0=search, 1=match(锚定开头), 2=fullmatch
 Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode = 0);
 // 迭代
 bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue);

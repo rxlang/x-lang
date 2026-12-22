@@ -4,6 +4,14 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（re flags 跨行/大小写/多行 + 正则引擎统一）
+
+- 逐项检查 `re`（跨行、`{{ }}`、转义）、`go`/`chan`/`select`、`Lock()`、`ffi`，修复 `re` 模块 flags 长期被忽略的缺陷：
+- 修复：`re.DOTALL` / `re.IGNORECASE` / `re.MULTILINE` 三个模块常量此前仅为死常量，`compile` 与各匹配函数完全忽略 flags，无法跨行匹配或逐行锚定 `^`/`$`。现 `compile` 与 `match`/`search`/`fullmatch`/`findall`/`finditer`/`sub`/`split` 均支持位置或 `flags=` 关键字参数（可 `|` 组合）。
+- 统一正则引擎：`obj.h` 的 `PatternObj` 记录 flags，`RegexMatchObj` 改存各组在原始 subject 中的绝对偏移（不再依赖 `std::smatch` 生命周期）；`compileRegexWithFlags` / `regexFindAll` 集中处理 DOTALL（`.` → `[\s\S]`）、IGNORECASE（`icase`）与 MULTILINE（逐行匹配，`start`/`end` 为绝对偏移），消除 `builtins.cpp` 与 `obj.cpp` 两份重复实现。
+- `PatternObj` 方法补齐 `fullmatch`，与 `re` 模块接口对齐。
+- 文档 `docs/api/STDLIB.md` 补 flags 说明；新增 `tests/regex_flags.x` 接入功能测试与 JIT 一致性，`make test` 全绿。
+
 ### 2026-12-22（字符串字面量/UTF-8 切片/textwrap/异常接口边界修复）
 
 - 逐项检查三引号 `"""`、`f"..."`、`r"..."`、`textwrap`、切片 / `split`/`join`/`replace`/`trim`、`try/except/else/finally` + `except E`、`raise`/裸 `raise`、自定义异常类，修复 4 处真实缺陷并补齐 `trim`：

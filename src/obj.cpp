@@ -659,38 +659,102 @@ bool SetObj::remove(const Value& v) {
 
 PatternObj::~PatternObj() { if (regex) delete (std::regex*)regex; }
 RegexMatchObj::~RegexMatchObj() {
-    if (smatch) delete (std::smatch*)smatch;
     // makeRegexMatch / finditer 构造时 incref 过 pattern（match 对象需要保证
     // 模式活着），这里必须对称释放 —— 之前漏了，每次成功匹配泄漏一个 Pattern。
     if (pattern) pattern->decref();
 }
 
-Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode) {
-    auto* m = new RegexMatchObj();
-    m->subject = subj;   // 持久副本（smatch 将指向它）
-    m->pattern = p;
-    p->incref();
-    auto* sm = new std::smatch();
-    auto* re = static_cast<std::regex*>(p->regex);
-    bool ok = false;
+// DOTALL：C++ std::regex 的 ECMAScript 语法没有 dotall 选项，
+// 把未转义、不在字符类内的 '.' 换成 [\s\S] 即可等价匹配换行。
+static std::string preprocessRegexPattern(const std::string& pat, int flags) {
+    if (!(flags & 1)) return pat;
+    std::string out;
+    bool inClass = false;
+    for (size_t i = 0; i < pat.size(); i++) {
+        char c = pat[i];
+        if (c == '\\' && i + 1 < pat.size()) { out += c; out += pat[++i]; continue; }
+        if (c == '[') inClass = true;
+        else if (c == ']') inClass = false;
+        if (c == '.' && !inClass) out += "[\\s\\S]";
+        else out += c;
+    }
+    return out;
+}
+
+void* compileRegexWithFlags(const std::string& pat, int flags) {
     try {
-        if (mode == 1)
-            ok = std::regex_search(m->subject, *sm, *re, std::regex_constants::match_continuous);
-        else if (mode == 2)
-            ok = std::regex_match(m->subject, *sm, *re);
-        else
-            ok = std::regex_search(m->subject, *sm, *re);
+        auto opt = std::regex_constants::ECMAScript;
+        if (flags & 2) opt |= std::regex_constants::icase;   // re.IGNORECASE
+        return new std::regex(preprocessRegexPattern(pat, flags), opt);
     } catch (std::regex_error& e) {
-        delete sm;
-        m->decref();
+        throw RuntimeError(strfmt("re.error: 无效的正则 '", pat, "': ", e.what()));
+    }
+}
+
+static void collectRegexGroups(const std::smatch& sm, size_t base, RegexHit& hit) {
+    for (size_t i = 0; i < sm.size(); i++)
+        hit.groups.push_back({sm[i].matched,
+                              {base + (size_t)sm.position(i), (size_t)sm.length(i)}});
+}
+
+std::vector<RegexHit> regexFindAll(PatternObj* p, const std::string& subj, int mode) {
+    std::vector<RegexHit> out;
+    auto* re = static_cast<std::regex*>(p->regex);
+    bool multiline = (p->flags & 4) != 0;   // re.MULTILINE：^/$ 逐行生效
+
+    // 非多行只有一行（整串）；多行按 '\n' 拆行，保留各行起始绝对偏移，
+    // 行内容不含 '\n'，于是 std::regex 默认的 ^/$ 正好锚定每行首尾。
+    std::vector<std::pair<size_t, std::string>> lines;
+    if (multiline) {
+        size_t start = 0;
+        while (true) {
+            size_t nl = subj.find('\n', start);
+            if (nl == std::string::npos) { lines.push_back({start, subj.substr(start)}); break; }
+            lines.push_back({start, subj.substr(start, nl - start)});
+            start = nl + 1;
+        }
+    } else {
+        lines.push_back({0, subj});
+    }
+
+    try {
+        for (auto& [base, line] : lines) {
+            if (mode == 2) {   // fullmatch：整行（非多行即整串）
+                std::smatch sm;
+                if (std::regex_match(line, sm, *re)) {
+                    RegexHit h; collectRegexGroups(sm, base, h); out.push_back(std::move(h));
+                }
+                continue;
+            }
+            if (mode == 1) {   // match：锚定行/串首
+                std::smatch sm;
+                if (std::regex_search(line, sm, *re, std::regex_constants::match_continuous)) {
+                    RegexHit h; collectRegexGroups(sm, base, h); out.push_back(std::move(h));
+                }
+                continue;
+            }
+            // mode 0 (search 首命中) / 3 (findall 全部命中)
+            for (auto it = std::sregex_iterator(line.begin(), line.end(), *re);
+                 it != std::sregex_iterator(); ++it) {
+                RegexHit h; collectRegexGroups(*it, base, h); out.push_back(std::move(h));
+                if (mode == 0) break;
+            }
+            if (mode == 0 && !out.empty()) break;
+        }
+    } catch (std::regex_error& e) {
         throw RuntimeError(strfmt("re.error: ", e.what()));
     }
-    if (!ok) {
-        delete sm;
-        m->decref();
-        return Value();
-    }
-    m->smatch = sm;
+    return out;
+}
+
+Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode) {
+    auto hits = regexFindAll(p, subj, mode);
+    if (hits.empty()) return Value();
+    auto* m = new RegexMatchObj();
+    m->subject = subj;
+    m->pattern = p;
+    p->incref();
+    m->spans = std::move(hits[0].groups);
     return Value(m);
 }
 
@@ -2628,6 +2692,40 @@ FuncObj* stubFor(const void* nodeKey, const std::string& name, const NativeMetho
 
 // ---------------------------------------------------------------- 特殊类型方法表
 // 正则 Pattern
+// findall 的单项结果：单组取该组，多组取元组，无组取整体
+Value regexFindallItem(const RegexHit& h, const std::string& subj) {
+    auto groupStr = [&](size_t i) -> Value {
+        if (i >= h.groups.size() || !h.groups[i].first) return Value(new StrObj(""));
+        auto [pos, len] = h.groups[i].second;
+        return Value(new StrObj(subj.substr(pos, len)));
+    };
+    if (h.groups.size() == 2) return groupStr(1);
+    if (h.groups.size() > 1) {
+        auto* t = new TupleObj();
+        for (size_t i = 1; i < h.groups.size(); i++) t->items.push_back(groupStr(i));
+        return Value(t);
+    }
+    return groupStr(0);
+}
+
+// sub 替换模板展开：支持 \1..\9 与 $1..$9 组引用
+std::string expandRegexReplacement(const std::string& repl,
+                                   const RegexHit& h, const std::string& subj) {
+    std::string r;
+    for (size_t i = 0; i < repl.size(); i++) {
+        if ((repl[i] == '\\' || repl[i] == '$') && i + 1 < repl.size() &&
+            isdigit((unsigned char)repl[i + 1])) {
+            size_t g = (size_t)(repl[i + 1] - '0');
+            if (g < h.groups.size() && h.groups[g].first) {
+                auto [pos, len] = h.groups[g].second;
+                r += subj.substr(pos, len);
+            }
+            i++;
+        } else r += repl[i];
+    }
+    return r;
+}
+
 const std::unordered_map<std::string, NativeMethod>& patternMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"match", [](VM&, Value self, CallArgs& a) -> Value {
@@ -2638,22 +2736,16 @@ const std::unordered_map<std::string, NativeMethod>& patternMethods() {
             auto* p = self.as<PatternObj>();
             return makeRegexMatch(p, strValue(a.get("string", 0, Value())), 0);
         }},
+        {"fullmatch", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<PatternObj>();
+            return makeRegexMatch(p, strValue(a.get("string", 0, Value())), 2);
+        }},
         {"findall", [](VM&, Value self, CallArgs& a) -> Value {
             auto* p = self.as<PatternObj>();
             std::string subj = strValue(a.get("string", 0, Value()));
             auto* r = new ListObj();
-            auto* re = static_cast<std::regex*>(p->regex);
-            for (auto it = std::sregex_iterator(subj.begin(), subj.end(), *re);
-                 it != std::sregex_iterator(); ++it) {
-                const std::smatch& sm = *it;
-                if (sm.size() == 2) r->items.push_back(Value(new StrObj(sm[1].str())));
-                else if (sm.size() > 1) {
-                    auto* t = new TupleObj();
-                    for (size_t i = 1; i < sm.size(); i++)
-                        t->items.push_back(Value(new StrObj(sm[i].str())));
-                    r->items.push_back(Value(t));
-                } else r->items.push_back(Value(new StrObj(sm[0].str())));
-            }
+            for (auto& h : regexFindAll(p, subj, 3))
+                r->items.push_back(regexFindallItem(h, subj));
             return Value(r);
         }},
         {"sub", [](VM&, Value self, CallArgs& a) -> Value {
@@ -2662,20 +2754,11 @@ const std::unordered_map<std::string, NativeMethod>& patternMethods() {
             std::string subj = strValue(a.get("string", 1, Value()));
             std::string result;
             size_t last = 0;
-            for (auto it = std::sregex_iterator(subj.begin(), subj.end(),
-                                                *static_cast<std::regex*>(p->regex));
-                 it != std::sregex_iterator(); ++it) {
-                const std::smatch& sm = *it;
-                result += subj.substr(last, sm.position(0) - (int64_t)last);
-                for (size_t i = 0; i < repl.size(); i++) {
-                    if ((repl[i] == '\\' || repl[i] == '$') && i + 1 < repl.size() &&
-                        isdigit((unsigned char)repl[i + 1])) {
-                        int g = repl[i + 1] - '0';
-                        if (g < (int)sm.size()) result += sm[g].str();
-                        i++;
-                    } else result += repl[i];
-                }
-                last = sm.position(0) + sm.length(0);
+            for (auto& h : regexFindAll(p, subj, 3)) {
+                auto [pos, len] = h.groups[0].second;
+                result += subj.substr(last, pos - last);
+                result += expandRegexReplacement(repl, h, subj);
+                last = pos + len;
             }
             result += subj.substr(last);
             return Value(new StrObj(result));
@@ -2684,10 +2767,13 @@ const std::unordered_map<std::string, NativeMethod>& patternMethods() {
             auto* p = self.as<PatternObj>();
             std::string subj = strValue(a.get("string", 0, Value()));
             auto* r = new ListObj();
-            for (auto it = std::sregex_token_iterator(subj.begin(), subj.end(),
-                                                      *static_cast<std::regex*>(p->regex), -1);
-                 it != std::sregex_token_iterator(); ++it)
-                r->items.push_back(Value(new StrObj(it->str())));
+            size_t last = 0;
+            for (auto& h : regexFindAll(p, subj, 3)) {
+                auto [pos, len] = h.groups[0].second;
+                r->items.push_back(Value(new StrObj(subj.substr(last, pos - last))));
+                last = pos + len;
+            }
+            r->items.push_back(Value(new StrObj(subj.substr(last))));
             return Value(r);
         }},
     };
@@ -2699,35 +2785,34 @@ const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"group", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            auto& sm = *static_cast<std::smatch*>(m2->smatch);
             int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
-            if (g < 0 || g >= (int)sm.size()) return Value();
-            if (sm[g].matched) return Value(new StrObj(sm[g].str()));
-            return Value();
+            if (g < 0 || g >= (int)m2->spans.size()) return Value();
+            if (!m2->spans[g].first) return Value();
+            auto [pos, len] = m2->spans[g].second;
+            return Value(new StrObj(m2->subject.substr(pos, len)));
         }},
         {"groups", [](VM&, Value self, CallArgs&) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            auto& sm = *static_cast<std::smatch*>(m2->smatch);
             auto* r = new ListObj();
-            for (size_t i = 1; i < sm.size(); i++) {
-                if (sm[i].matched) r->items.push_back(Value(new StrObj(sm[i].str())));
-                else r->items.push_back(Value());
+            for (size_t i = 1; i < m2->spans.size(); i++) {
+                if (!m2->spans[i].first) { r->items.push_back(Value()); continue; }
+                auto [pos, len] = m2->spans[i].second;
+                r->items.push_back(Value(new StrObj(m2->subject.substr(pos, len))));
             }
             return Value(r);
         }},
         {"start", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            auto& sm = *static_cast<std::smatch*>(m2->smatch);
             int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
-            if (g < 0 || g >= (int)sm.size()) return Value((int64_t)-1);
-            return Value((int64_t)sm.position(g));
+            if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
+            return Value((int64_t)m2->spans[g].second.first);
         }},
         {"end", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            auto& sm = *static_cast<std::smatch*>(m2->smatch);
             int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
-            if (g < 0 || g >= (int)sm.size()) return Value((int64_t)-1);
-            return Value((int64_t)(sm.position(g) + sm.length(g)));
+            if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
+            auto [pos, len] = m2->spans[g].second;
+            return Value((int64_t)(pos + len));
         }},
     };
     return m;

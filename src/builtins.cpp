@@ -1103,151 +1103,119 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     // ---- re 模块 ----
     if (name == "re") {
         auto* m = new ModuleObj("re");
-        auto compileFn = [](VM&, CallArgs& a) -> Value {
-            std::string pat = strValue(a.pos[0]);
-            auto* p = new PatternObj();
-            p->pattern = pat;
-            try {
-                p->regex = new std::regex(pat);
-            } catch (std::regex_error& e) {
-                throw RuntimeError(strfmt("re.error: 无效的正则 '", pat, "': ", e.what()));
-            }
-            return Value(p);
-        };
-        setMod(m, "compile", vm.makeNative("compile", compileFn));
-
-        // 内部：取 PatternObj；若给的是字符串则临时编译一份。
-        //
-        // 返回 Value（而不是裸 PatternObj*）：临时编译出来的 PatternObj
-        // 带一个 std::regex，过去从没有释放过 —— re.search("a", s) 每调一次
-        // 泄漏一个 Pattern（20 万次失败匹配 RSS ~200MB）。交给 Value 管引用计数
-        // 之后，函数返回时自动回收。
-        auto ensurePattern = [](VM&, const Value& v) -> Value {
-            if (v.isObj() && v.u.obj->type == ObjType::Pattern) return v;
-            auto* p = new PatternObj();
-            p->pattern = strValue(v);
-            try {
-                p->regex = new std::regex(p->pattern);
-            } catch (std::regex_error& e) {
-                p->decref();
-                throw RuntimeError(strfmt("re.error: ", e.what()));
-            }
-            return Value(p);
-        };
         // 参数校验：过去 re.* 直接取 a.pos[0] / a.pos[1]，缺参就是 vector 越界
         auto needArgs = [](CallArgs& a, size_t n, const char* who) {
             if (a.pos.size() < n)
                 throw RuntimeError(strfmt("TypeError: re.", who, "() 需要 ", n, " 个参数，得到 ",
                                           a.pos.size()));
         };
+        // 可选 flags：位置参数或关键字 flags；支持 re.DOTALL/IGNORECASE/MULTILINE
+        auto flagsOf = [](CallArgs& a, size_t idx) -> int {
+            for (auto& [k, v] : a.kw)
+                if (k == "flags" && v.isInt()) return (int)v.u.i;
+            if (a.pos.size() > idx && a.pos[idx].isInt()) return (int)a.pos[idx].u.i;
+            return 0;
+        };
+        auto compileFn = [needArgs, flagsOf](VM&, CallArgs& a) -> Value {
+            needArgs(a, 1, "compile");
+            std::string pat = strValue(a.pos[0]);
+            int flags = flagsOf(a, 1);
+            void* rx = compileRegexWithFlags(pat, flags);
+            auto* p = new PatternObj();
+            p->pattern = pat; p->flags = flags; p->regex = rx;
+            return Value(p);
+        };
+        setMod(m, "compile", vm.makeNative("compile", compileFn));
 
-        vm.registerBuiltinInModule(m, "match", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+        // 内部：取 PatternObj；若给的是字符串则临时编译一份（并应用 flags）。
+        //
+        // 返回 Value（而不是裸 PatternObj*）：临时编译出来的 PatternObj
+        // 带一个 std::regex，过去从没有释放过 —— re.search("a", s) 每调一次
+        // 泄漏一个 Pattern（20 万次失败匹配 RSS ~200MB）。交给 Value 管引用计数
+        // 之后，函数返回时自动回收。
+        auto ensurePattern = [](VM&, const Value& v, int flags) -> Value {
+            std::string pat;
+            if (v.isObj() && v.u.obj->type == ObjType::Pattern) {
+                auto* p0 = v.as<PatternObj>();
+                if (flags == 0) return v;
+                pat = p0->pattern;
+            } else {
+                pat = strValue(v);
+            }
+            void* rx = compileRegexWithFlags(pat, flags);
+            auto* p = new PatternObj();
+            p->pattern = pat; p->flags = flags; p->regex = rx;
+            return Value(p);
+        };
+
+        vm.registerBuiltinInModule(m, "match", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 2, "match");
-            Value pv = ensurePattern(v, a.pos[0]);
+            Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 2));
             return makeRegexMatch(pv.as<PatternObj>(), strValue(a.pos[1]), 1);
         });
-        vm.registerBuiltinInModule(m, "search", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+        vm.registerBuiltinInModule(m, "search", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 2, "search");
-            Value pv = ensurePattern(v, a.pos[0]);
+            Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 2));
             return makeRegexMatch(pv.as<PatternObj>(), strValue(a.pos[1]), 0);
         });
-        vm.registerBuiltinInModule(m, "fullmatch", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+        vm.registerBuiltinInModule(m, "fullmatch", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 2, "fullmatch");
-            Value pv = ensurePattern(v, a.pos[0]);
+            Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 2));
             return makeRegexMatch(pv.as<PatternObj>(), strValue(a.pos[1]), 2);
         });
-        vm.registerBuiltinInModule(m, "findall", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+        vm.registerBuiltinInModule(m, "findall", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 2, "findall");
-            Value pv = ensurePattern(v, a.pos[0]);
-            PatternObj* p = pv.as<PatternObj>();
+            Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 2));
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
-            auto* re = static_cast<std::regex*>(p->regex);
-            auto begin = std::sregex_iterator(subj.begin(), subj.end(), *re);
-            auto end = std::sregex_iterator();
-            for (auto it = begin; it != end; ++it) {
-                const std::smatch& sm = *it;
-                if (sm.size() == 2) {
-                    r->items.push_back(Value(new StrObj(sm[1].str())));
-                } else if (sm.size() > 1) {
-                    auto* t = new TupleObj();
-                    for (size_t i = 1; i < sm.size(); i++)
-                        t->items.push_back(Value(new StrObj(sm[i].str())));
-                    r->items.push_back(Value(t));
-                } else {
-                    r->items.push_back(Value(new StrObj(sm[0].str())));
-                }
-            }
+            for (auto& h : regexFindAll(pv.as<PatternObj>(), subj, 3))
+                r->items.push_back(regexFindallItem(h, subj));
             return Value(r);
         });
-        vm.registerBuiltinInModule(m, "finditer", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+        vm.registerBuiltinInModule(m, "finditer", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 2, "finditer");
-            Value pv = ensurePattern(v, a.pos[0]);
+            Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 2));
             PatternObj* p = pv.as<PatternObj>();
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
-            auto* re = static_cast<std::regex*>(p->regex);
-            for (auto it = std::sregex_iterator(subj.begin(), subj.end(), *re);
-                 it != std::sregex_iterator(); ++it) {
-                size_t off = (size_t)it->position(0);
+            for (auto& h : regexFindAll(p, subj, 3)) {
                 auto* m2 = new RegexMatchObj();
                 m2->subject = subj;   // 各自独立副本
                 m2->pattern = p;
                 p->incref();
-                auto* sm = new std::smatch();
-                std::regex_search(m2->subject.cbegin() + (ptrdiff_t)off, m2->subject.cend(),
-                                  *sm, *re, std::regex_constants::match_continuous);
-                m2->smatch = sm;
+                m2->spans = h.groups;
                 r->items.push_back(Value(m2));
             }
             return Value(r);
         });
-        vm.registerBuiltinInModule(m, "sub", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+        vm.registerBuiltinInModule(m, "sub", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 3, "sub");
-            Value pv = ensurePattern(v, a.pos[0]);
-            PatternObj* p = pv.as<PatternObj>();
+            Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 3));
             std::string repl = strValue(a.pos[1]);
             std::string subj = strValue(a.pos[2]);
-            // 替换中 \1 组引用（简化：$1 或 \1）
             std::string result;
-            auto begin = std::sregex_iterator(subj.begin(), subj.end(),
-                                              *static_cast<std::regex*>(p->regex));
-            auto end = std::sregex_iterator();
             size_t last = 0;
-            for (auto it = begin; it != end; ++it) {
-                const std::smatch& sm = *it;
-                result += subj.substr(last, sm.position(0) - last);
-                // 展开替换模板
-                std::string r;
-                for (size_t i = 0; i < repl.size(); i++) {
-                    if (repl[i] == '\\' && i + 1 < repl.size() && isdigit((unsigned char)repl[i + 1])) {
-                        int g = repl[i + 1] - '0';
-                        if (g < (int)sm.size()) r += sm[g].str();
-                        i++;
-                    } else if (repl[i] == '$' && i + 1 < repl.size() &&
-                               isdigit((unsigned char)repl[i + 1])) {
-                        int g = repl[i + 1] - '0';
-                        if (g < (int)sm.size()) r += sm[g].str();
-                        i++;
-                    } else r += repl[i];
-                }
-                result += r;
-                last = sm.position(0) + sm.length(0);
+            for (auto& h : regexFindAll(pv.as<PatternObj>(), subj, 3)) {
+                auto [pos, len] = h.groups[0].second;
+                result += subj.substr(last, pos - last);
+                result += expandRegexReplacement(repl, h, subj);
+                last = pos + len;
             }
             result += subj.substr(last);
             return Value(new StrObj(result));
         });
-        vm.registerBuiltinInModule(m, "split", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+        vm.registerBuiltinInModule(m, "split", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 2, "split");
-            Value pv = ensurePattern(v, a.pos[0]);
-            PatternObj* p = pv.as<PatternObj>();
+            Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 2));
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
-            auto begin = std::sregex_token_iterator(subj.begin(), subj.end(),
-                                                     *static_cast<std::regex*>(p->regex), -1);
-            auto end = std::sregex_token_iterator();
-            for (auto it = begin; it != end; ++it)
-                r->items.push_back(Value(new StrObj(it->str())));
+            size_t last = 0;
+            for (auto& h : regexFindAll(pv.as<PatternObj>(), subj, 3)) {
+                auto [pos, len] = h.groups[0].second;
+                r->items.push_back(Value(new StrObj(subj.substr(last, pos - last))));
+                last = pos + len;
+            }
+            r->items.push_back(Value(new StrObj(subj.substr(last))));
             return Value(r);
         });
         setMod(m, "DOTALL", Value((int64_t)1));

@@ -92,6 +92,20 @@ rng.shuffle(deck)
 
 `compile` `match` `search` `fullmatch` `findall` `finditer` `sub` `split`。匹配对象支持 `group()` `groups()` `start()` `end()`。
 
+`compile` 与各匹配函数均可传可选 `flags`（第三位位置参数或 `flags=` 关键字，可 `|` 组合），与模块常量配套：
+
+| 常量 | 说明 |
+|------|------|
+| `re.DOTALL` | `.` 匹配换行（跨行匹配） |
+| `re.IGNORECASE` | 忽略大小写 |
+| `re.MULTILINE` | `^` / `$` 锚定每一行首尾 |
+
+```python
+re.findall(r"^line\d", "line1\nline2", re.MULTILINE)   # ["line1", "line2"]
+re.search(r"a.b", "a\nb", re.DOTALL)                   # 命中（. 跨行）
+re.findall(r"\{\{(\w+)\}\}", "Hi {{name}}!")           # ["name"]（{{ }} 需转义花括号）
+```
+
 ## 8. `hashlib` — 哈希（xhash.h）
 
 | 接口 | 说明 |
