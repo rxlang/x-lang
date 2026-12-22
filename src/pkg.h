@@ -38,6 +38,10 @@ bool pkgFindInstalledExport(const std::string& name, std::vector<uint8_t>& out,
 // 找到返回 true 并写入 soPath。import 未命中内置模块/export.e 时由 VM 加载。
 bool pkgFindInstalledSo(const std::string& name, std::string* soPath = nullptr);
 bool pkgReadFile(const std::string& path, std::vector<uint8_t>& out);
+// 文件指纹口径（与 XECCH 缓存一致）：存在则给秒级 mtime + size
+bool pkgFileStat(const std::string& path, int64_t& mtime, uint64_t& size);
+// 与 XECCH 相同的 buildId（当前 xen 可执行文件 mtime+size），编译器变化即整体失效
+std::string pkgBuildId();
 bool pkgWriteFile(const std::string& path, const void* data, size_t n);
 bool pkgMkdirs(const std::string& path);
 

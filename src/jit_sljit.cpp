@@ -442,6 +442,12 @@ public:
         (void)nameIdx;
         if (!c) return;
         if (!native64 || !ic) { jump(missL); return; }
+        // 多线程下 refcount 需原子操作：直接走 C++ 慢路径
+        {
+            const GlobalLayout& G = globalLayout();
+            op1(SLJIT_MOV_U8, T0, 0, SLJIT_MEM0(), G.sharedRefs);
+            jumpIfImm(SLJIT_NOT_EQUAL, T0, 0, 0, missL);
+        }
         const InstLayout& L = instLayout();
         topAddr(T0);                                  // &栈顶槽（obj）
         load64(T1, T0, 0);                            // tag
@@ -460,28 +466,26 @@ public:
         op2(SLJIT_SHL, T4, 0, T4, 0, SLJIT_IMM, 4);   // slot * 16
         jumpIf(SLJIT_GREATER_EQUAL, T4, 0, T6, 0, missL);
         op2(SLJIT_ADD, T5, 0, T5, 0, T4, 0);          // &slots[slot]
-        // 覆盖栈顶槽前必须先释放旧值（槽里通常是 obj 本身）：moveValue 是
-        // 纯位拷贝，不像 Value::operator= 那样 decref 旧内容 —— 漏掉这一步
-        // 就是给 obj 每次属性读取都凭空加一个引用，实例永不回收（LSan 直接
-        // 报 InstanceObj 泄漏）。
+        // 记下旧值（栈顶对象自身）：稍后释放
         load64(T2, T0, 0);                            // 旧 tag
         load64(T3, T0, 8);                            // 旧载荷
-        moveValue(T0, 0, T5, 0, T4, T1);              // 值 → 栈顶槽（借用，未 incref）
+        // 新值先拷到栈顶槽（暂未 incref）
+        moveValue(T0, 0, T5, 0, T4, T1);
+        // 顺序关键：先补新值引用，再释放旧对象。
+        // 槽值可能只被旧对象唯一持有（如 f().field 这种临时实例链式访问）：
+        // 先释放旧对象会连同槽值一起析构，之后再加引用就是 use-after-free。
+        load64(T4, T0, 0);                            // 新 tag
+        size_t skipInc = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T4, 0, JIT_TAG_OBJ, skipInc);
+        load64(T1, T0, 8);                            // 新载荷
+        op1(SLJIT_MOV, SLJIT_R0, 0, T1, 0);
+        emitIncrefInline();
+        bind(skipInc);
         size_t skipRel = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skipRel);
         op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
         emitReleaseInline();
         bind(skipRel);
-        // icall 会破坏全部 scratch，栈顶地址要重新算
-        topAddr(T0);
-        load64(T2, T0, 0);
-        size_t skipInc = newLabel();
-        // 补引用计数：先落到槽里再 incref，中间没有分配/回调，不存在悬空窗口
-        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skipInc);
-        load64(T3, T0, 8);
-        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
-        emitIncrefInline();
-        bind(skipInc);
         jump(doneL);
     }
 

@@ -96,7 +96,7 @@ obj = Object { name: "test", nested: [1, 2] }
 
 | 优先级 | 运算符 |
 |--------|--------|
-| 后缀 | `a[i]`、`a[i:j]`、`a.attr`、`f(...)` |
+| 后缀 | `a[i]`、`a[i:j]`、`a.attr`、`a?.attr`（None 安全属性访问，接收者缺失/为 None 时求值为 None）、`f(...)` |
 | 幂 | `**`（右结合） |
 | 一元 | `+x` `-x` `~x` `not x` |
 | 乘除 | `*` `/` `//` `%` |
@@ -107,6 +107,7 @@ obj = Object { name: "test", nested: [1, 2] }
 | 位或 | `\|` |
 | 比较 | `==` `!=` `<` `<=` `>` `>=` `is` `is not` `in` `not in`（支持链式比较 `0 <= x < 10`，中间值只求值一次） |
 | 布尔与 | `and` |
+| 空值合并 | `??`（左值为 None 时取右值，否则取左值，右值短路求值） |
 | 布尔或 | `or` |
 | 条件/λ | `x if cond else y`、`lambda ...: ...` |
 
@@ -120,6 +121,7 @@ obj = Object { name: "test", nested: [1, 2] }
 
 ```python
 x = 1
+d = {"a": 1, **other, "b": 2}   # 字典展开（后面的键覆盖前面的同名键）
 a, b = 1, 2              # 序列解包
 x: int = 42              # 带注解
 x += 1
@@ -144,6 +146,16 @@ for i in range(10):
 
 while n > 0:
     n -= 1
+```
+
+**循环 `else`**：循环体未被 `break` 中断时执行 `else` 分支（与 Python 一致）。
+
+```python
+for x in items:
+    if x == target:
+        break
+else:
+    print("not found")   # 仅在循环正常结束时执行
 ```
 
 **标签 break**：
@@ -175,6 +187,8 @@ match value:
 ```
 
 支持值模式、单例模式、序列模式（同时匹配 list 与 tuple）、映射模式、类模式、`as` 绑定、`|` 或模式、通配符 `_`。
+
+**映射剩余模式**：`case {"a": v, **rest}` 把除已列出键之外的其余键值收集进新字典 `rest`（不修改原字典；需要目标也是 dict）。
 
 **类模式**：`case Point(x=0, y=yy)` 按属性名匹配（先 `isinstance` 检查，再取属性比对）；
 `case Point(x, y)` 中的 `x` / `y` 同样是属性名，匹配成功后把属性值绑定到同名变量。
@@ -447,7 +461,7 @@ from os import getcwd, listdir
 print(os.getcwd(), argv, m.sqrt(4))
 ```
 
-- 内置模块（30 个）：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`
+- 内置模块（40 个模块名）：`sys`、`os`（含 `os.path`）、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`、`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`、`incremental`、`sourcemap`
 - 文件模块：`import mymodule` 会在当前目录（及编译搜索目录）查找 `mymodule.x`
 - 包模块：未命中内置与源码时，依次查「内嵌包 → 项目 `.x/module/` → 全局 `~/.x/module/`」
 - `from` 导入的名单可以用括号包裹并跨行书写（允许尾逗号与 `as` 别名）：
@@ -458,7 +472,18 @@ from sandbox import (Game, WALL, DOOR,
 from sandbox import Game as G
 ```
 
-目前不支持 `from m import *`（请显式列出名字）。
+支持 `from m import *`：按模块 `__all__` 列表导出，无 `__all__` 时导出所有不以 `_` 开头的顶层名字。
+
+**相对导入**：支持包内相对导入与目录包（带 `__init__.x` 的目录）：
+
+```python
+from . import sibling        # 同包模块
+from .sibling import fn      # 同包模块的名字
+from ..pkg import mod        # 上级包
+import .sibling as s         # 相对 import 形式
+```
+
+**导出面 `__all__`**：模块定义 `__all__ = ["name", ...]` 时，`from m import *` 与包导出扫描以 `__all__` 为准；未定义时导出所有不以 `_` 开头的顶层绑定。
 
 ### 8.1 包与 import 2：导出面与冲突检查
 

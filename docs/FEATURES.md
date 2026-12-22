@@ -191,13 +191,14 @@ Exception
   与当前作用域已有名字冲突报「导入名冲突」——都在编译期直接失败，不做静默覆盖
 - 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径），
   因此 `if __name__ == "__main__": main()` 可直接使用
-- **30 个内置模块**（满血版，见 [标准库](api/STDLIB.md)）：
+- **40 个内置模块名**（满血版，含别名与愿望清单能力层，见 [标准库](api/STDLIB.md)）：
   - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`（共 30 个：基础 10 + 编码/哈希 5 + 数据结构 6 + 函数式与文本 7 + 数据库与注册表 2）
   - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib.parse`
   - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`
   - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`
   - 数据与配置：`sql`（内嵌 SQLite 3.49，Connection/Statement）、`registry`（类 Windows
     根/子键/值树，global / project / `x-uid:` 临时注册表，SQLite WAL + 每进程独立连接）
+  - 愿望清单能力层：`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（`incremental`）、`sourcemap`
 - 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
 - 标准输入输出：`print`、`input`
 
@@ -237,7 +238,19 @@ Exception
 
 详见 [架构文档](ARCHITECTURE.md)。
 
-## 10. 近期落地的能力
+## 10. 愿望清单新增能力（收口 / 语法 / 解析与准引用 / 框架层 / 工程化）
+
+| 方向 | 能力 |
+|------|------|
+| 收口层 | `re` 偏移统一为码点（`byte_start/end/span` 并存）；`os.path` 子对象与 `import os.path`；`dict.pop(k, default)` 位置默认；`concept` 与类型别名可被 `dir/getattr` 枚举；IR 位置表统一 `(ip, line, col, span)`，反汇编与运行时错误插入符共用 |
+| 语法层 | `?.` 可选链、`??` 空值合并、`{**d}` 字典展开、`case {"a": v, **rest}` 字典剩余模式、`for/while ... else`、相对 import（`from . import m` / `import .m` / `..`）、目录包与命名空间包、`__all__` 导出控制、循环导入、`type(name, bases, dict)` 动态建类、`issubclass(非类, T)` 抛 `TypeError` |
+| 4.1 解析基础设施 | `peg` 解析组合子（回溯、命名捕获、最远失败点带 file:line:col 与偏移 span）；带位置通用节点 `GenericNode`（`line/col/end_*/start/end/span/text/filename/source/byte_start/byte_end`）；`ast.parse(src, filename=..., grammar=...)` 可插拔 grammar（`ast.register_grammar` / `ast.grammars`） |
+| 4.2 准引用 / codegen | `quote`：`Fragment` 一等片段值、`template`（`@{name[:filter]}`、`:lit/:raw/:ident/:json`、多行自动缩进、语言转义）、`Scope`/`gensym`/`rewrite`/`prefix_idents`/`rename`、`join`/`concat`/`unquote`/`text` |
+| 3 + 4.3 框架层 | `cordis`（Context 服务/事件/插件/依赖注入/fork 回收/effect/logger）；`util.ServiceLoader`（按 concept/接口/类型名发现实现、模块命名空间扫描、优先级排序）；`proxy`（子类代理、动态代理、InvocationHandler 风格、`__getattr__` 动态方法、AOP 环绕链）；三者可组合为可插拔处理器 |
+| 4.5 增量构建 | `buildgraph` / `incremental`：节点/依赖边/拓扑排序/环路诊断、节点指纹摘要传播、JSON 账本原子落盘、`plan`（dirty/clean/原因）、`build(executor)`、`prune`/`clean` 产物回收；与 `XECCH` 共用 `mtime+size` 与 `build_id` 口径 |
+| 4.6 sourcemap | `sourcemap`：Source Map v3 生成（VLQ mappings、sourcesContent、file/sourceRoot）、`add_node`/`emit_node` 直接消费 AST/通用节点、代码生成器模式自动跟踪行列、`decode_mappings`/`vlq_encode`/`vlq_decode`/`position(node)` |
+
+## 11. 近期落地的能力
 
 下列能力此前列为「尚未实现」，现已全部落地并纳入回归测试（`tests/limits_implemented.x`）：
 

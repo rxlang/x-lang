@@ -7,6 +7,7 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 | C++17 标准库直接包装 | `sys` `os` `time` `random` `math` `re` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil` `uuid` `urllib.parse` |
 | header-only 单文件库 | `json`（[nlohmann/json v3.11.3]）、`hashlib` `base64` `binascii`（[xhash.h]，自写单文件，MD5/SHA1/SHA256/SHA512/CRC32）、`sql` `registry`（SQLite amalgamation，WAL；registry 为类 Windows 注册表） |
 | 语言内核 | `argparse` `ast` `tokenize` |
+| 愿望清单能力层 | `peg` `quote` `cordis` `util` `proxy` `buildgraph`（别名 `incremental`） `sourcemap` |
 
 > 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
 
@@ -31,6 +32,7 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 | `getenv(key[,default])` / `putenv(key,value)` | 环境变量 |
 | `getpid()` / `cpu_count()` / `urandom(n)` | 进程 / CPU / 随机字节 |
 | `path_join(*parts)` / `path_basename(p)` / `path_dirname(p)` / `path_splitext(p)` | 路径操作（`path_splitext` 仅在 basename 内找扩展点，忽略首位点） |
+| `os.path`（子对象） | `os.path.join/dirname/basename/exists/isfile/isdir/...` 与扁平函数等价；`import os.path` / `import os.path as osp` 可用 |
 | `path_normpath(p)` / `path_normalize(p)` | 规范化路径（折叠重复 `/`、解析 `.` 与 `..`） |
 | `walk(top)` | 目录树遍历，返回 `[(root, dirnames, filenames), ...]`，名字已排序、不跟随符号链接目录 |
 | `sep` / `linesep` / `name` | 分隔符与平台名常量 |
@@ -90,7 +92,9 @@ rng.shuffle(deck)
 
 ## 7. `re` — 正则表达式
 
-`compile` `match` `search` `fullmatch` `findall` `finditer` `sub` `split`。匹配对象支持 `group()` `groups()` `start()` `end()`。
+`compile` `match` `search` `fullmatch` `findall` `finditer` `sub` `split`。匹配对象支持 `group()` `groups()` `start()` `end()` `span()`。
+
+**偏移口径**：`start()` / `end()` / `span()` 与 `str.find` / 切片一致，均为 **码点偏移**；字节偏移以 `byte_start()` / `byte_end()` / `byte_span()` 并存（`group` 同样有 `byte_start(g)` 等）。
 
 `compile` 与各匹配函数均可传可选 `flags`（第三位位置参数或 `flags=` 关键字，可 `|` 组合），与模块常量配套：
 
@@ -263,6 +267,128 @@ r.delete("app\cfg", "port")    # 删值（返回是否删除）
 r.remove("app\cfg")            # 删整个键（含子键）
 r.close()
 ```
+
+
+## 27. `peg` — PEG / 解析组合子（带位置通用节点）
+
+把外部语法写成声明式规则，解析产出 `ast.GenericNode`（`line/col/end_line/end_col` 1-based 按码点；`start/end/span` 0-based 码点；`text` 原文；`filename`/`source` 源文件名；`byte_start`/`byte_end` UTF-8 字节偏移），可直接被 `ast.dump/walk/NodeVisitor` 消费，也可作为 `ast.parse(..., grammar=rule)` 的 grammar。
+
+| 组合子 | 说明 |
+|------|------|
+| `literal(s)` / `lit(s)` | 字面量匹配 |
+| `token(s)` | 关键字 token（带词边界，`if` 不匹配 `iffy`） |
+| `regex(pat)` | 正则连续匹配（不落在 UTF-8 多字节中间） |
+| `any()` / `eof()` / `empty()` / `const(v)` | 任意一个码点 / 文件尾 / 空匹配 / 常量值 |
+| `seq(*rules)` / `choice(*rules)` | 顺序 / 有序选择（带回溯） |
+| `many(rule, min=0)` / `many1(rule)` / `optional(rule)` / `opt(rule)` | 重复 / 至少一次 / 可选 |
+| `not_(rule)` / `and_(rule)` | 负 / 正前瞻（不消费输入） |
+| `ref(fn)` / `lazy(fn)` | 递归引用（`fn` 延迟返回规则） |
+| `map(rule, fn)` | 语义动作 |
+| `capture(name, rule)` | 命名捕获（合并进 `node` 字段或字典） |
+| `node(type, {field: rule}, **captures)` | 构造 `GenericNode`，记录起止位置 |
+| `parse(rule, text, filename="<string>")` | 执行解析；失败抛 `SyntaxError`（消息带 file:line:col、期望项、行列与码点偏移 span） |
+
+```python
+ident = peg.regex("[A-Za-z_][A-Za-z0-9_]*")
+num = peg.regex("[0-9]+")
+call = peg.node("Call", {"callee": ident, "arg": peg.map(peg.seq(peg.regex("\\s+"), num), lambda x: x[1])})
+n = peg.parse(call, "foo 42", filename="a.x")
+n.line, n.col, n.end_col, n.text, n.source   # 1, 1, 7, "foo 42", "a.x"
+
+ast.register_grammar("mini", call)          # ast.parse("foo 42", grammar="mini") 也可
+```
+
+## 28. `quote` — 代码准引用 / hygienic codegen
+
+| 成员 | 说明 |
+|------|------|
+| `Fragment` / `fragment(text, lang="js")` | 一等代码片段值：`text` `lang` `kind` `render(indent)` `indent(n)` `lines()` `rewrite(mapping)` `len()` `+` 拼接；支持 `match` / `isinstance` / 入容器 |
+| `template(tpl, values, lang="js", rename=None, scope=None, **vars)` | 模板生成：占位符 `@{name[:filter]}`（`@@` 字面 `@`），过滤器 `:lit`（默认，按语言字面量转义）`:raw` `:ident` `:json`；点路径取值；多行值自动按当前缩进续行缩进 |
+| `Scope` / `gensym(prefix="tmp")` | 作用域重命名：`fresh(base)` `bind(name)` `rename(dict)` `rewrite(code, lang=...)`；`gensym` 生成唯一名 |
+| `rewrite(code, mapping, lang="js")` / `prefix_idents(code, prefix, skip=None, lang="js")` | 仅重写标识符，跳过字符串/注释/模板字面；`prefix_idents` 跳过关键字与指定名 |
+| `join(list, sep="\n", lang=...)` / `concat(*parts)` / `unquote(frag)` / `text(v)` / `escape(value, lang="js")` | 片段组合与工具 |
+
+```python
+from quote import template, Scope
+frag = template("function @{name}(x) { return @{body}; }", {"name": "add", "body": 1 + 2})
+frag.text       # 'function add(x) { return 3; }'
+frag.lang       # 'js'
+```
+
+## 29. `cordis` — 插件框架（Cordis 语义 + Python 风格 API）
+
+`ctx = cordis.Context()`：
+
+| 成员 | 说明 |
+|------|------|
+| `set(name, v)` / `provide(name[, v])` / `get(name, default=None)` / `require(name)` / `has(name)` | 服务注册表；子上下文沿父链继承，本地覆盖不影响父；`require` 缺失抛 `LookupError` |
+| `fork()` / `dispose()` | 派生/释放子作用域（子作用域监听、effect、子插件一并回收） |
+| `on(event, fn, prepend=False)` / `once(event, fn)` / `off([event[, fn]])` | 事件监听；`on` 返回可 `dispose()` 的句柄（`disposed()` 查询）；事件总线上父↔子双向可达（自→父→子树按注册顺序） |
+| `emit(event, *args)` / `serial(...)` / `parallel(...)` / `bail(...)` | 同步派发；`serial/parallel` 收集返回值列表，`bail` 返回首个非 `None` |
+| `effect(cb)` | 调用 `cb`，把返回的函数或带 `dispose()` 的对象登记为清理器（逆序清理） |
+| `plugin(plugin, config=None, deps=None)` | 在子上下文运行插件：函数 `fn(ctx, cfg)`、对象/类带 `apply(ctx, cfg)`；`deps` 未就绪时延迟启动；返回 `Fork`（`dispose()` / `is_active()` / `ctx`） |
+| `inject(deps, cb, config=None)` | 依赖注入：所需服务齐备才运行，后到服务自动触发一次；返回 `Fork` 可取消 |
+| `logger(name="cordis")` | 返回带 `info/warn/error/debug` 的 logger |
+
+`dispose` 顺序：先触发 `dispose` 事件 → 逆序执行 effect 清理器 → 递归释放子上下文/注入 → 摘除事件表。
+
+## 30. `util` — SPI（`util.ServiceLoader`）
+
+`util.ServiceLoader(service_type)`，`service_type` 可为 concept、interface、普通类或类型名字符串；也提供 `util.load_services(service_type, modules)` 一步创建并扫描。
+
+| 成员 | 说明 |
+|------|------|
+| `load(module_or_modules)` | 扫描模块命名空间（`dir` 口径，跳过 `_` 私有名）：匹配的类自动无参实例化登记，匹配的实例直接登记；支持单个模块、列表、字典（取 values）或模块名字符串；重复 load 幂等；返回新增条数 |
+| `register(name, provider, priority=0)` | 手工登记（同优先级按登记顺序稳定） |
+| `providers()` / `instances()` / `names()` / `first()` / `get(name)` | 按 priority 降序输出 / 名称列表 / 最高优先级实现 / 按名取首个实现 |
+| `count()` / `len(loader)` / `iter(loader)` / `clear()` / `service` | 数量 / 迭代 / 清空 / 服务类型描述 |
+
+concept 按结构化方法集合匹配，interface 按类链（`implements`/继承）匹配。
+
+## 31. `proxy` — 仿 Java 动态代理 / 子类代理 / AOP
+
+| 成员 | 说明 |
+|------|------|
+| `create(target, handler, interfaces=None)` | `target` 为实例 → 子类代理（复制字段、重写方法）；为类或 `None` + `interfaces` → 动态代理（JDK Proxy 风格，按接口/concept 方法集生成类） |
+| `subclass(instance, handler)` / `dynamic(interfaces, handler)` | 两种形态的快捷入口（`interfaces` 可为单个类型或列表） |
+| `aop(instance, *advices)` | 环绕通知链：`advice(method, args, proceed)` 或带 `invoke(method, args, proceed)` 的对象；`proceed()` 沿用/`proceed(...)`/`proceed([...])` 改写参数；可不调 `proceed` 短路；末尾落到原方法 |
+| handler | 函数 `fn(proxy, method, args_list, proceed)` 或对象 `invoke(proxy, method, args_list)`（Java InvocationHandler 风格） |
+| 未声明方法 | 经 `__getattr__` 动态生成并转发给 handler；纯接口/类目标无原实现时 `proceed` 抛 `NotImplementedError` |
+
+与 `util.ServiceLoader`、`cordis` 组合即可实现 4.3 的「按 concept 发现实现 → 注册为服务 → 代理拦截 → 事件派发」可插拔处理器。
+
+## 32. `buildgraph` / `incremental` — 增量构建 DAG
+
+`import buildgraph`（`incremental` 为同一实现的别名模块）：
+
+| 成员 | 说明 |
+|------|------|
+| `Graph(name="graph")` | `add(id, inputs=[], outputs=[], deps=[], stamp="", meta=None, action=None)`（`node()` 同义）；`get/has/remove/ids/nodes/edges/dependencies/dependents` |
+| `Graph.topo(targets=None)` | 拓扑排序；环路抛 `ValueError` 并给出环路径；`targets` 取祖先闭包 |
+| `Graph.fingerprint(id)` | 节点指纹（sha256）：自身 inputs 文件 `path|mtime|size` + deps 指纹摘要 + output 清单 + stamp/action/meta |
+| `Graph.plan(ledger=..., force=False, targets=None)` | 返回 `Plan`：`dirty`/`clean`/`order`/`reasons`/`build_id`/`up_to_date`，方法 `is_dirty/is_clean/reason/to_dict`，可 `len`/迭代脏节点；原因含 `no_record` `build_id_changed` `missing_output` `fingerprint_changed` `forced` |
+| `Graph.build(executor, ledger=..., force=False, targets=None, verify=True)` | 按拓扑只执行脏节点：`executor(node)` 或对象 `.build(node)`；节点带可调用 `action` 时可省略 executor；默认校验声明产出存在；逐步原子更新账本；返回 `BuildResult`（`built`/`skipped`/`up_to_date`/`plan`） |
+| `Graph.prune(ledger=...)` / `Graph.clean(ledger=...)` | 回收已删除节点/缩小输出清单的旧产物 / 清空全部产物与账本条目（返回被删路径列表） |
+| `Ledger(path=".xen-build.json")` | 账本对象：`load/save/get/entries/remove/clear/build_id`，可 `len`/迭代；`Graph.plan/build` 也接受路径字符串 |
+| 指纹工具 | `file_stat(path)` `file_fingerprint(path)` `fingerprints(paths)` `hash_file(path)` `build_id()` / `xcache_build_id()` `DEFAULT_LEDGER` |
+
+指纹口径与 `XECCH` 缓存一致：文件 = 秒级 `mtime` + `size`；`build_id` = 当前 `xen` 可执行文件 `mtime+size`（编译器变化整图失效）。
+
+## 33. `sourcemap` — Source Map v3 生成
+
+| 成员 | 说明 |
+|------|------|
+| `SourceMap(file=None, source=None, source_root="")` / `Builder(...)` | 构造器（同义）；行列 API **1-based**（与 AST 节点/运行时错误同口径），另有 `add_mapping0` 用 0-based |
+| `add_mapping(gen_line, gen_col, src_line, src_col, source, name="")` | 记录一条映射（source 可省略用默认 source） |
+| `add_node(gen_line, gen_col, node, source=None, name=None)` / `map_node` | 直接消费 AST / `GenericNode` / 位置字典的 `line/col/source` |
+| `emit(text)` / `emit_node(text, node, ...)` / `emit_line(text="", node=None, ...)` / `mark(node, ...)` | 代码生成器模式：累积生成代码并自动跟踪行列（中文按码点），`emit_node/emit_line/mark` 在当前位置打映射 |
+| `code()` / `line()` / `col()` | 当前生成代码与 1-based 行列 |
+| `set_source_content(source, content)` / `set_file(file)` / `set_source_root(root)` | 填写 `sourcesContent`（按 sources 对齐，缺省 null）/ `file` / `sourceRoot` |
+| `sources()` / `names()` / `mappings()` / `encode()` | 有序表与 VLQ 映射串（按生成行列排序编码，增量编码跨行保持状态） |
+| `to_dict()` / `to_json(indent=0)` / `save(path, indent=2)` | 标准 v3 JSON（`version/file/sourceRoot/sources/names/mappings/sourcesContent`） |
+| 模块函数 | `decode_mappings(mappings, sources=[], names=[])`（解回 1-based 结构化列表）、`vlq_encode(n)` / `vlq_decode(s)`、`position(node)`（读节点位置：line/col/end_*/source/start/end/byte_*/kind） |
+
+`GenericNode` 额外暴露 `filename`（同 `source`，源文件名）与 `byte_start`/`byte_end`（UTF-8 字节偏移），与 `line/col/end_*`（码点、1-based）、`start/end/span`（码点、0-based）共同构成统一位置模型，供 4.1 解析节点与 4.6 sourcemap 直接使用。
 
 ## 模块导入形式
 

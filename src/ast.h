@@ -1660,7 +1660,8 @@ public:
     std::string tag;
     std::vector<std::string> fieldNames;
     std::map<std::string, FieldValue> fieldValues;
-    std::shared_ptr<std::string> source;   // 产出时的源码（.text 属性用）
+    std::shared_ptr<std::string> source;   // 产出时的源码文本（.text / byte_* 用）
+    std::string filename;                  // 产出该节点的源文件名（.filename / .source）
     int64_t startOffset = -1;              // 码点偏移（含）
     int64_t endOffset = -1;                // 码点偏移（不含）
 

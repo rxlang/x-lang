@@ -3548,6 +3548,24 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             if (name == "col") { out = Value((int64_t)node->col); return true; }
             if (name == "end_line") { out = Value((int64_t)node->endLine); return true; }
             if (name == "end_col") { out = Value((int64_t)node->endCol); return true; }
+            if (name == "filename" || name == "source") {
+                // 节点来源文件名（source 是常见 AST 约定叫法；源码文本用 .text）
+                auto* g = dynamic_cast<ast::GenericNode*>(node);
+                if (g && !g->filename.empty()) out = Value(new StrObj(g->filename));
+                else out = Value();
+                return true;
+            }
+            if (name == "byte_start" || name == "byte_end") {
+                auto* g = dynamic_cast<ast::GenericNode*>(node);
+                bool startB = name == "byte_start";
+                if (!g || g->startOffset < 0 || !g->source) {
+                    out = Value((int64_t)-1);
+                } else {
+                    out = Value((int64_t)utf8ByteOffset(
+                        *g->source, startB ? g->startOffset : g->endOffset));
+                }
+                return true;
+            }
             if (name == "start" || name == "end" || name == "span" || name == "text") {
                 auto* g = dynamic_cast<ast::GenericNode*>(node);
                 if (!g || g->startOffset < 0) {

@@ -957,6 +957,10 @@ ModuleObj* createQuoteModule(VM& vm);
 ModuleObj* createCordisModule(VM& vm);
 ModuleObj* createUtilModule(VM& vm);
 ModuleObj* createProxyModule(VM& vm);
+// 增量构建 DAG（buildgraphmod.cpp，愿望清单 4.5）
+ModuleObj* createBuildGraphModule(VM& vm, const std::string& name);
+// Source Map v3 生成（sourcemapmod.cpp，愿望清单 4.6）
+ModuleObj* createSourceMapModule(VM& vm);
 
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (ModuleObj* ext = createExtendedModule(vm, name)) return ext;
@@ -966,6 +970,8 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (name == "cordis") return createCordisModule(vm);
     if (name == "util") return createUtilModule(vm);
     if (name == "proxy") return createProxyModule(vm);
+    if (name == "buildgraph" || name == "incremental") return createBuildGraphModule(vm, name);
+    if (name == "sourcemap") return createSourceMapModule(vm);
     if (name == "ffi") return createFfiModule(vm);
     if (name == "sys") {
         auto* m = new ModuleObj("sys");

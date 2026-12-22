@@ -4,6 +4,20 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（愿望清单全量落地：收口层 / 语法层 / 解析与准引用 / 包模型 / Cordis+SPI+代理 / 增量构建与 sourcemap）
+
+按 `xlang.特性愿望清单(待实现).md` 的依赖顺序逐层实现并接入 `make test`（功能测试 + JIT 三模式一致性）：
+
+- **收口层（1.1–1.5）**：`re` 匹配对象的 `start()/end()/span()` 与 `str.find` 统一为码点偏移，新增 `byte_start()/byte_end()/byte_span()` 并存（`finditer`/`sub` 同口径）；`os` 新增 `os.path` 子对象并支持 `import os.path`；`dict.pop(k, default)` 位置默认值对齐 `get`；`concept` 与 `type` 别名进入模块导出面（`dir`/`getattr` 可取）；IR 位置表统一为 `(ip, line, col, span)`，反汇编与运行时错误插入符共用该表（列按码点，中文源码不再错位）。
+- **语法层（2.1–2.8）**：新增可选链 `?.`、空值合并 `??`、字典展开 `{**d}`、字典模式剩余项 `case {"a": v, **rest}`、`for/while` 的 `else`；相对 import（`from . import m`、`import .m`、`..`）与目录包/命名空间包、`__all__` 导出控制、循环导入；`type(name, bases, dict)` 三参动态建类；`issubclass(非类, T)` 抛 `TypeError`。
+- **4.1 解析基础设施**：新增内置模块 `peg`（字面量/`token`/`regex`/`seq`/`choice`/`many`/`optional`/`not_`/`and_`/`ref`/`map`/`capture`/`node`，回溯、命名捕获、最远失败点带文件名/行列/码点偏移）；新增带位置通用节点 `GenericNode`（`line/col/end_line/end_col/start/end/span/text/filename/source/byte_start/byte_end`，可被 `ast.dump/walk/NodeVisitor` 消费）；`ast.parse` 支持 `grammar=` 插件（注册名/函数/带 `parse` 对象），新增 `ast.register_grammar`/`ast.grammars`。
+- **4.2 准引用 / hygienic codegen**：新增内置模块 `quote`：`Fragment` 一等片段值（`render/indent/lines/rewrite/add/len/eq`，可 `match`/`isinstance`/入容器），`template(tpl, values, lang=...)` 支持 `@{name[:filter]}` 占位符与 `:lit/:raw/:ident/:json`、多行自动缩进与语言转义（js/html/json/x 等），`Scope`/`gensym`/`rewrite`/`prefix_idents`/`rename` 作用域重写，`join`/`concat`/`unquote`/`text`。
+- **3 + 4.3 Core / SPI / 代理**：新增 `cordis`（Context 服务注册与继承、事件 on/once/off/emit/serial/parallel/bail、prepend、effect 清理、插件（函数/对象/类 + apply）、`inject` 依赖注入延迟触发、`fork` 作用域与 `dispose` 回收、logger）；新增 `util.ServiceLoader`（按 concept/接口/类型名发现实现、扫描模块命名空间自动实例化、手工 `register` + `priority` 排序、`get/first/clear/iter/len`）；新增 `proxy`（子类代理 `proceed`、动态代理（接口/concept）、`invoke` 风格 handler、`__getattr__` 动态方法、`aop` 环绕通知链）。三者可组合成可插拔处理器（见 `tests/cordis.x` 组合用例）。
+- **4.5 增量构建 DAG**：新增内置模块 `buildgraph`（同时以 `incremental` 导出）：`Graph` 节点/依赖/拓扑排序（环路报错含环路径）/targets 限定子图、节点指纹沿依赖摘要传播、`Ledger` JSON 账本原子落盘（version/build_id/nodes）、`plan` 给出 dirty/clean 与原因（`no_record`/`build_id_changed`/`missing_output`/`fingerprint_changed`/`forced`）、`build(executor)` 只执行脏节点并校验产出、`prune`/`clean` 产物回收；指纹口径与 `XECCH` 一致（文件 = `mtime+size`，`build_id` 取 xen 可执行文件 `mtime+size`），并暴露 `file_stat`/`file_fingerprint`/`fingerprints`/`hash_file`/`build_id`。
+- **4.6 sourcemap 生成**：新增内置模块 `sourcemap`：`SourceMap`/`Builder` 支持 1-based（另有 `add_mapping0` 0-based）映射、`add_node`/`emit_node`/`emit_line`/`mark` 直接消费 AST/`GenericNode` 位置、可选 `emit` 累积生成代码并跟踪行列（中文按码点）、`sourcesContent`/`file`/`sourceRoot`，输出标准 Source Map v3 JSON 与 VLQ `mappings`；提供 `decode_mappings`、`vlq_encode/decode`、`position(node)` 往返解码与位置读取。
+- **修复**：JIT 属性内联缓存（`loadAttrIC`）在链式临时实例访问 `f().field` 上先释放旧对象、再对新值 `incref`，当字段值是旧对象唯一持有的堆对象时触发 use-after-free（热循环下偶发段错误）。改为先给新值加引用再释放旧对象，并让多线程 `sharedRefs` 模式退回 C++ 慢路径。
+- **测试**：新增 `tests/closure_layer.x`、`syntax_wishes.x`、`pkgmodel/`、`peg_parser.x`、`quote_codegen.x`、`dynamic_proxy.x`、`spi_loader.x`、`cordis.x`、`buildgraph.x`、`sourcemap.x`（各含独立断言计数与 `PASSED` 输出），全部接入功能测试与 JIT 三模式一致性循环；`make test` 全绿。
+
 ### 2026-12-22（re flags 跨行/大小写/多行 + 正则引擎统一）
 
 - 逐项检查 `re`（跨行、`{{ }}`、转义）、`go`/`chan`/`select`、`Lock()`、`ffi`，修复 `re` 模块 flags 长期被忽略的缺陷：

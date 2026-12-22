@@ -424,7 +424,7 @@ bool xeRead(const std::vector<uint8_t>& blob, XePkg& out, std::string* err) {
 // buildId 取当前可执行文件（xen）的 mtime+size：升级/重编 xen 后旧 IR 缓存
 // 自动失效，避免新编译器的修复被旧缓存掩盖（仅靠源码 mtime+size 指纹
 // 无法感知编译器自身变化）。非 Linux 平台回退到构建时间标识。
-static std::string xcacheBuildId() {
+std::string pkgBuildId() {
     int64_t mtime = 0; uint64_t size = 0;
     if (fileStat("/proc/self/exe", mtime, size))
         return strfmt("exe:", mtime, ":", size);
@@ -433,6 +433,11 @@ static std::string xcacheBuildId() {
 #else
     return "dev";
 #endif
+}
+static std::string xcacheBuildId() { return pkgBuildId(); }
+
+bool pkgFileStat(const std::string& path, int64_t& mtime, uint64_t& size) {
+    return fileStat(path, mtime, size);
 }
 static std::string cachePathFor(const std::string& entryPath) {
     return pathJoin(pathJoin(dirName(entryPath), "_x_"), baseNameNoExt(entryPath) + ".e");

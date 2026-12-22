@@ -384,6 +384,7 @@ static bool evalRuleInner(ParseCtx& c, const RulePtr& r, Value& out) {
             auto* gn = new ast::GenericNode();
             gn->tag = r->text;
             gn->source = c.srcPtr;
+            gn->filename = c.filename;
             for (size_t i = 0; i < r->subs.size(); i++) {
                 Value v;
                 if (!evalRule(c, r->subs[i], v)) {
