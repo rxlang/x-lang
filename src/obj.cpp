@@ -3035,6 +3035,63 @@ static bool findClassMethod(ClassObj* c, uint32_t uid, Value& out) {
     return false;
 }
 
+// 一个名字是否为运算符重载魔术方法（用于 Class.__ops__ 自描述）。
+// 与 overloadingMethod() 的二元/比较集合保持一致，并补齐一元与反向运算。
+static bool isOperatorMethodName(const std::string& s) {
+    static const std::unordered_set<std::string> ops = {
+        "__add__", "__sub__", "__mul__", "__div__", "__mod__", "__pow__", "__floordiv__",
+        "__radd__", "__rsub__", "__rmul__", "__rdiv__", "__rmod__", "__rpow__", "__rfloordiv__",
+        "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__",
+        "__neg__", "__pos__", "__invert__", "__abs__",
+        "__len__", "__getitem__", "__setitem__", "__delitem__", "__contains__",
+        "__iter__", "__next__", "__call__", "__bool__", "__hash__", "__str__", "__repr__",
+    };
+    return ops.count(s) != 0;
+}
+
+// 内建装箱标量类型（Integer/Double/Boolean/String）经 unboxValue 自动拆箱后
+// 支持的运算集——这些运算没有以 __xxx__ 方法形式存在于类方法表里，但确实
+// 可用，故在 __ops__ 自描述中显式报告。
+static std::vector<std::string> builtinBoxOps(ObjType t) {
+    std::vector<std::string> v = {"__add__", "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"};
+    if (t == ObjType::Int || t == ObjType::Float || t == ObjType::Bool) {
+        for (auto* n : {"__sub__", "__mul__", "__div__", "__mod__", "__pow__", "__floordiv__",
+                        "__neg__", "__pos__", "__abs__"})
+            v.push_back(n);
+    }
+    if (t == ObjType::Str) {
+        for (auto* n : {"__mul__", "__len__", "__getitem__", "__contains__"})
+            v.push_back(n);
+    }
+    return v;
+}
+
+// 组装 Class.__ops__ 的字符串列表：类层次里显式定义的 dunder 运算符 +
+// 内建装箱类型的隐式标量运算。去重并排序，结果稳定。
+static Value classOpsValue(ClassObj* cls) {
+    std::vector<std::string> names;
+    std::function<void(ClassObj*)> walk = [&](ClassObj* c) {
+        for (auto& [k, x] : c->methods) {
+            std::string n = uidName(k);
+            if (isOperatorMethodName(n)) names.push_back(n);
+        }
+        // 标量装箱类（Integer/Double/Boolean/String）靠 unboxValue 支持运算，
+        // 方法表里没有对应 dunder；沿继承链遇到它们时补报隐式运算集。
+        // 这样 class Box(Integer) 也能问出从 Integer 继承的运算。
+        if (c->isBuiltin && (c->name == "Integer" || c->name == "Double" ||
+                             c->name == "Boolean" || c->name == "String")) {
+            for (auto& n : builtinBoxOps(static_cast<ObjType>(c->builtinType))) names.push_back(n);
+        }
+        for (auto* b : c->bases) walk(b);
+    };
+    walk(cls);
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    auto* l = new ListObj();
+    for (auto& n : names) l->items.push_back(Value(makeStr(n)));
+    return Value(l);
+}
+
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
               Value* methodSelf, uint32_t uid) {
     // 名字 id：热路径由调用方预计算（VM::nameIdOf），这里只兜底慢路径。
@@ -3173,6 +3230,30 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                 for (size_t i = 0; i < cls->varAnnotsKeys.size() && i < cls->varAnnotsVals.size(); i++)
                     d->set(Value(makeStr(cls->varAnnotsKeys[i])), Value(makeStr(cls->varAnnotsVals[i])));
                 out = Value(d);
+                return true;
+            }
+            // 运行时自描述：concept 要求的方法集（"m1,m2" → 字符串列表）
+            if (name == "__methods__" && cls->isConcept) {
+                auto* l = new ListObj();
+                size_t start = 0;
+                while (start <= cls->conceptMethods.size()) {
+                    size_t comma = cls->conceptMethods.find(',', start);
+                    std::string m = cls->conceptMethods.substr(
+                        start, comma == std::string::npos ? std::string::npos : comma - start);
+                    // 去首尾空白
+                    size_t a = m.find_first_not_of(" \t\r\n");
+                    size_t b = m.find_last_not_of(" \t\r\n");
+                    if (a != std::string::npos)
+                        l->items.push_back(Value(makeStr(m.substr(a, b - a + 1))));
+                    if (comma == std::string::npos) break;
+                    start = comma + 1;
+                }
+                out = Value(l);
+                return true;
+            }
+            // 运行时自描述：重载的运算符（自定义 dunder + 内建装箱标量运算）
+            if (name == "__ops__") {
+                out = classOpsValue(cls);
                 return true;
             }
             for (auto* b : cls->bases) {
@@ -3391,6 +3472,8 @@ std::vector<std::string> dirOf(const Value& v) {
             for (auto& [k, x] : cls->attrs) out.push_back(uidName(k));
             for (auto* b : cls->bases)
                 for (auto& [k, x] : b->methods) out.push_back(uidName(k));
+            out.push_back("__ops__");
+            if (cls->isConcept) out.push_back("__methods__");
             break;
         }
         case ObjType::Module: {

@@ -4,6 +4,13 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（自描述）
+
+- **运行时自描述**：新增两个类只读属性，回答「你接受哪些方法 / 你重载了哪些运算」：
+  - `Concept.__methods__`：concept 要求的方法名列表（字符串列表，来自编译期收集的方法集）。
+  - `Class.__ops__`：重载运算符名列表——扫描类及祖先显式定义的 `__add__`/`__eq__`/`__lt__` 等 dunder，并沿继承链为 `Integer`/`Double`/`Boolean`/`String` 装箱类补报靠 `unboxValue` 支持的隐式标量运算（故 `class Box(Integer)` 也能问出继承的运算）。
+  - 两者经 `getattr`/`hasattr` 可查，`dir(C)` 可见；实例经 `x.__class__.__ops__` 查询。新增 `tests/introspection.x` 并接入 `make test`；同步更新 `docs/FEATURES.md`。
+
 ### 2026-12-22（续）
 
 - **「已知限制」8 条全部实现**：此前 FEATURES「已知限制」列出的 8 项「尚未实现」能力现已全部落地，逐条经 `tests/limits_implemented.x`（21 项断言）与全套 `make test` 验证：

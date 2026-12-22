@@ -141,6 +141,7 @@ Exception
 - `enum` 定义枚举，成员自动/显式赋值
 - 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
 - 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）
+- **运行时自描述**：`C.__ops__` 返回类重载的运算符名列表（自身及祖先显式定义的 `__add__`/`__eq__`/`__lt__` 等 dunder + 内建装箱类 `Integer`/`Double`/`Boolean`/`String` 靠拆箱支持的隐式标量运算）；`dir(C)` 可见，实例经 `x.__class__.__ops__` 查询
 - 类模式位置参数：`case Point(1, 2)` 按 `__init__` 形参推导的 `__match_args__` 顺序匹配属性；`case Point(x, y)` 按属性名匹配并绑定
 - `super()` 调用父类实现：`super().__init__(...)`、`super().method(...)`（编译期改写为
   `Base.method(self, ...)`，零运行时开销）；嵌套函数内可用显式两参形式 `super(Base, self)`
@@ -160,7 +161,7 @@ Exception
 | 联合/可选类型 | `z: int \| string = 1`、`T?` |
 | 类型别名 | `type MyInt = int`（编译期展开 + 运行时绑定：可作注解，也可当类型对象用于 `MyInt(5)` / `isinstance(x, MyInt)`） |
 | 高级类型 | `keyof`、`infer`、条件类型、映射类型、类型模板（AST/反射层） |
-| 概念约束 | `concept Numeric:` + `def f<T: Numeric>(x: T)` |
+| 概念约束 | `concept Numeric:` + `def f<T: Numeric>(x: T)`；`Numeric.__methods__` 返回概念要求的方法名列表（运行时自描述） |
 | 常量 | `constexpr LIMIT = 10 * 10`、`constexpr def ...` |
 
 **实现层级说明**：注解、泛型参数、接口列表以元数据形式保存在 IR 中供反射使用；`concept` 除元数据外，还会在运行时创建"概念类型对象"，使 `isinstance(x, C)` 可执行方法集检查。带约束的泛型函数（如 `def f<T: C>(x: T)`）在**调用时**对实参做运行时约束校验：内置标量/容器类型宽松通过，自定义类型须满足 concept 方法集。`as` / `satisfies` / `instanceof` / `typeof` / `!` 有对应字节码指令并在运行时求值。
@@ -206,6 +207,7 @@ Exception
 - 数学：`abs`、`round`、`pow`、`min`、`max`、`sum`
 - 序列：`sorted`、`reversed`、`enumerate`、`zip`、`map`、`filter`、`iter`、`next`、`all`、`any`
 - 反射：`type`（返回 `"<class 'int'>"` 形式的类型名）、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`
+- 类自描述属性：`C.__name__`、`C.__doc__`、`C.__annotations__`，以及 `C.__methods__`（仅 concept，方法名列表）、`C.__ops__`（任意类，重载运算符名列表）——均可经 `getattr` / `hasattr` 查询，`dir(C)` 可见
 - 字符串：`chr`、`ord`、`hex`、`oct`、`bin`、`format`
 - 元编程：`compile`、`exec`、`eval`、`locals`（当前帧局部变量快照字典）、`globals`（当前模块全局命名空间快照字典）、`ast.parse/dump/walk`、`tokenize.tokenize`
 - 其他：`open`、`input`、`make`、`sleep1ms`
