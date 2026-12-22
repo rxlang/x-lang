@@ -267,6 +267,7 @@ public:
     AST* annotation = nullptr;
     bool vararg = false;   // *args
     bool kwargs = false;   // **kwargs
+    bool kwonly = false;   // * 之后的仅关键字参数
     std::string visibility;   // 参数属性：private/public/readonly
     const char* clsName() const override { return "arg"; }
     LAX_ACCEPT(arg)

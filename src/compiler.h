@@ -148,10 +148,16 @@ private:
     void genCompLevel(Gen& g, const std::vector<ast::AST*>& gens, size_t level,
                       ast::AST* elt, uint8_t buildOp, const char* methodName,
                       const std::vector<ast::AST*>& extraKeys);
+    // 推导式函数体（独立作用域）：建容器 + 展开 genCompLevel + 返回容器
+    void genCompBody(ast::AST* node, Gen& g);
+    // 供 genCompBody 使用的辅助：MAKE_FUNCTION + CALL 一个推导式子函数
+    void emitCompCall(ast::AST* node, Gen& g, bool needValue);
     // 模式匹配：subject 通过 loader 压栈；fails 收集失败跳转的操作数位置
     using SubjectLoader = std::function<void(Gen&)>;
     void genPatternTest(ast::AST* pattern, Gen& g, std::vector<size_t>& fails, const SubjectLoader& load);
     void genPatternBind(ast::AST* pattern, Gen& g, const SubjectLoader& load);
+    // 把 subject 类型的 __match_args__[i]（属性名字符串）压栈，供类模式位置参数使用
+    void emitMatchArgName(Gen& g, const SubjectLoader& load, size_t index);
     bool constFoldExpr(ast::AST* node, ast::FieldValue& out);
 
     // 工具

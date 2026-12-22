@@ -2,8 +2,9 @@
 #
 # 覆盖：全局名删除（删后再访问 → NameError）、实例属性删除、
 # 类属性/方法删除、字典键删除（缺失 → KeyError）、列表按下标/切片删除、
-# 多目标删除、del 与 try/except 配合、__delitem__ 协议、局部变量删除报编译错误
-#（最后一项用源码说明，不在本文件内触发）。
+# 多目标删除、del 与 try/except 配合、__delitem__ 协议。
+# 局部变量删除（含删后读触发 UnboundLocalError、Cell 变量限制）见
+# tests/limits_implemented.x 与 docs/FEATURES.md。
 #
 # 全部为确定性断言；无异常时打印 "DEL PASSED"。
 

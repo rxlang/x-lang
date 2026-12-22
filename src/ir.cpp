@@ -41,6 +41,7 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"GO", "none"}, {"DEFER", "none"}, {"AWAIT", "none"},
     {"PUSH_TRY", "u32"}, {"POP_TRY", "none"}, {"RAISE", "none"}, {"RERAISE", "none"},
     {"DELETE_NAME", "u32"}, {"DELETE_ATTR", "u32"}, {"DELETE_INDEX", "none"},
+    {"DELETE_LOCAL", "u16"}, {"RESET_CELL", "u16"},
     {"HALT", "none"},
 };
 
@@ -147,6 +148,8 @@ const char* opName(uint8_t op) {
     "OP_DELETE_NAME",
     "OP_DELETE_ATTR",
     "OP_DELETE_INDEX",
+    "OP_DELETE_LOCAL",
+    "OP_RESET_CELL",
     "OP_HALT"
     };
     return op < sizeof(names)/sizeof(names[0]) ? names[op] : "?";
@@ -168,8 +171,8 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
         case OP_PUSH_TRY:
             if (!need(4)) break;
             d.u32a = rdU32(p); d.length = 5; return d;
-        case OP_LOAD_LOCAL: case OP_STORE_LOCAL:
-        case OP_LOAD_CELL: case OP_STORE_CELL:
+        case OP_LOAD_LOCAL: case OP_STORE_LOCAL: case OP_DELETE_LOCAL:
+        case OP_LOAD_CELL: case OP_STORE_CELL: case OP_RESET_CELL:
         case OP_LOAD_DEREF: case OP_STORE_DEREF:
         case OP_BUILD_LIST: case OP_BUILD_TUPLE:
         case OP_BUILD_SET: case OP_BUILD_DICT:
@@ -452,7 +455,7 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
     // magic + version
     const char magic[6] = {'L', 'A', 'X', 'I', 'R', '\0'};
     b.insert(b.end(), magic, magic + 6);
-    w.u16(4);              // version（2: 异常处理器表；3: 模块 path；4: 包机制段）
+    w.u16(5);              // version（2: 异常处理器表；3: 模块 path；4: 包机制段；5: kwonlyStart）
     w.u32(prog.flags);
     w.str(prog.source_name);
     w.u32(prog.main_func);
@@ -504,6 +507,7 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
             w.u32(e.start); w.u32(e.end); w.u32(e.target);
             w.u32(e.typeIdx);
         }
+        w.u16(f.kwonlyStart);   // version 5：仅关键字参数起始 slot
     }
     // 类表
     w.u32((uint32_t)prog.classes.size());
@@ -560,7 +564,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
     if (memcmp(r.p, magic, 6) != 0) throw XError("不是有效的 lax IR 文件");
     r.off = 6;
     uint16_t ver = r.u16();
-    if (ver < 1 || ver > 4) throw XError(strfmt("不支持的 IR 版本: ", ver));
+    if (ver < 1 || ver > 5) throw XError(strfmt("不支持的 IR 版本: ", ver));
 
     IRProgram p;
     p.flags = r.u32();
@@ -623,6 +627,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
                 e.typeIdx = r.u32();
             }
         }
+        if (ver >= 5) f.kwonlyStart = r.u16();
         if (f.name_idx != UINT32_MAX && f.name_idx < p.names.size())
             f.name = p.names[f.name_idx];
     }

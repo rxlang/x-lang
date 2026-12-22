@@ -3414,15 +3414,23 @@ std::vector<std::string> dirOf(const Value& v) {
 // ---------------------------------------------------------------- 二元运算
 static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm);
 
-// 装箱值拆箱（若为箱类实例）
+// 装箱值拆箱（若为箱类实例或其子类实例）
 static bool unboxValue(const Value& v, Value& out) {
     if (v.isObj() && v.u.obj->type == ObjType::Instance) {
         auto* inst = v.as<InstanceObj>();
-        if (inst->cls && inst->cls->isBuiltin &&
-            (inst->cls->name == "Integer" || inst->cls->name == "Double" ||
-             inst->cls->name == "Boolean" || inst->cls->name == "String")) {
+        // 沿继承链查找：class Box(Integer) 的祖先是内建 Integer，也应参与拆箱运算
+        std::function<bool(ClassObj*)> isBoxClass = [&](ClassObj* c) -> bool {
+            if (!c) return false;
+            if (c->isBuiltin &&
+                (c->name == "Integer" || c->name == "Double" ||
+                 c->name == "Boolean" || c->name == "String"))
+                return true;
+            for (auto* base : c->bases)
+                if (isBoxClass(base)) return true;
+            return false;
+        };
+        if (isBoxClass(inst->cls)) {
             if (Value* fv = inst->attr(LAX_UID("value"))) { out = *fv; return true; }
-
         }
     }
     return false;
@@ -3704,6 +3712,14 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
 
 // ---------------------------------------------------------------- 比较
 bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
+    // 自动拆箱（装箱类或其子类参与比较）
+    Value ua, ub;
+    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
+    if (aBox || bBox) {
+        const Value& aa = aBox ? ua : a;
+        const Value& bb = bBox ? ub : b;
+        return compareOpValues(op, aa, bb, out, vm);
+    }
     // 比较运算符重载：a.__eq__(b) 等
     if (a.isObj() && a.u.obj->type == ObjType::Instance) {
         const char* mm = overloadingMethod(op);
@@ -4549,7 +4565,7 @@ const std::unordered_map<std::string, NativeMethod>& taskMethods() {
 //   Exception
 //   ├── ArithmeticError ── ZeroDivisionError / OverflowError
 //   ├── LookupError     ── IndexError / KeyError
-//   ├── TypeError / ValueError / NameError / AttributeError
+//   ├── TypeError / ValueError / NameError / UnboundLocalError / AttributeError
 //   ├── RuntimeError    ── NotImplementedError / RecursionError
 //   ├── AssertionError / OSError / ImportError / StopIteration
 //   └── KeyboardInterrupt / SystemExit
@@ -4565,6 +4581,7 @@ static const ExcClsDef kExcClasses[] = {
     {"TypeError", "Exception"},
     {"ValueError", "Exception"},
     {"NameError", "Exception"},
+    {"UnboundLocalError", "NameError"},
     {"AttributeError", "Exception"},
     {"RuntimeError", "Exception"},
     {"NotImplementedError", "RuntimeError"},

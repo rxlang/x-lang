@@ -4,6 +4,18 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-22（续）
+
+- **「已知限制」8 条全部实现**：此前 FEATURES「已知限制」列出的 8 项「尚未实现」能力现已全部落地，逐条经 `tests/limits_implemented.x`（21 项断言）与全套 `make test` 验证：
+  - **仅关键字参数** `def f(a, *, k=1)`：parser 识别裸 `*` 分隔符，AST `arg.kwonly` + IR `FF_KWONLY`/`kwonlyStart`（序列化版本升至 5），VM `bindArgs` 限制 kwonly 槽只能关键字传、快路径自动回退。
+  - **类型别名运行时名** `type X = int`：编译期展开之外，把简单类型别名绑定为运行时类型对象（`X(v)` / `isinstance(x, X)`）；复杂类型退化为类型名字符串。
+  - **类模式位置参数** `case Point(1, 2)`：`MAKE_CLASS` 时从 `__init__` 形参推导 `__match_args__`；位置模式为裸名仍按属性名匹配（兼容），字面量/值模式按 `__match_args__[i]` 取属性。
+  - **模块级前向引用**：顶层「无默认值/无装饰器/名字唯一」的函数在模块开始处先绑定（函数提升），支持定义前调用与互递归；其余保持顺序语义。
+  - **`del` 局部变量**：新增 `OP_DELETE_LOCAL` + `TAG_UNBOUND` 哨兵（追加在指令末尾保持旧字节码兼容），读已删局部抛新增的 `UnboundLocalError`（NameError 子类)；重新赋值正常。
+  - **`except` 类型变量**：`genTry` 改为统一裸 handler + 入口 `isinstance` 检查链，`except E`（变量）、`except (A, B)`（元组变量）与自定义异常类均正确匹配，多子句回退顺序与 Python 一致。
+  - **boxing 子类运算**：`unboxValue` 沿继承链判断 box 类，`class Box(Integer)` 实例自动拆箱参与算术与比较（`Box(7) + 1 == 8`）。
+  - **推导式 cell 化**：列表/集合/字典推导式改为独立作用域（同 GenExpr），循环变量可 cell 化；新增 `OP_RESET_CELL` 使每轮迭代生成独立 cell，`[lambda: i for i in range(3)]` 得到 Python 3 语义的 `[0,1,2]`。
+
 ### 2026-12-22
 
 - **已知限制核对与修复**：逐条以源码核对文档「已知限制」，确认 11 条中 8 条为有意设计边界（仅关键字参数、类型别名运行时名、类模式位置参数、前向引用、`del` 局部变量、`except` 类型、boxing 运算、JIT 32 位 CALL 回退）；修复 3 条真实工程问题——`sql`/`registry` 连接加 `sqlite3_busy_timeout(db,5000)` 解决并发写 `SQLITE_BUSY`；`create_temp()` 每次调用顺带 `gcTempRegDbs()` 回收 24h 未访问的 `tmp-*.db`；`x.lock.json` 从「只写不校验」升级为 install 写安装目录 `.integrity` + `xen build` 比对（`verifyDepIntegrity()`，不一致提示重装，无锁/老包跳过兼容）。另修正文档错误：推导式循环变量实为 Python 3 私有语义（不泄漏外层），原文误写「与外层共用作用域」。

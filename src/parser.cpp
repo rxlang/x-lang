@@ -394,12 +394,21 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
     expectOp("(");
     arguments* res = make<arguments>();
     bool seenDefault = false;
+    bool afterKwonly = false;   // 见过裸 `*`：之后的参数为仅关键字参数
     while (!checkOp(")")) {
-        // *args 可变参数 / **kwargs 关键字参数
+        // *args 可变参数 / **kwargs 关键字参数 / 裸 *（仅关键字分隔符）
         bool isVararg = false;
         bool isKwargs = false;
         if (checkOp("**")) { pos++; isKwargs = true; }
-        else if (checkOp("*")) { pos++; isVararg = true; }
+        else if (checkOp("*")) {
+            pos++;
+            // 裸 `*`：`*` 后紧跟 `,` 或 `)`，本身不是参数，标记后续为仅关键字
+            if (checkOp(",") || checkOp(")")) afterKwonly = true;
+            else isVararg = true;
+        }
+        // 裸 * 后可能留下一个 ','（如 `*, k`）——消费它再继续
+        if (afterKwonly && checkOp(",")) { pos++; continue; }
+        if (checkOp(")")) break;
         // 参数属性：private / public / readonly
         std::string visibility;
         if (cur().type == TokType::NAME &&
@@ -413,6 +422,7 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
         a->name = name.text;
         a->vararg = isVararg;
         a->kwargs = isKwargs;
+        a->kwonly = afterKwonly;
         a->visibility = visibility;
         if (matchOp(":")) a->annotation = parseType();
         AST* def = nullptr;
@@ -420,8 +430,11 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
             def = parseTest();
             seenDefault = true;
         }
-        // *args 可变参数本身无默认值，不受“默认值之后不可无默认值”限制
-        if (seenDefault && !def && !isVararg)
+        // 仅关键字参数必须有默认值（当前默认值按尾部对齐，无默认值会破坏对齐）
+        if (afterKwonly && !def)
+            err(strfmt("仅关键字参数 '", name.text, "' 必须有默认值"));
+        // *args / 仅关键字参数不受“默认值之后不可无默认值”限制
+        if (seenDefault && !def && !isVararg && !afterKwonly)
             err(strfmt("参数 '", name.text, "'：有默认值的参数之后不能出现无默认值参数"));
         res->args.push_back(a);
         if (def) res->defaults.push_back(def);

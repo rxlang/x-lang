@@ -175,7 +175,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/smoke.x tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
-	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x; do \
+	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
+	          tests/limits_implemented.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \

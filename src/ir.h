@@ -87,6 +87,8 @@ enum Op : uint8_t {
     OP_DELETE_NAME,       // u32 name_idx（删除全局绑定）
     OP_DELETE_ATTR,       // u32 name_idx（栈: obj）
     OP_DELETE_INDEX,      // （栈: container, idx）
+    OP_DELETE_LOCAL,      // u16 slot（del 局部变量：置为未绑定哨兵；追加在末尾以保持旧字节码编号兼容）
+    OP_RESET_CELL,        // u16 idx（新建空 CellObj 存入 cell 槽，供推导式每轮迭代独立 cell）
     OP_HALT,              // 主程序结束
     OP__COUNT
 };
@@ -133,6 +135,7 @@ enum FuncFlags : uint8_t {
     FF_CLASSBODY = 1 << 4,    // 类体执行函数
     FF_VARARG = 1 << 5,       // 最后一个参数是 *args
     FF_KWARGS = 1 << 6,       // 最后一个参数是 **kwargs
+    FF_KWONLY = 1 << 7,       // 存在仅关键字参数（kwonlyStart 标记起始 slot）
 };
 
 // 异常处理器表项：描述 try 体覆盖的字节码区间及对应 handler
@@ -165,6 +168,7 @@ struct IRFunc {
     // 行号表：(code_offset, line)，只在变化时记录
     std::vector<std::pair<uint32_t, uint32_t>> lineTable;
     std::vector<ExcHandlerEntry> excTable;   // 异常处理器表
+    uint16_t kwonlyStart = 0;  // 仅关键字参数的起始 slot（0 = 无；配合 FF_KWONLY）
 };
 
 // 类标志

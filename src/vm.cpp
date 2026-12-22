@@ -724,6 +724,14 @@ Value VM::execute(Frame& frame) {
                 case OP_LOAD_LOCAL: {
                     uint16_t i = frame.rdU16();
                     if (i >= frame.locals.size()) frame.locals.resize(i + 1);
+                    if (frame.locals[i].isUnbound()) {
+                        std::string ln = "?";
+                        if (i < fn.local_names.size() && fn.local_names[i] != UINT32_MAX &&
+                            fn.local_names[i] < names.size())
+                            ln = names[fn.local_names[i]];
+                        throw RuntimeError(strfmt("UnboundLocalError: 局部变量 '", ln,
+                                                 "' 在赋值前被删除或访问"));
+                    }
                     push(frame.locals[i]);
                     break;
                 }
@@ -733,8 +741,20 @@ Value VM::execute(Frame& frame) {
                     frame.locals[i] = pop();
                     break;
                 }
+                case OP_DELETE_LOCAL: {
+                    uint16_t i = frame.rdU16();
+                    if (i >= frame.locals.size()) frame.locals.resize(i + 1);
+                    frame.locals[i] = vunbound();
+                    break;
+                }
                 case OP_LOAD_CELL: opLoadCell(frame, frame.rdU16()); break;
                 case OP_STORE_CELL: opStoreCell(frame, frame.rdU16()); break;
+                case OP_RESET_CELL: {
+                    uint16_t ci = frame.rdU16();
+                    if (ci >= frame.cells.size()) frame.cells.resize(ci + 1);
+                    frame.cells[ci] = Value(new CellObj());
+                    break;
+                }
                 case OP_LOAD_DEREF: opLoadDeref(frame, frame.rdU16()); break;
                 case OP_STORE_DEREF: opStoreDeref(frame, frame.rdU16()); break;
                 case OP_LOAD_GLOBAL: {
@@ -914,6 +934,26 @@ Value VM::execute(Frame& frame) {
                             cls->addBase(bc);
                             if (bc->isInterface) cls->interfaces.push_back(bc->name);
                             if (bc->isException) cls->isException = true;
+                        }
+                    }
+                    // __match_args__：从 __init__ 形参名（跳过 self）推导，供
+                    // `case Point(1, 2)` 这类位置参数模式按序映射到属性。
+                    {
+                        auto it = cls->methods.find(internUid("__init__"));
+                        if (it != cls->methods.end() && it->second.isObj() &&
+                            it->second.u.obj->type == ObjType::Func) {
+                            auto* fo = it->second.as<FuncObj>();
+                            const IRFunc* irf = fo->fn;
+                            if (irf) {
+                                auto* tup = new TupleObj();
+                                for (uint16_t pi = 1; pi < irf->n_params; pi++) {
+                                    if (pi < irf->local_names.size() &&
+                                        irf->local_names[pi] != UINT32_MAX &&
+                                        irf->local_names[pi] < names.size())
+                                        tup->items.push_back(Value(makeStr(names[irf->local_names[pi]])));
+                                }
+                                cls->attrs[internUid("__match_args__")] = Value(tup);
+                            }
                         }
                     }
                     push(Value(cls));
@@ -1785,7 +1825,7 @@ Value VM::execFrame(FuncObj* fn, Frame& frame) {
 // 保证语义只有一份实现。
 Value VM::callFast(FuncObj* fn, const Value* argv, size_t npos) {
     const IRFunc& irf0 = *fn->fn;
-    bool simple = !fn->native && !(irf0.flags & (FF_VARARG | FF_KWARGS | FF_GENERATOR)) &&
+    bool simple = !fn->native && !(irf0.flags & (FF_VARARG | FF_KWARGS | FF_KWONLY | FF_GENERATOR)) &&
                   irf0.type_params.empty() && npos <= (size_t)irf0.n_params &&
                   npos + fn->defaults.size() >= (size_t)irf0.n_params;
     if (!simple) {
@@ -1824,8 +1864,12 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
     size_t np = irf.n_params;
     bool vararg = (irf.flags & FF_VARARG) != 0;
     bool kwargs = (irf.flags & FF_KWARGS) != 0;
+    bool kwonly = (irf.flags & FF_KWONLY) != 0;
     // 固定形参数个数（不含 *args / **kwargs 槽位）
     size_t fixed = np - (vararg ? 1 : 0) - (kwargs ? 1 : 0);
+    // 仅关键字参数起始 slot：位置实参只能填 [0, maxPos)
+    size_t maxPos = kwonly ? (size_t)irf.kwonlyStart : fixed;
+    if (maxPos > fixed) maxPos = fixed;
     size_t varargSlot = (size_t)-1, kwargsSlot = (size_t)-1;
     if (vararg) varargSlot = kwargs ? np - 2 : np - 1;
     if (kwargs) kwargsSlot = np - 1;
@@ -1841,11 +1885,11 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
         if (bigParams) filledBig[i] = true;
         else filledMask |= (uint64_t)1 << i;
     };
-    if (!vararg && args.pos.size() > fixed)
-        throw RuntimeError(strfmt("TypeError: 期望最多 ", fixed, " 个参数，得到 ",
+    if (!vararg && args.pos.size() > maxPos)
+        throw RuntimeError(strfmt("TypeError: 期望最多 ", maxPos, " 个位置参数，得到 ",
                                   args.pos.size()));
-    // 位置参数
-    size_t nPosDirect = std::min(args.pos.size(), fixed);
+    // 位置参数（仅填 [0, maxPos)，kwonly 槽只能由关键字提供）
+    size_t nPosDirect = std::min(args.pos.size(), maxPos);
     for (size_t i = 0; i < nPosDirect; i++) {
         locals[i] = args.pos[i];
         setFilled(i);
@@ -1853,7 +1897,7 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
     // *args 打包（即使没有多余实参，也要绑定为空元组）
     if (vararg) {
         auto* t = new TupleObj();
-        for (size_t i = fixed; i < args.pos.size(); i++)
+        for (size_t i = maxPos; i < args.pos.size(); i++)
             t->items.push_back(args.pos[i]);
         locals[varargSlot] = Value(t);
         setFilled(varargSlot);

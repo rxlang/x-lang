@@ -46,7 +46,7 @@
 | 断言 | `assert cond, "message"`（失败抛 `AssertionError`，可被捕获） |
 | 异常 | `try:` / `except T as e:` / `else:` / `finally:`、`raise X("msg")`、裸 `raise` 重抛 |
 | 上下文管理 | `with EXPR as N:`、`with A() as a, B() as b:`（`__enter__` / `__exit__` 协议） |
-| 删除 | `del name`、`del obj.attr`、`del obj[key]`、`del a, b[0]` |
+| 删除 | `del name`（全局）、`del x`（局部，删后访问抛 `UnboundLocalError`）、`del obj.attr`、`del obj[key]`、`del a, b[0]`（闭包 cell/free 变量暂不支持） |
 | 其他 | `pass`、`return`、`yield` |
 
 ### 2.1 异常处理
@@ -69,13 +69,13 @@ def parse(text):
 | 能力 | 说明 |
 |------|------|
 | 捕获 | `except ValueError:`、`except ValueError as e:`（`e` 为异常对象） |
-| 类型匹配 | 按类继承链匹配：`except ArithmeticError` 能抓到 `ZeroDivisionError` |
-| 多有分支 | 依次匹配，只执行第一个命中的子句；`except (ValueError, TypeError):` 支持元组 |
+| 类型匹配 | 按类继承链匹配：`except ArithmeticError` 能抓到 `ZeroDivisionError`；类型可用运行时变量：`E = ValueError; except E:` |
+| 多有分支 | 依次匹配，只执行第一个命中的子句；`except (ValueError, TypeError):` 支持元组；类型变量、元组变量同样支持 |
 | 兜底 | 裸 `except:` 捕获所有异常（等价于 `except Exception:`） |
 | 正常路径 | `else:` 仅在 try 体无异常时执行，且其内部异常不被本 try 捕获 |
 | 清理 | `finally:` 恒执行（正常 / 异常 / `return` / `break` / `continue` 路径都会展开） |
 | 抛出 | `raise ValueError("坏值")`、`raise MyError(...)`；裸 `raise` 重新抛出当前异常 |
-| 运行时错误可捕获 | `ZeroDivisionError` / `IndexError` / `KeyError` / `NameError` / `TypeError` / `AttributeError` / `AssertionError` 等统一进入异常机制 |
+| 运行时错误可捕获 | `ZeroDivisionError` / `IndexError` / `KeyError` / `NameError` / `UnboundLocalError` / `TypeError` / `AttributeError` / `AssertionError` 等统一进入异常机制 |
 | 自定义异常 | `class AppError(Exception): pass`，支持多层继承与额外属性 |
 | 跨帧传播 | 异常穿过任意层函数调用 / 生成器 / JIT 帧后由最近的匹配 handler 接手 |
 | 传播开销 | 帧间传播走「状态位 + 显式回退」而非 C++ 栈展开，`raise`+`except` 热路径 10 万次约 24ms（与 CPython 同量级） |
@@ -108,6 +108,7 @@ Exception
 ├── ArithmeticError ├── ZeroDivisionError └── OverflowError
 ├── LookupError     ├── IndexError        └── KeyError
 ├── TypeError  ValueError  NameError  AttributeError  AssertionError
+│   └── UnboundLocalError（NameError 子类，删后访问局部变量时抛出）
 ├── RuntimeError    ├── NotImplementedError  └── RecursionError
 └── OSError ├── IOError   ├── ImportError  ├── StopIteration
     ├── KeyboardInterrupt  └── SystemExit
@@ -120,13 +121,16 @@ Exception
 ## 3. 函数与作用域
 
 - `def` 定义函数，支持默认参数、关键字参数、`*args`（打包为元组）、`**kwargs`（收集为字典）、类型注解、返回注解
+- 仅关键字参数：`def f(a, *, k=1, m=2)`——`*` 之后的形参只能用关键字传（必须有默认值）
+- 函数提升：模块顶层的普通函数在模块开始处先绑定，允许定义前调用（`print(helper()); def helper(): ...`）；有默认值/装饰器/重名的函数保持顺序语义
 - `lambda` 匿名函数
 - 闭包：内层函数捕获外层变量，由编译器 `cell` / `free` 机制实现
 - `global` / `nonlocal` 声明
 - 生成器：`yield` 产出值，函数标记为生成器后惰性执行
 - 装饰器：`@decorator`、`@decorator2(arg=1)`
 - 文档字符串：函数/类首条字符串表达式作为 `doc` 元数据
-- 推导式：`[x*x for x in range(5)]`、`{k: k*2 for k in keys}`、`{x for x in xs if ...}`
+- 推导式：`[x*x for x in range(5)]`、`{k: k*2 for k in keys}`、`{x for x in xs if ...}`——自成作用域，循环变量不泄漏到外层
+- 推导式 cell 化：推导式内定义的函数捕获循环变量时，每轮迭代生成独立 cell，符合 Python 3 语义（`[lambda: i for i in range(3)]` 得到 `[0,1,2]`）
 - 生成器表达式：`sum(x*x for x in range(10))`、`(x for x in xs)`、`any(v > 0 for v in vs)`（惰性 + 可短路，自成作用域）
 - 条件表达式：`a if cond else b`（等价于 Python 三元表达式）
 
@@ -136,6 +140,8 @@ Exception
 - `interface` 定义接口；`class C(I):` 的 `implements` 由编译器在编译期检查接口方法是否存在
 - `enum` 定义枚举，成员自动/显式赋值
 - 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
+- 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）
+- 类模式位置参数：`case Point(1, 2)` 按 `__init__` 形参推导的 `__match_args__` 顺序匹配属性；`case Point(x, y)` 按属性名匹配并绑定
 - `super()` 调用父类实现：`super().__init__(...)`、`super().method(...)`（编译期改写为
   `Base.method(self, ...)`，零运行时开销）；嵌套函数内可用显式两参形式 `super(Base, self)`
 - 参数属性：构造方法参数可标注 `private` / `public` / `readonly`，自动赋值给 `self`
@@ -152,7 +158,7 @@ Exception
 | 类型查询 | `typeof n` → `"int"` / `"float"` / `"str"` / `"bool"` / `"NoneType"` / `"list"` / `"tuple"` / `"dict"` / `"set"` |
 | 非空断言 | `u = n!` |
 | 联合/可选类型 | `z: int \| string = 1`、`T?` |
-| 类型别名 | `type MyInt = int`（**编译期展开**：可用于注解，不是运行时名字） |
+| 类型别名 | `type MyInt = int`（编译期展开 + 运行时绑定：可作注解，也可当类型对象用于 `MyInt(5)` / `isinstance(x, MyInt)`） |
 | 高级类型 | `keyof`、`infer`、条件类型、映射类型、类型模板（AST/反射层） |
 | 概念约束 | `concept Numeric:` + `def f<T: Numeric>(x: T)` |
 | 常量 | `constexpr LIMIT = 10 * 10`、`constexpr def ...` |
@@ -227,17 +233,19 @@ Exception
 
 详见 [架构文档](ARCHITECTURE.md)。
 
-## 10. 已知限制
+## 10. 近期落地的能力
 
-以下能力**尚未实现**，文档中不再作为可用特性描述：
+下列能力此前列为「尚未实现」，现已全部落地并纳入回归测试（`tests/limits_implemented.x`）：
 
-| 限制 | 说明 |
+| 能力 | 说明 |
 |------|------|
-| 仅关键字参数 | 不支持 `def f(a, *, k=1)` 语法 |
-| 类型别名 | `type X = int` 只在编译期展开，不产生运行时名字 |
-| 类模式位置参数 | `case Point(x, y)` 按属性名匹配；`case Point(1, 2)` 这样的字面量位置参数不支持 |
-| 模块级前向引用 | 模块级函数在使用点之后定义不可见（无提升） |
-| `del` 局部变量 | `del` 支持全局名 / 属性 / 下标元素；局部变量是栈槽，暂不支持 `del x`（编译期报错） |
-| `except` 的类型 | 必须是类型名字面量或其元组（`except (A, B)`）；不支持先放进变量再 `except var`（该分支会当成不匹配） |
-| boxing 类的运算 | `class Box(Integer)` 的实例是独立类型，`Box(7) + 1` 这类与基础类型混合的运算不支持（构造、`isinstance`、属性访问正常） |
-| 推导式 cell 化局限 | 推导式循环变量已是推导式私有（Python 3 语义，不泄漏到外层）；但若外层同名变量被内部函数捕获（已 cell 化），推导式体内对该名的读写可能与外层交互异常，见 `compiler.cpp` 推导式编译注释 |
+| 仅关键字参数 | `def f(a, *, k=1)`，`*` 后的形参只能用关键字传 |
+| 类型别名运行时名 | `type X = int` 除编译期展开外，还提供运行时类型对象（`X(5)` / `isinstance(x, X)`） |
+| 类模式位置参数 | `case Point(1, 2)` 按 `__init__` 形参推导的 `__match_args__` 顺序匹配属性 |
+| 模块级前向引用 | 顶层普通函数提升，可在定义前调用 |
+| `del` 局部变量 | `del x` 删除局部绑定，之后访问抛 `UnboundLocalError` |
+| `except` 类型变量 | `except E`（E 为变量）与 `(A, B)` 元组变量均支持 |
+| boxing 类运算 | `class Box(Integer)` 子类实例自动拆箱，可与标量混合运算/比较 |
+| 推导式 cell 化 | 推导式自成作用域，内部函数捕获循环变量时每轮迭代独立 cell（Python 3 语义） |
+
+少数边界仍按设计保留：闭包 `cell` / `free` 变量的 `del`（栈槽模型限制）；有默认值/装饰器/重名的顶层函数不参与提升（保持求值/覆盖顺序）。

@@ -13,6 +13,7 @@ enum : uint64_t {
     TAG_INT   = 2,
     TAG_FLOAT = 3,
     TAG_OBJ   = 4,
+    TAG_UNBOUND = 5,  // del 后的局部变量槽：读取时抛 UnboundLocalError
 };
 
 // 对象类型
@@ -121,6 +122,7 @@ struct Value {
     Value release() { Value tmp(std::move(*this)); return tmp; }
 
     bool isNone() const { return tag == TAG_NONE; }
+    bool isUnbound() const { return tag == TAG_UNBOUND; }
     bool isBool() const { return tag == TAG_BOOL; }
     bool isInt() const { return tag == TAG_INT; }
     bool isFloat() const { return tag == TAG_FLOAT; }
@@ -137,6 +139,7 @@ struct Value {
 
 // 快速构造
 inline Value vnone() { return Value(); }
+inline Value vunbound() { Value v; v.tag = TAG_UNBOUND; v.u.i = 0; return v; }
 inline Value vbool(bool b) { return Value(b); }
 inline Value vint(int64_t i) { return Value(i); }
 inline Value vfloat(double d) { return Value(d); }
