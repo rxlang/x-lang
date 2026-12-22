@@ -140,8 +140,8 @@ Exception
 - `interface` 定义接口；`class C(I):` 的 `implements` 由编译器在编译期检查接口方法是否存在
 - `enum` 定义枚举，成员自动/显式赋值
 - 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
-- 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）
-- **运行时自描述**：`C.__ops__` 返回类重载的运算符名列表（自身及祖先显式定义的 `__add__`/`__eq__`/`__lt__` 等 dunder + 内建装箱类 `Integer`/`Double`/`Boolean`/`String` 靠拆箱支持的隐式标量运算）；`dir(C)` 可见，实例经 `x.__class__.__ops__` 查询
+- 装箱子类：`class Box(Integer)` 等继承内建标量类的实例自动拆箱，可与基础类型混合运算/比较（`Box(7) + 1 == 8`）；`isinstance(Box(7), Integer)` / `issubclass(Box, Integer)` 亦成立（类型别名指向内建标量时同样识别）
+- **运行时自描述**：`C.__ops__` 返回类重载的运算符名列表（自身及祖先显式定义的 `__add__`/`__eq__`/`__lt__` 等 dunder + 内建标量类型 `Integer`/`Double`/`Boolean`/`String` 及小写 `int`/`float`/`bool`/`str` 靠拆箱支持的隐式标量运算）；`dir(C)` 可见，实例同样可查（`x.__ops__` / `x.__class__.__ops__` / `getattr` 等价）
 - 类模式位置参数：`case Point(1, 2)` 按 `__init__` 形参推导的 `__match_args__` 顺序匹配属性；`case Point(x, y)` 按属性名匹配并绑定
 - `super()` 调用父类实现：`super().__init__(...)`、`super().method(...)`（编译期改写为
   `Base.method(self, ...)`，零运行时开销）；嵌套函数内可用显式两参形式 `super(Base, self)`
@@ -207,6 +207,8 @@ Exception
 - 数学：`abs`、`round`、`pow`、`min`、`max`、`sum`
 - 序列：`sorted`、`reversed`、`enumerate`、`zip`、`map`、`filter`、`iter`、`next`、`all`、`any`
 - 反射：`type`（返回 `"<class 'int'>"` 形式的类型名）、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`
+  - `isinstance(x, object)` / `issubclass(C, object)` 恒为真（`object` 作根类，虽然 `object()` 本身是造空实例的内置函数）
+  - `isinstance` / `issubclass` 沿继承链识别装箱子类：`isinstance(Box(7), Integer)`、`issubclass(Box, Integer)` 成立；布尔与整数仍严格区分（`isinstance(True, int)` 为假）
 - 类自描述属性：`C.__name__`、`C.__doc__`、`C.__annotations__`，以及 `C.__methods__`（仅 concept，方法名列表）、`C.__ops__`（任意类，重载运算符名列表）——均可经 `getattr` / `hasattr` 查询，`dir(C)` 可见
 - 字符串：`chr`、`ord`、`hex`、`oct`、`bin`、`format`
 - 元编程：`compile`、`exec`、`eval`、`locals`（当前帧局部变量快照字典）、`globals`（当前模块全局命名空间快照字典）、`ast.parse/dump/walk`、`tokenize.tokenize`

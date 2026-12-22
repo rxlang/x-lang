@@ -22,6 +22,21 @@ static Value argAt(CallArgs& a, int i, const char* name) {
     return a.get(name, i, Value());
 }
 
+// 实例 obj 的类（含继承链）是否为内建标量装箱类 builtinType 的后代。
+// 用于让 isinstance(Box(7), Integer) / issubclass(Box, Integer) 识别
+// class Box(Integer) 这类装箱子类——它与自动拆箱、type() 的语义保持一致。
+static bool inheritsBuiltinScalar(const Value& obj, int builtinType) {
+    if (!obj.isObj() || obj.u.obj->type != ObjType::Instance) return false;
+    ClassObj* cls = obj.as<InstanceObj>()->cls;
+    std::function<bool(ClassObj*)> walk = [&](ClassObj* c) -> bool {
+        if (!c) return false;
+        if (c->isBuiltin && c->builtinType == builtinType) return true;
+        for (auto* b : c->bases) if (walk(b)) return true;
+        return false;
+    };
+    return walk(cls);
+}
+
 // hex/oct/bin 的符号前缀（Python 语义：hex(-1) == "-0x1"）
 // 之前一律按无符号打印，hex(-1) 会得到 0xffffffffffffffff。
 static std::string negPrefix(int64_t v, const char* p) {
@@ -151,6 +166,10 @@ void registerBuiltins(VM& vm) {
             }
             return Value(false);
         }
+        // object 作为「根类」：内置 `object` 是函数（object() 造空实例），
+        // 但 isinstance(x, object) 按语义应对任何值成立——在类型检查前拦截。
+        if (clsV.isObj() && clsV.u.obj->type == ObjType::Func &&
+            clsV.as<FuncObj>()->name == "object") return Value(true);
         if (!clsV.isObj() || clsV.u.obj->type != ObjType::Class)
             vm2.runtimeError("isinstance() 的第二个参数必须是类型");
         auto* target = clsV.as<ClassObj>();
@@ -162,12 +181,17 @@ void registerBuiltins(VM& vm) {
             return Value(typeCheckDesc(vm2, target->name, obj));
         if (target->isBuiltin) {
             switch (target->builtinType) {
-                case (int)ObjType::Int: return Value(obj.isInt() && !obj.isBool());
-                case (int)ObjType::Float: return Value(obj.isFloat());
-                case (int)ObjType::Bool: return Value(obj.isBool());
+                case (int)ObjType::Int:
+                    return Value((obj.isInt() && !obj.isBool()) ||
+                                 inheritsBuiltinScalar(obj, (int)ObjType::Int));
+                case (int)ObjType::Float:
+                    return Value(obj.isFloat() || inheritsBuiltinScalar(obj, (int)ObjType::Float));
+                case (int)ObjType::Bool:
+                    return Value(obj.isBool() || inheritsBuiltinScalar(obj, (int)ObjType::Bool));
                 case (int)ObjType::NoneType: return Value(obj.isNone());
                 case (int)ObjType::Str:
-                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Str);
+                    return Value((obj.isObj() && obj.u.obj->type == ObjType::Str) ||
+                                 inheritsBuiltinScalar(obj, (int)ObjType::Str));
                 case (int)ObjType::List:
                     return Value(obj.isObj() && obj.u.obj->type == ObjType::List);
                 case (int)ObjType::Tuple:
@@ -218,10 +242,28 @@ void registerBuiltins(VM& vm) {
         Value c = argAt(a, 0, "class");
         Value t = argAt(a, 1, "class");
         if (!c.isObj() || c.u.obj->type != ObjType::Class) return Value(false);
+        // object 作为根类：issubclass(任意类, object) 成立（含内建类型与装箱类）
+        if (t.isObj() && t.u.obj->type == ObjType::Func &&
+            t.as<FuncObj>()->name == "object") return Value(true);
         if (!t.isObj() || t.u.obj->type != ObjType::Class) return Value(false);
         auto* cls = c.as<ClassObj>();
         auto* target = t.as<ClassObj>();
-        if (cls->isBuiltin || target->isBuiltin) return Value(cls == target);
+        if (target->isBuiltin) {
+            // 先看是否同一内建类型；内建标量类（Integer/Double/...）再按其
+            // builtinType 沿 cls 的继承链匹配，使 class Box(Integer) 被识别。
+            if (cls == target) return Value(true);
+            if (target->builtinType >= 0) {
+                std::function<bool(ClassObj*)> walk = [&](ClassObj* x) -> bool {
+                    if (!x) return false;
+                    if (x->isBuiltin && x->builtinType == target->builtinType) return true;
+                    for (auto* b : x->bases) if (walk(b)) return true;
+                    return false;
+                };
+                return Value(walk(cls));
+            }
+            return Value(false);
+        }
+        if (cls->isBuiltin) return Value(false);
         std::function<bool(ClassObj*)> find = [&](ClassObj* x) -> bool {
             if (x == target) return true;
             for (auto* b : x->bases) if (find(b)) return true;

@@ -83,4 +83,51 @@ v = Vec(1)
 assert "__add__" in v.__class__.__ops__
 assert Box(5).__class__ == Box
 
+# ---- 6. 实例级自描述（与类级一致）----
+class Vec2:
+    def __init__(self): pass
+    def __add__(self, o): return self
+v2 = Vec2()
+assert v2.__ops__ == Vec2.__ops__
+assert getattr(v2, "__ops__") == Vec2.__ops__
+assert "__ops__" in dir(v2)
+assert hasattr(v2, "__ops__")
+# 小写转换类型对象也能问出运算（与装箱类同名入口）
+assert "__add__" in int.__ops__
+assert "__mul__" in float.__ops__
+assert "__add__" in str.__ops__
+
+# ---- 7. 装箱子类的 isinstance / issubclass ----
+class BoxI(Integer):
+    def __init__(self, v): self.value = v
+assert isinstance(BoxI(7), Integer)
+assert isinstance(BoxI(7), int)
+assert issubclass(BoxI, Integer)
+assert not isinstance(BoxI(7), Double)
+class BoxD(Double):
+    def __init__(self, v): self.value = v
+assert isinstance(BoxD(1.5), Double)
+class BoxB(Boolean):
+    def __init__(self, v): self.value = v
+assert isinstance(BoxB(True), Boolean)
+class BoxS(String):
+    def __init__(self, v): self.value = v
+assert isinstance(BoxS("a"), String)
+# 类型别名也是运行时类型对象，指向内建标量 → 认装箱子类
+type AliasInt = int
+assert isinstance(BoxI(7), AliasInt)
+# 布尔/整数区分不被破坏
+assert not isinstance(True, int)
+assert not isinstance(7, bool)
+
+# ---- 8. object 根类 ----
+assert isinstance(7, object)
+assert isinstance("x", object)
+assert isinstance(None, object)
+assert isinstance([1], object)
+assert issubclass(int, object)
+assert issubclass(BoxI, object)
+class PlainObj: pass
+assert issubclass(PlainObj, object)
+
 print("INTROSPECTION PASSED")

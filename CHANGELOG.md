@@ -10,6 +10,10 @@
   - `Concept.__methods__`：concept 要求的方法名列表（字符串列表，来自编译期收集的方法集）。
   - `Class.__ops__`：重载运算符名列表——扫描类及祖先显式定义的 `__add__`/`__eq__`/`__lt__` 等 dunder，并沿继承链为 `Integer`/`Double`/`Boolean`/`String` 装箱类补报靠 `unboxValue` 支持的隐式标量运算（故 `class Box(Integer)` 也能问出继承的运算）。
   - 两者经 `getattr`/`hasattr` 可查，`dir(C)` 可见；实例经 `x.__class__.__ops__` 查询。新增 `tests/introspection.x` 并接入 `make test`；同步更新 `docs/FEATURES.md`。
+- **反射边界修复**（审查反射体系时发现并修正）：
+  - **装箱子类类型判定**：`isinstance(Box(7), Integer)` / `issubclass(Box, Integer)` 此前为假，与自动拆箱/`type()` 语义矛盾；现沿继承链按内建标量 `builtinType` 识别，类型别名（`type MyInt = int`）同样生效；布尔与整数仍严格区分。
+  - **实例级自描述**：`x.__ops__` / `x.__methods__` 此前取不到、`dir(实例)` 不含；现转发到实例的类，与类级一致；小写 `int`/`float`/`str` 的 `__ops__` 也补报隐式标量运算。
+  - **`object` 根类**：`isinstance(x, object)` 此前因 `object` 是内置函数而报「第二个参数必须是类型」；现按根类语义对任意值成立，`issubclass(C, object)` 同理。
 
 ### 2026-12-22（续）
 

@@ -3075,11 +3075,14 @@ static Value classOpsValue(ClassObj* cls) {
             std::string n = uidName(k);
             if (isOperatorMethodName(n)) names.push_back(n);
         }
-        // 标量装箱类（Integer/Double/Boolean/String）靠 unboxValue 支持运算，
-        // 方法表里没有对应 dunder；沿继承链遇到它们时补报隐式运算集。
-        // 这样 class Box(Integer) 也能问出从 Integer 继承的运算。
-        if (c->isBuiltin && (c->name == "Integer" || c->name == "Double" ||
-                             c->name == "Boolean" || c->name == "String")) {
+        // 标量类型对象靠 unboxValue 支持运算，方法表里没有对应 dunder；
+        // 沿继承链遇到它们时补报隐式运算集。覆盖装箱类（Integer/Double/
+        // Boolean/String）与小写转换类型（int/float/bool/str），两者 builtinType
+        // 相同。这样 class Box(Integer) 也能问出继承的运算，int.__ops__ 亦非空。
+        if (c->isBuiltin && (c->builtinType == (int)ObjType::Int ||
+                             c->builtinType == (int)ObjType::Float ||
+                             c->builtinType == (int)ObjType::Bool ||
+                             c->builtinType == (int)ObjType::Str)) {
             for (auto& n : builtinBoxOps(static_cast<ObjType>(c->builtinType))) names.push_back(n);
         }
         for (auto* b : c->bases) walk(b);
@@ -3089,6 +3092,24 @@ static Value classOpsValue(ClassObj* cls) {
     names.erase(std::unique(names.begin(), names.end()), names.end());
     auto* l = new ListObj();
     for (auto& n : names) l->items.push_back(Value(makeStr(n)));
+    return Value(l);
+}
+
+// concept 的方法集 → 字符串列表（供类与实例共用）
+static Value conceptMethodsValue(ClassObj* cls) {
+    auto* l = new ListObj();
+    size_t start = 0;
+    while (start <= cls->conceptMethods.size()) {
+        size_t comma = cls->conceptMethods.find(',', start);
+        std::string m = cls->conceptMethods.substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start);
+        size_t a = m.find_first_not_of(" \t\r\n");
+        size_t b = m.find_last_not_of(" \t\r\n");
+        if (a != std::string::npos)
+            l->items.push_back(Value(makeStr(m.substr(a, b - a + 1))));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
     return Value(l);
 }
 
@@ -3112,6 +3133,11 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             return true;
         }
         if (inst->cls && findClassMember(inst->cls, uid, obj, out, methodSelf)) return true;
+        // 自描述属性转发到实例的类：x.__ops__ / x.__methods__ 与 X.__ops__ 一致
+        if (name == "__ops__" && inst->cls) { out = classOpsValue(inst->cls); return true; }
+        if (name == "__methods__" && inst->cls && inst->cls->isConcept) {
+            out = conceptMethodsValue(inst->cls); return true;
+        }
         if (uid == kUidClass) {
             // cls 是借来的裸指针，必须 acquire（incref）后再交给 Value，
             // 否则 Value 析构时会把类的引用计数减到 0 —— 第二次访问 __class__ 即 UAF。
@@ -3234,21 +3260,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             }
             // 运行时自描述：concept 要求的方法集（"m1,m2" → 字符串列表）
             if (name == "__methods__" && cls->isConcept) {
-                auto* l = new ListObj();
-                size_t start = 0;
-                while (start <= cls->conceptMethods.size()) {
-                    size_t comma = cls->conceptMethods.find(',', start);
-                    std::string m = cls->conceptMethods.substr(
-                        start, comma == std::string::npos ? std::string::npos : comma - start);
-                    // 去首尾空白
-                    size_t a = m.find_first_not_of(" \t\r\n");
-                    size_t b = m.find_last_not_of(" \t\r\n");
-                    if (a != std::string::npos)
-                        l->items.push_back(Value(makeStr(m.substr(a, b - a + 1))));
-                    if (comma == std::string::npos) break;
-                    start = comma + 1;
-                }
-                out = Value(l);
+                out = conceptMethodsValue(cls);
                 return true;
             }
             // 运行时自描述：重载的运算符（自定义 dunder + 内建装箱标量运算）
@@ -3463,7 +3475,11 @@ std::vector<std::string> dirOf(const Value& v) {
                 for (auto& [k, x] : c->attrs) out.push_back(uidName(k));
                 for (auto* b : c->bases) walk(b);
             };
-            if (inst->cls) walk(inst->cls);
+            if (inst->cls) {
+                walk(inst->cls);
+                out.push_back("__ops__");
+                if (inst->cls->isConcept) out.push_back("__methods__");
+            }
             break;
         }
         case ObjType::Class: {
