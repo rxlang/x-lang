@@ -45,6 +45,7 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"HALT", "none"},
     {"MAKE_CONCEPT", "u32,u32"},
     {"IMPORT_STAR", "u32"},
+    {"EXC_MATCH", "none"},
 };
 
 const OpInfo& opInfo(uint8_t op) {
@@ -154,7 +155,8 @@ const char* opName(uint8_t op) {
     "OP_RESET_CELL",
     "OP_HALT",
     "OP_MAKE_CONCEPT",
-    "OP_IMPORT_STAR"
+    "OP_IMPORT_STAR",
+    "OP_EXC_MATCH"
     };
     return op < sizeof(names)/sizeof(names[0]) ? names[op] : "?";
 }

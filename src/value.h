@@ -103,9 +103,9 @@ struct Value {
     }
 
     // 引用计数管理
-    Value(const Value& o) : tag(o.tag), u(o.u) { if (tag == TAG_OBJ) u.obj->incref(); }
+    Value(const Value& o) noexcept : tag(o.tag), u(o.u) { if (tag == TAG_OBJ) u.obj->incref(); }
     Value(Value&& o) noexcept : tag(o.tag), u(o.u) { o.tag = TAG_NONE; o.u.i = 0; }
-    Value& operator=(const Value& o) {
+    Value& operator=(const Value& o) noexcept {
         if (this == &o) return *this;
         if (tag == TAG_OBJ) u.obj->decref();
         tag = o.tag; u = o.u;

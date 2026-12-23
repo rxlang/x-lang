@@ -107,7 +107,7 @@ inline Value makeUtf8String(int64_t c) {
 
 } // namespace
 
-extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitWord packed) {
+static JitWord jitIntrinsicSlow(VM* vm, Frame* frame, JitWord spBytes, JitWord packed) {
     const uint8_t op = (uint8_t)(packed & 0xFF);
     const uint32_t ipOff = (uint32_t)((uint64_t)packed >> 8);
     try {
@@ -1490,6 +1490,43 @@ extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitW
         jitReportError(e.what());
         return -1;
     }
+}
+
+// 薄入口：最常见的 list.append（列表推导式/循环建表每次迭代一次）在这里
+// 直接处理，避免进入下面上千行的通用特化函数（大函数栈帧 + 全量分派）。
+extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitWord packed) {
+    const uint8_t op = (uint8_t)(packed & 0xFF);
+    if (op == OP_CALL_METHOD) {
+        const uint32_t ipOff = (uint32_t)((uint64_t)packed >> 8);
+        const uint8_t* code = frame->fn->code.data();
+        const uint16_t npos = (uint16_t)(code[ipOff + 1] | (code[ipOff + 2] << 8));
+        const uint16_t nkw  = (uint16_t)(code[ipOff + 3] | (code[ipOff + 4] << 8));
+        if (nkw == 0 && npos <= 1) {
+            const size_t n = (size_t)(spBytes / 16);
+            const size_t need = (size_t)npos + 2;
+            if (n >= need && n <= frame->stack.size()) {
+                auto& st = frame->stack;
+                const size_t funcIdx = n - need;
+                const Value& callee = st[funcIdx];
+                if (callee.isObj() &&
+                    callee.u.obj->jitIntrinsic == (uint8_t)JI_LIST_APPEND) {
+                    const Value& self = st[funcIdx + 1];
+                    if (self.isObj() && self.u.obj->type == ObjType::List) {
+                        auto* l = static_cast<ListObj*>(self.u.obj);
+                        if (npos == 1)
+                            l->items.push_back(std::move(st[funcIdx + 2]));
+                        else
+                            l->items.push_back(Value());
+                        st[funcIdx] = Value();
+                        st[funcIdx + 1] = Value();
+                        if (npos == 1) st[funcIdx + 2] = Value();
+                        return (JitWord)((funcIdx + 1) * 16);
+                    }
+                }
+            }
+        }
+    }
+    return jitIntrinsicSlow(vm, frame, spBytes, packed);
 }
 
 } // namespace lax

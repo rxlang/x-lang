@@ -119,6 +119,9 @@ public:
     Value callFunction(FuncObj* fn, CallArgs& args);
     // 快速调用：实参为父帧值栈上的连续切片，跳过 CallArgs 直接绑定（见 vm.cpp）
     Value callFast(FuncObj* fn, const Value* argv, size_t npos);
+    // 已绑定参数的帧尝试用 JIT 执行；返回 true 时 out 有效（可能是 excMark）。
+    // false 表示未/不能编译（或 JIT 要求回退解释器），调用方转 execute()。
+    bool tryExecJit(FuncObj* fn, Frame& frame, Value& out);
     // 参数已绑定后的执行（JIT 命中 / 解释执行），两条调用路径共用
     Value execFrame(FuncObj* fn, Frame& frame);
     Value execute(Frame& frame);                         // 执行帧直到 RETURN

@@ -245,6 +245,11 @@ bool equalValue(const Value& a, const Value& b) {
 
 // 整数 hash（finalizer 风格的位混合）
 static inline uint64_t hashInt64(int64_t iv) {
+    // 有符号 32 位范围内的整数直接用自身作哈希：顺序/稠密整数键在 dict/set
+    // 里落进连续桶，探测数组和 entries 都是顺序访问，缓存局部性与 CPython
+    // 一致（原先是全量 murmur 混合，500k 顺序键把访问完全打散成随机 miss）。
+    // 越界的大整数仍走混合，避免低位有规律的大 ID（如全为 4096 倍数）聚簇。
+    if ((uint64_t)(iv + 0x80000000LL) <= 0xFFFFFFFFULL) return (uint64_t)iv;
     uint64_t u = (uint64_t)iv;
     u ^= u >> 33; u *= 0xff51afd7ed558ccdULL;
     u ^= u >> 33; u *= 0xc4ceb9fe1a85ec53ULL;
@@ -627,16 +632,54 @@ bool GlobalTable::erase(uint32_t uid) {
 
 // ---------------------------------------------------------------- Dict
 void DictObj::set(const Value& k, const Value& v) {
+    const size_t newIdx = entries.size();
+    if (newIdx == entries.capacity())
+        entries.reserve(newIdx ? newIdx * 4 : 8);
+    if (k.tag == TAG_INT) {
+        const int64_t key = k.u.i;
+        const uint64_t h = hashInt64(key);
+        size_t hit = index.findOrInsert(h, newIdx, [&](size_t i) {
+            const Value& ek = entries[i].first;
+            return ek.tag == TAG_INT && ek.u.i == key;
+        });
+        if (hit != HashIndex::kEmpty) {
+            entries[hit].second = v;
+            return;
+        }
+        entries.push_back({k, v});
+        return;
+    }
     uint64_t h = hashValue(k);
-    size_t hit = index.find(h, [&](size_t i) { return equalValue(entries[i].first, k); });
+    size_t hit = index.findOrInsert(h, newIdx, [&](size_t i) {
+        return equalValue(entries[i].first, k);
+    });
     if (hit != HashIndex::kEmpty) {
         entries[hit].second = v;
         return;
     }
     entries.push_back({k, v});
-    index.insert(h, entries.size() - 1);
 }
 bool DictObj::get(const Value& k, Value& out) const {
+    if (k.tag == TAG_INT) {
+        // 整数键热路径：直接按 hashInt64 + 整数比较探测，省掉 hashValue 的
+        // 标签分派与 equalValue 的跨类型检查（dict 读写基准里占大头）。
+        const auto& slots = index.slots;
+        if (slots.empty()) return false;
+        const int64_t key = k.u.i;
+        const uint32_t fp = HashIndex::fpOf(hashInt64(key));
+        const size_t mask = slots.size() - 1;
+        for (size_t i = (size_t)fp & mask;; i = (i + 1) & mask) {
+            const HashIndex::Slot& s = slots[i];
+            if (s.idx == HashIndex::kEmptyIdx) return false;
+            if (s.idx != HashIndex::kTombIdx && s.fp == fp) {
+                const auto& e = entries[s.idx];
+                if (e.first.tag == TAG_INT && e.first.u.i == key) {
+                    out = e.second;
+                    return true;
+                }
+            }
+        }
+    }
     uint64_t h = hashValue(k);
     size_t hit = index.find(h, [&](size_t i) { return equalValue(entries[i].first, k); });
     if (hit == HashIndex::kEmpty) return false;
@@ -655,8 +698,11 @@ static inline uint64_t hashStringKey(const std::string& s) {
 }
 
 void DictObj::setStr(const std::string& k, const Value& v) {
+    const size_t newIdx = entries.size();
+    if (newIdx == entries.capacity())
+        entries.reserve(newIdx ? newIdx * 4 : 8);
     uint64_t h = hashStringKey(k);
-    size_t hit = index.find(h, [&](size_t i) {
+    size_t hit = index.findOrInsert(h, newIdx, [&](size_t i) {
         const Value& key = entries[i].first;
         return key.isObj() && key.u.obj->type == ObjType::Str &&
                key.as<StrObj>()->s == k;
@@ -666,7 +712,6 @@ void DictObj::setStr(const std::string& k, const Value& v) {
         return;
     }
     entries.push_back({Value(new StrObj(k)), v});
-    index.insert(h, entries.size() - 1);
 }
 
 bool DictObj::getStr(const std::string& k, Value& out) const {
@@ -698,11 +743,14 @@ bool DictObj::remove(const Value& k) {
 
 // ---------------------------------------------------------------- Set
 bool SetObj::add(const Value& v) {
+    const size_t newIdx = items.size();
+    if (newIdx == items.capacity()) items.reserve(newIdx ? newIdx * 4 : 8);
     uint64_t h = hashValue(v);
-    size_t hit = index.find(h, [&](size_t i) { return equalValue(items[i], v); });
+    size_t hit = index.findOrInsert(h, newIdx, [&](size_t i) {
+        return equalValue(items[i], v);
+    });
     if (hit != HashIndex::kEmpty) return false;
     items.push_back(v);
-    index.insert(h, items.size() - 1);
     return true;
 }
 bool SetObj::contains(const Value& v) const {
@@ -5357,6 +5405,13 @@ const char* exceptionParent(const std::string& type) {
     return nullptr;
 }
 
+// const char* 版本：沿父链比较时避免构造临时 std::string（异常命中热路径）。
+static const char* exceptionParentCStr(const char* name) {
+    for (auto& d : kExcClasses)
+        if (std::strcmp(name, d.name) == 0) return d.parent[0] ? d.parent : nullptr;
+    return nullptr;
+}
+
 bool isBuiltinExceptionName(const std::string& name) {
     for (auto& d : kExcClasses)
         if (name == d.name) return true;
@@ -5428,6 +5483,18 @@ Value makeException(const std::string& type, const std::string& msg) {
 
 bool excTypeMatch(const Value& exc, const std::string& want) {
     if (want.empty() || want == "Exception") return true;   // 裸 except / 基类全捕获
+    // ExceptionObj 热路径（绝大多数 raise/except 都是内建异常）：沿静态父链
+    // 逐级比较，不构造 excTypeChain 的 vector<string> —— 原实现每次
+    // 匹配都做一次堆分配 + 若干字符串拷贝。
+    if (exc.isObj() && exc.u.obj->type == ObjType::ExceptionObj) {
+        const std::string& t = exc.as<ExceptionObj>()->type;
+        if (t == want) return true;
+        const char* w = want.c_str();
+        for (const char* p = exceptionParentCStr(t.c_str()); p;
+             p = exceptionParentCStr(p))
+            if (std::strcmp(p, w) == 0) return true;
+        return false;
+    }
     for (auto& n : excTypeChain(exc))
         if (n == want) return true;
     return false;

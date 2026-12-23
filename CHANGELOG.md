@@ -4,6 +4,16 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-23（五基准专项性能优化：dict / fib / foriter / closure / exc）
+
+针对与 CPython 差距最大的五个基准做采样与专项优化（净耗时，解释器/JIT）：
+
+- **dict**：`hashInt64` 对 32 位有符号范围内整数直接返回自身（顺序键落进连续桶，消除随机 cache miss），越界仍走 murmur 混合；`HashIndex::findOrInsert` 合并查找与插入为一次探测，`rehashTo` 改用 `memset(0xFF)` 清槽；`DictObj` 的 `set/get/setStr` 增加整数键直连快路径，`entries`/`items` 扩容改 4 倍；JIT 下标读写对 `Dict[int]` 走 `lax_jit_load_index`/`lax_jit_store_index`。173/79ms → 126/36ms，相对 CPython 由略慢转为快 2.14×。
+- **fib / closure**：`FuncObj` 缓存 `jitEntry`/`jitSlots`，`ProgScope` 同程序跳过 TLS 写入，`FramePool` 对 JIT 帧保留栈 size 只重置槽位；抽出 `VM::tryExecJit` 让 `callFast` 命中已编译函数直接调用 JIT；JIT 的 cell/deref 读写改直连助手跳过 `lax_jit_op`；`Value` 拷贝标 `noexcept`。fib 79/36ms → 79/32ms，closure 28/15ms → 28/11ms。
+- **foriter**：`lax_jit_for_iter` 增加 List/Tuple/Range 迭代器直连快路径（其余迭代器仍走 `opForIter`）；`lax_jit_intrinsic` 增加 `list.append` 薄入口。168/53ms → 169/38ms。
+- **exc**：新增 `OP_EXC_MATCH` 指令替换每个 `except` 子句入口的 `isinstance` 全局查找与调用；`OP_CALL` 向内建异常类增加直接构造快路径，省掉 `CallArgs` 分配；`excTypeMatch` 沿静态父链 `strcmp` 匹配，不再构造 `vector<string>`。35/35ms → 23/23ms。
+- **对比与验证**：`bench/compare_py.sh` 11 项几何平均 xen JIT 比 CPython 快 1.56×（原 1.09×），解释器 0.48×；`make test` 全绿（含全部 JIT 三模式一致性）；`docs/PERF.md` 更新 §6 对照数据并新增 §8 记录本轮前后基准与实现。
+
 ### 2026-12-23（高级特性专项性能优化：box / 反射 / PEG / quote / proxy / sourcemap / cordis / buildgraph）
 
 对高级特性模块做专项采样与性能优化（新增 `bench/run_adv.sh` 与 8 个基准），同时修复优化过程中暴露的语义缺陷：

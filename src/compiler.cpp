@@ -1188,10 +1188,12 @@ void Compiler::genTry(AST* node, Gen& g) {
         for (size_t ci = 0; ci < clauses.size(); ci++) {
             // 类型检查：裸 except 无条件匹配；否则 isinstance(exc, typeexpr)
             if (clauses[ci].typeExpr) {
-                emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("isinstance"));
+                // EXC_MATCH 等价 isinstance(exc, <type>)：handler 入口每个
+                // 子句都要做类型匹配，直接调 isInstanceValue 省掉一次全局
+                // isinstance 查找和内建调用（CallArgs 分配）。
                 emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)excSlot);
                 genExpr(clauses[ci].typeExpr, g, true);
-                emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+                emit(g, OP_EXC_MATCH);
                 nextClauseJumps.push_back(emitJump(g, OP_JUMP_IF_FALSE));
             }
             // 匹配：绑定异常对象（或丢弃）

@@ -92,6 +92,7 @@ enum Op : uint8_t {
     OP_HALT,              // 主程序结束
     OP_MAKE_CONCEPT,      // u32 name_idx, u32 methods_const_idx（压入概念类型对象）
     OP_IMPORT_STAR,       // u32 module_idx（from m import *：按模块 __all__/公开名拷入当前模块）
+    OP_EXC_MATCH,         // （栈: exc, cls → bool）except 子句类型匹配，等价 isinstance(exc, cls)
     OP__COUNT
 };
 

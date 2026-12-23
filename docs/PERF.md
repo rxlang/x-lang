@@ -404,74 +404,69 @@ JIT，现在也不经过 C++ 栈展开。与 CPython 的比值从 0.09× 变成 
 
 `bench/compare_py.sh` 把同一份 `.x` 源码同时喂给 xen（JIT / 解释器）和 CPython，
 三方**交替**运行（默认 5 轮，可 `ROUNDS=9`），取最小墙钟，并分别扣除各自
-的启动开销（xen 约 2ms，CPython 约 9ms）。基准文件本身就是合法 Python，
+的启动开销（xen 约 2ms，CPython 约 47ms）。基准文件本身就是合法 Python，
 两边输出逐字节相同（已逐个核对），所以比的是纯粹的执行速度。
 
 环境：AMD EPYC 9K65，g++ 13.3.0 -O2，x-lang 1.0.0，CPython 3.11.1
 （该版本已带自适应特化解释器），无 PyPy 可比。
 
+下表是第五轮优化（dict / fib / foriter / closure / exc 专项，见 §8）之后的快照。
 净耗时（毫秒，已扣启动），`py/jit` > 1 表示 xen 更快：
 
 | 基准      | 测什么                        | xen JIT | xen 解释器 | CPython | py/jit | py/nojit |
 | ------- | ------------------------- | ------: | -----: | ------: | -----: | -------: |
-| arith   | 300 万次 `while` 整数运算       |  **39** |    347 |     168 |  4.31× |    0.48× |
-| attr    | 200 万次 `p.x` / `p.y` 读写   |  **45** |    315 |     176 |  3.91× |    0.56× |
-| str     | 50 万次 `str(i)` + `len`     |  **50** |     91 |      67 |  1.34× |    0.74× |
-| call    | 200 万次 `s = add(s, i)`     |     109 |    266 |     118 |  1.08× |    0.44× |
-| strcat  | 20 万次 `str(i) + "-x"` 入列表  |      37 |     56 |      36 |  0.97× |    0.64× |
-| dict    | 50 万次写入 + 50 万次读取          |      80 |    199 |      74 |  0.93× |    0.37× |
-| closure | 20 万次闭包调用（`nonlocal` 写）   |      14 |     26 |      11 |  0.79× |    0.42× |
-| exc     | 10 万次 `raise` + `except`   |      24 |     24 |      19 |  0.79× |    0.79× |
-| method  | 200 万次 `l.append(i)`       |     148 |    278 |      98 |  0.66× |    0.35× |
-| fib     | `fib(27)`，63.6 万次调用        |      35 |     73 |      19 |  0.54× |    0.26× |
-| foriter | 100 万次推导式 + `for` 遍历       |      95 |    165 |      48 |  0.51× |    0.29× |
+| arith   | 300 万次 `while` 整数运算       |  **40** |    383 |     163 |  4.08× |    0.43× |
+| attr    | 200 万次 `p.x` / `p.y` 读写   |  **44** |    336 |     178 |  4.05× |    0.53× |
+| dict    | 50 万次写入 + 50 万次读取          |  **37** |    126 |      79 |  2.14× |    0.63× |
+| str     | 50 万次 `str(i)` + `len`     |  **41** |     97 |      67 |  1.63× |    0.69× |
+| method  | 200 万次 `l.append(i)`       |  **66** |    300 |     106 |  1.61× |    0.35× |
+| strcat  | 20 万次 `str(i) + "-x"` 入列表  |  **28** |     60 |      40 |  1.43× |    0.67× |
+| foriter | 100 万次推导式 + `for` 遍历       |  **40** |    175 |      54 |  1.35× |    0.31× |
+| call    | 200 万次 `s = add(s, i)`     |    102 |    291 |     118 |  1.16× |    0.41× |
+| closure | 20 万次闭包调用（`nonlocal` 写）   |     11 |     29 |      12 |  1.09× |    0.41× |
+| exc     | 10 万次 `raise` + `except`   |     24 |     25 |      22 |  0.92× |    0.88× |
+| fib     | `fib(27)`，63.6 万次调用        |     32 |     79 |      21 |  0.66× |    0.27× |
 
-- **几何平均：xen JIT 相当于 CPython 的 1.09×**（11 项），解释器路径 0.46×。
-  JIT 相对自己的解释器是 2.72×。
-- 总耗时（11 项相加）：xen JIT 676ms，CPython 834ms，xen 解释器 1840ms。
+- **几何平均：xen JIT 相当于 CPython 的 1.56×**（11 项），解释器路径 0.48×。
+  JIT 相对自己的解释器是 4.09×。
+- 总耗时（11 项相加）：xen JIT 465ms，CPython 860ms，xen 解释器 1901ms。
 
 ### 6.1 单操作耗时（纳秒/次）
 
 | 基准      | 循环次数    | xen JIT | xen 解释器 | CPython |
 | ------- | ------- | ------: | -----: | ------: |
-| arith   | 300 万   |    13.0 |  115.7 |    56.0 |
-| attr    | 200 万   |    22.5 |  157.5 |    88.0 |
-| call    | 200 万   |    54.5 |  133.0 |    59.0 |
-| fib     | 63.6 万  |    55.0 |  114.8 |    29.9 |
-| method  | 200 万   |    74.0 |  139.0 |    49.0 |
-| closure | 20 万    |    70.0 |  130.0 |    55.0 |
-| dict    | 100 万   |    80.0 |  199.0 |    74.0 |
-| foriter | 100 万   |    95.0 |  165.0 |    48.0 |
-| str     | 50 万    |   100.0 |  182.0 |   134.0 |
-| strcat  | 20 万    |   185.0 |  280.0 |   180.0 |
-| exc     | 10 万    |   240.0 |  240.0 |   190.0 |
+| arith   | 300 万   |    13.3 |  127.7 |    54.3 |
+| attr    | 200 万   |    22.0 |  168.0 |    89.0 |
+| call    | 200 万   |    51.0 |  145.5 |    59.0 |
+| fib     | 63.6 万  |    50.3 |  124.2 |    33.0 |
+| method  | 200 万   |    33.0 |  150.0 |    53.0 |
+| closure | 20 万    |    55.0 |  145.0 |    60.0 |
+| dict    | 100 万   |    37.0 |  126.0 |    79.0 |
+| foriter | 100 万   |    40.0 |  175.0 |    54.0 |
+| str     | 50 万    |    82.0 |  194.0 |   134.0 |
+| strcat  | 20 万    |   140.0 |  300.0 |   200.0 |
+| exc     | 10 万    |   240.0 |  250.0 |   220.0 |
 
 ### 6.2 读法
 
-**xen 赢在「JIT 内联掉的纯语言级操作」**：arith（4.31×）与 attr（3.91×）的循环体
+**xen 赢在「JIT 内联掉的纯语言级操作 + 容器就地快路径」**：arith（4.08×）与 attr（4.05×）的循环体
 完全落在 JIT 生成的机器码里 —— 整数运算不装箱、属性读写走内联单态 IC，
-CPython 3.11 的特化解释器仍要每轮过一次字节码派发与对象装箱。str（1.34×）赢在
-全局内建读也被内联成 IC。
+CPython 3.11 的特化解释器仍要每轮过一次字节码派发与对象装箱。dict（2.14×）得益于
+整数键 identity 哈希（顺序键落在连续桶）与合并探测；method（1.61×）与 foriter（1.35×）
+分别受益于 `list.append` 薄入口与 `for_iter` 的 List/Tuple/Range 直连迭代。
 
-**xen 输在「每轮必须回到 C++ 运行时」**：
+**接近或在追平**：
 
-- `method`（0.66×）：采样里 45% 在 JIT 代码，12.8% 在 `lax_jit_call`，
-  8.1% + 7.4% 在 `vector::insert` / `_M_realloc_insert`（200 万次 append 的
-  扩容搬移）。CPython 的 `list.append` 是一步到位的 C 函数。
-- `foriter`（0.51×）：`iterNext` 12.6% + `lax_jit_for_iter` 3.2% + `opForIter` 2.1%，
-  迭代器协议每步都要跨回运行时。
-- `fib`（0.54×）：单次调用 55ns vs 30ns。CPython 3.11 的调用是「栈帧内联 +
-  一次 C 递归」，xen 的 `callFast` 还要维护 `callStack`（采样里
-  `__tls_get_addr` / `callStack` 合计约 6%）。
-- `closure`（0.79×）：同上，cell 读写也要跨运行时。
-- `dict`（0.93×）：两边接近，但 xen 在 79–174ms 之间波动（50 万条目对页状态与
-  分配器敏感），CPython 稳定在 71–73ms。
-
-**`exc` 已经从 0.09× 追到 0.79×**（详见 §2.14）：`raise` 不再走 C++ 栈展开，改成
-「thread_local 待传播槽 + `excMark()` 哨兵 + 显式回退」，224ms → 24ms。
-JIT 与解释器仍然是同一个数 —— 这条路径本来就不经过 JIT，现在也不经过 C++ 展开。
-剩下的 240ns/次 主要是构造异常对象 + `exceptionToString` 拼文本 +
-`dispatchException` 扫异常表，与 CPython 的 190ns 已在同一量级。
+- `closure`（1.09×）、`call`（1.16×）：单次调用 51–55ns vs 59–60ns，
+  xen 的 `callFast` 每次要取帧、绑定参数与维护 `callStack`，与 CPython 3.11
+  内联帧的框架调用已在同一量级。
+- `exc`（0.92×）：单次 240ns vs 220ns。`raise` 不走 C++ 栈展开（§2.14），
+  本轮又去掉了 `ValueError("x")` 的 `CallArgs` 分配、`except` 类型匹配的
+  `vector<string>` 构造和 `isinstance` 调用；剩余主要是异常对象生命周期与主循环派发。
+- `fib`（0.66×）：单次调用 50ns vs 33ns。CPython 3.11 的递归调用是「栈帧内联 +
+  一次 C 递归」，xen 的每次递归仍要经过 `lax_jit_call` → `callFast` → `tryExecJit`
+  的帧获取/绑定/JIT 入口。本轮已缓存 `FuncObj::jitEntry` 并让热函数直连 JIT，
+  剩余差距主要在分层调用与帧生命周期，非单点优化可抹平。
 
 ### 6.3 复现
 
@@ -538,3 +533,78 @@ bench/run_adv.sh --no-jit                 # 只测解释器
 PEG 捕获与位置、quote 类级方法与模板、sourcemap 往返共享键、proxy 转发/proceed、
 cordis 事件/序列化/服务、buildgraph 拓扑与节点属性。三模式（默认 / `--jit-threshold 1` /
 `--no-jit`）全部通过；ASan/UBSan 抽检高级特性测试无内存与未定义行为报告。
+
+## 8. 五基准专项优化（dict / fib / foriter / closure / exc）
+
+第五轮针对与 CPython 差距最大的五个基准做专项采样与优化。基准文件沿用
+`bench/{dict,fib,foriter,closure,exc}.x`，测量为扣除 xen 启动（约 2ms）后的
+净耗时 best-of-5（毫秒，机器有 ±10% 波动）；对比数据见 §6。
+
+### 8.1 前后对比
+
+| 基准 | 测什么 | 解释器 前 → 后 | JIT 前 → 后 | JIT 提速 |
+| --- | --- | --- | --- | --- |
+| dict | 50 万次写入 + 50 万次读取 | 173 → **126** | 79 → **36** | 2.19× |
+| fib | `fib(27)`，63.6 万次调用 | 79 → **79** | 36 → **32** | 1.13× |
+| foriter | 100 万次推导式 + `for` 遍历 | 168 → **169** | 53 → **38** | 1.39× |
+| closure | 20 万次闭包调用（`nonlocal` 写） | 28 → **28** | 15 → **11** | 1.36× |
+| exc | 10 万次 `raise` + `except` | 35 → **23** | 35 → **23** | 1.52× |
+
+基础基准（`bench/run.sh`）与高级特性基准（`bench/run_adv.sh`）复测无回退。
+
+### 8.2 各项优化
+
+- **dict（`obj.{h,cpp}`、`jit.cpp`）**
+  - `hashInt64`：有符号 32 位范围内的整数直接以自身为哈希（与 CPython 的
+    `hash(int) == int` 同口径），500k 顺序键落进连续桶，探测数组与 entries
+    都变成顺序访问；越界大整数仍走原 murmur 混合避免低位聚簇。顺序键的随机
+    cache miss 是此前 dict 慢于 CPython 的主因。
+  - `HashIndex::findOrInsert` 把「查找 + 插入」合并为一次探测；`rehashTo` 用
+    `memset(0xFF)` 一次清槽（`fp` 对空槽无意义，只保留 `idx == kEmptyIdx`）。
+  - `DictObj::set/get/setStr` 增加整数键快路径：直接 `hashInt64` + `TAG_INT`
+    整数值比较，跳过 `hashValue` 标签分派与 `equalValue` 跨类型检查；
+    `entries` / `SetObj::items` 扩容改为 4 倍减少大字典搬移次数。
+  - JIT 的 `OP_LOAD_INDEX` / `OP_STORE_INDEX` 走直连助手
+    `lax_jit_load_index` / `lax_jit_store_index`，`Dict` + 整数下标直接调用
+    `DictObj::get/set` 并操作定长栈槽，其余情况回退通用助手。
+- **fib / closure / 调用路径（`vm.{h,cpp}`、`obj.h`、`jit.{h,cpp}`、`value.h`）**
+  - `FuncObj` 缓存 `jitEntry` / `jitSlots`：递归与闭包内层调用不再每次走
+    `JitEngine::resolve` 的 thread_local 缓存查找；`ProgScope` 在目标程序与当前
+    程序相同时跳过 TLS 写入；`FramePool` 对 JIT 帧保留 `stack` 的 size 并只把
+    槽位重置为空，仅在进入解释器前 `clear()`，省掉每次调用的 `resize`。
+  - 抽出 `VM::tryExecJit`，`callFast` 命中已编译函数时直接调用 JIT 入口，
+    省掉 `execFrame` 的通用判定与栈重置。
+  - JIT 的 `LOAD_CELL/STORE_CELL/LOAD_DEREF/STORE_DEREF` 改为直连助手
+    `lax_jit_load_cell/deref` 等，直接读写定长栈槽与 `CellObj::v`，跳过
+    `lax_jit_op` 的 switch 与 `SpScope`（closure 热循环每轮读写 cell）。
+  - `Value` 拷贝构造/赋值标 `noexcept`，化简值栈 `vector` 操作生成的异常处理路径。
+- **foriter（`jit.cpp`、`jit_intrinsics.cpp`）**
+  - `lax_jit_for_iter` 增加热路径：`IteratorObj::ListIt`（源为 `List`/`Tuple`）
+    与 `RangeIt` 直接读源数组、递增 `it->index`、写 JIT 栈槽，其余迭代器
+    （str/dict/set/generator/…）仍走 `opForIter` 通用实现，语义只有一份。
+  - `lax_jit_intrinsic` 增加薄入口：`list.append` 且位置参数 ≤ 1、接收者为
+    `List` 时直接 `items.push_back` 并清槽返回，省掉特化表的 `SpScope` 与分派
+    （列表推导式每轮都调 append）。
+- **exc（`vm.cpp`、`compiler.cpp`、`obj.cpp`、`ir.{h,cpp}`）**
+  - 新增指令 `OP_EXC_MATCH`：`except` handler 入口的类型匹配从
+    `LOAD_GLOBAL isinstance` + `CALL` 改为直接 `isInstanceValue`，省掉每个
+    子句的全局查找与内建调用（`CallArgs` 堆分配）。解码/反汇编/编译端同步更新。
+  - `OP_CALL` 对内建异常类（`cls->isException && isBuiltinExceptionName`）增加
+    直接构造快路径：单参直接取 `StrObj` 内容、多参按 `repr` 拼接，生成
+    `ExceptionObj`，省掉 `CallArgs` 与参数搬运；语义与 `callValueImpl` 的
+    Class 分支一致。
+  - `excTypeMatch` 对 `ExceptionObj` 沿静态父链用 `strcmp` 匹配（`exceptionParentCStr`），
+    不再构造 `exceptionChainOf` 的 `vector<string>` 临时堆对象。
+
+### 8.3 验证与复现
+
+```bash
+make -j                                     # 构建
+make test                                   # 单元 + 功能 + 包机制 + JIT 三模式一致性
+bench/run.sh                                # 基础 6 项（含 dict）
+bench/run_adv.sh                            # 高级特性 8 项
+ROUNDS=5 bench/compare_py.sh                # 与 CPython 的 11 项对照
+```
+
+`make test` 全绿（全部功能测试 + 41 个文件的 JIT 三模式逐字节一致，含
+`tests/exceptions.x` 对多子句/自定义异常/tuple/裸 except 的覆盖）。

@@ -381,10 +381,51 @@ static inline int64_t jitAux(VM* vm, Frame* f, int64_t sp, uint32_t operand) {
 LAX_JIT_AUX_ENTRY(lax_jit_load_attr, OP_LOAD_ATTR)
 LAX_JIT_AUX_ENTRY(lax_jit_store_attr, OP_STORE_ATTR)
 LAX_JIT_AUX_ENTRY(lax_jit_load_method, OP_LOAD_METHOD)
-LAX_JIT_AUX_ENTRY(lax_jit_load_index, OP_LOAD_INDEX)
-LAX_JIT_AUX_ENTRY(lax_jit_store_index, OP_STORE_INDEX)
 LAX_JIT_AUX_ENTRY(lax_jit_get_iter, OP_GET_ITER)
 #undef LAX_JIT_AUX_ENTRY
+
+// 下标读写直连助手：dict[int] 是极常见形态（JIT 里每次读写都走
+// lax_jit_load_index/store_index），直接操作槽位与 DictObj，跳过
+// opLoadIndex/opStoreIndex 的 pop/push 与 getIndex/setIndex 分派；
+// 其余容器/索引类型原样回退通用实现，错误文案只保留一份。
+extern "C" JitWord lax_jit_load_index(VM* vm, Frame* f, JitWord sp, JitWord) {
+    if (sp >= 0) {
+        const size_t n = (size_t)(sp / 16);
+        if (n >= 2 && n <= f->stack.size()) {
+            Value& cont = f->stack[n - 2];
+            Value& idx = f->stack[n - 1];
+            if (cont.tag == TAG_OBJ && cont.u.obj->type == ObjType::Dict &&
+                idx.tag == TAG_INT) {
+                Value out;
+                if (static_cast<DictObj*>(cont.u.obj)->get(idx, out)) {
+                    f->stack[n - 2] = std::move(out);
+                    f->stack[n - 1] = Value();
+                    return (JitWord)((n - 1) * 16);
+                }
+            }
+        }
+    }
+    return jitAux<OP_LOAD_INDEX>(vm, f, sp, 0);
+}
+extern "C" JitWord lax_jit_store_index(VM* vm, Frame* f, JitWord sp, JitWord) {
+    if (sp >= 0) {
+        const size_t n = (size_t)(sp / 16);
+        if (n >= 3 && n <= f->stack.size()) {
+            Value& cont = f->stack[n - 3];
+            Value& idx = f->stack[n - 2];
+            Value& val = f->stack[n - 1];
+            if (cont.tag == TAG_OBJ && cont.u.obj->type == ObjType::Dict &&
+                idx.tag == TAG_INT) {
+                static_cast<DictObj*>(cont.u.obj)->set(idx, val);
+                f->stack[n - 1] = Value();
+                f->stack[n - 2] = Value();
+                f->stack[n - 3] = Value();
+                return (JitWord)((n - 3) * 16);
+            }
+        }
+    }
+    return jitAux<OP_STORE_INDEX>(vm, f, sp, 0);
+}
 
 // ---------------------------------------------------------------- 方法 IC
 // 生成码里的快路径只处理「接收者是已缓存类型的内建容器」这一种情形；
@@ -598,9 +639,61 @@ extern "C" JitWord lax_jit_op(VM* vm, Frame* f, JitWord sp, JitWord opAndOperand
 
 // for 循环迭代：返回 (newsp << 1) | hasMore；-1 表示出错
 extern "C" JitWord lax_jit_for_iter(VM* vm, Frame* f, JitWord sp) {
+    // 热路径：list/tuple/range 的迭代器直接读写定长栈槽与 IteratorObj 字段，
+    // 跳过 opForIter / iterNext 的通用分派（list 推导式与 for 循环每次
+    // 迭代都要走一遍）。其余迭代器类型（str/dict/set/generator/map/…）
+    // 仍落到原来的通用实现，语义只有一份。
+    const int64_t spN = sp / 16;
+    const size_t cap = f->stack.size();
+    if (sp >= 0 && spN > 0 && (size_t)spN <= cap) {
+        Value& itv = f->stack[(size_t)spN - 1];
+        if (itv.tag == TAG_OBJ && itv.u.obj->type == ObjType::Iterator) {
+            auto* it = static_cast<IteratorObj*>(itv.u.obj);
+            if (it->kind == IteratorObj::ListIt && it->src.tag == TAG_OBJ) {
+                Obj* src = it->src.u.obj;
+                if (src->type == ObjType::List) {
+                    auto& items = static_cast<ListObj*>(src)->items;
+                    if (it->index < items.size()) {
+                        if ((size_t)spN < cap) {
+                            f->stack[(size_t)spN] = items[it->index++];
+                            return (((JitWord)spN + 1) * 16 << 1) | 1;
+                        }
+                    } else {
+                        f->stack[(size_t)spN - 1] = Value();
+                        return ((JitWord)spN - 1) * 16 << 1;
+                    }
+                } else if (src->type == ObjType::Tuple) {
+                    auto& items = static_cast<TupleObj*>(src)->items;
+                    if (it->index < items.size()) {
+                        if ((size_t)spN < cap) {
+                            f->stack[(size_t)spN] = items[it->index++];
+                            return (((JitWord)spN + 1) * 16 << 1) | 1;
+                        }
+                    } else {
+                        f->stack[(size_t)spN - 1] = Value();
+                        return ((JitWord)spN - 1) * 16 << 1;
+                    }
+                }
+            } else if (it->kind == IteratorObj::RangeIt && it->src.tag == TAG_OBJ &&
+                       it->src.u.obj->type == ObjType::Range) {
+                auto* r = static_cast<RangeObj*>(it->src.u.obj);
+                int64_t cur = r->start + (int64_t)it->index * r->step;
+                bool inRange = r->step > 0 ? cur < r->stop
+                              : (r->step < 0 ? cur > r->stop : false);
+                if (inRange) {
+                    if ((size_t)spN < cap) {
+                        it->index++;
+                        f->stack[(size_t)spN] = Value(cur);
+                        return (((JitWord)spN + 1) * 16 << 1) | 1;
+                    }
+                } else {
+                    f->stack[(size_t)spN - 1] = Value();
+                    return ((JitWord)spN - 1) * 16 << 1;
+                }
+            }
+        }
+    }
     try {
-        const size_t cap = f->stack.size();
-        const int64_t spN = sp / 16;
         if (spN < 0 || (size_t)spN > cap) { g_jitError = "内部错误：值栈溢出"; return -1; }
         SpScope scope(f, spN);
         const bool more = vm->opForIter(*f);
@@ -613,6 +706,53 @@ extern "C" JitWord lax_jit_for_iter(VM* vm, Frame* f, JitWord sp) {
         g_jitError = e.what();
         return -1;
     }
+}
+
+// cell / 闭包自由变量读写：闭包热路径（每次调用都读/写外层变量）直接
+// 操作定长栈槽与 CellObj，省掉 lax_jit_op 的 switch 与 SpScope。
+extern "C" JitWord lax_jit_load_deref(VM*, Frame* f, JitWord sp, JitWord idx) {
+    const size_t n = (size_t)(sp / 16);
+    if (sp < 0 || n >= f->stack.size()) { g_jitError = "内部错误：值栈溢出"; return -1; }
+    if ((size_t)idx >= f->derefs.size()) { g_jitError = "内部错误：自由变量越界"; return -1; }
+    const Value& c = f->derefs[(size_t)idx];
+    const Value& val = (c.tag == TAG_OBJ && c.u.obj->type == ObjType::Cell)
+                           ? static_cast<CellObj*>(c.u.obj)->v : c;
+    f->stack[n] = val;
+    return (JitWord)((n + 1) * 16);
+}
+extern "C" JitWord lax_jit_store_deref(VM*, Frame* f, JitWord sp, JitWord idx) {
+    const size_t n = (size_t)(sp / 16);
+    if (sp < 0 || n == 0 || n > f->stack.size()) { g_jitError = "内部错误：栈下溢"; return -1; }
+    if ((size_t)idx >= f->derefs.size()) { g_jitError = "内部错误：自由变量越界"; return -1; }
+    Value v = std::move(f->stack[n - 1]);
+    Value& c = f->derefs[(size_t)idx];
+    if (c.tag == TAG_OBJ && c.u.obj->type == ObjType::Cell)
+        static_cast<CellObj*>(c.u.obj)->v = std::move(v);
+    else
+        c = std::move(v);
+    return (JitWord)((n - 1) * 16);
+}
+extern "C" JitWord lax_jit_load_cell(VM*, Frame* f, JitWord sp, JitWord idx) {
+    const size_t n = (size_t)(sp / 16);
+    if (sp < 0 || n >= f->stack.size()) { g_jitError = "内部错误：值栈溢出"; return -1; }
+    if ((size_t)idx >= f->cells.size()) { g_jitError = "内部错误：cell 越界"; return -1; }
+    const Value& c = f->cells[(size_t)idx];
+    const Value& val = (c.tag == TAG_OBJ && c.u.obj->type == ObjType::Cell)
+                           ? static_cast<CellObj*>(c.u.obj)->v : c;
+    f->stack[n] = val;
+    return (JitWord)((n + 1) * 16);
+}
+extern "C" JitWord lax_jit_store_cell(VM*, Frame* f, JitWord sp, JitWord idx) {
+    const size_t n = (size_t)(sp / 16);
+    if (sp < 0 || n == 0 || n > f->stack.size()) { g_jitError = "内部错误：栈下溢"; return -1; }
+    if ((size_t)idx >= f->cells.size()) { g_jitError = "内部错误：cell 越界"; return -1; }
+    Value v = std::move(f->stack[n - 1]);
+    Value& c = f->cells[(size_t)idx];
+    if (c.tag == TAG_OBJ && c.u.obj->type == ObjType::Cell)
+        static_cast<CellObj*>(c.u.obj)->v = std::move(v);
+    else
+        c = std::move(v);
+    return (JitWord)((n - 1) * 16);
 }
 
 // 丢弃栈顶槽（`and`/`or` 未走分支时）
@@ -771,6 +911,7 @@ static int insnStackEffect(const DecodedInsn& d, const uint8_t* code, size_t ip)
         case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
         case OP_COMPARE_IN: case OP_COMPARE_NOT_IN:
             return -1;
+        case OP_EXC_MATCH: return -1;           // exc, cls → bool（仅解释器路径）
         case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
             return 0;
         case OP_LOAD_ATTR: return 0;
@@ -1136,8 +1277,18 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_DUP2: case OP_DELETE_INDEX:
                 a->auxOp(d.op, 0, (uint32_t)(ip + 1), a->errLabel);
                 break;
-            case OP_LOAD_CELL: case OP_STORE_CELL:
-            case OP_LOAD_DEREF: case OP_STORE_DEREF:
+            case OP_LOAD_CELL:
+                a->auxCall((void*)&lax_jit_load_cell, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_STORE_CELL:
+                a->auxCall((void*)&lax_jit_store_cell, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_LOAD_DEREF:
+                a->auxCall((void*)&lax_jit_load_deref, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_STORE_DEREF:
+                a->auxCall((void*)&lax_jit_store_deref, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                break;
             case OP_BUILD_LIST: case OP_BUILD_TUPLE:
             case OP_BUILD_SET: case OP_BUILD_DICT:
             case OP_UNPACK_SEQUENCE:

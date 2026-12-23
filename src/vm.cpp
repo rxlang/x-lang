@@ -13,9 +13,12 @@ namespace lax {
 struct ProgScope {
     const IRProgram*& ref;
     const IRProgram* saved;
+    bool changed;
     explicit ProgScope(const IRProgram*& r, const IRProgram* target)
-        : ref(r), saved(r) { if (target) ref = target; }
-    ~ProgScope() { ref = saved; }
+        : ref(r), saved(r), changed(target && r != target) {
+        if (changed) ref = target;
+    }
+    ~ProgScope() { if (changed) ref = saved; }
     ProgScope(const ProgScope&) = delete;
     ProgScope& operator=(const ProgScope&) = delete;
 };
@@ -59,7 +62,11 @@ struct FramePool {
         f->locals.clear();      // clear 不动 capacity —— 这正是复用的意义
         f->cells.clear();
         f->derefs.clear();
-        f->stack.clear();
+        // 值栈保留 size 并把槽重置为空：JIT 帧把 stack 当定长槽区用，
+        // 每次调用 resize(need) 会逐个默认构造成员（采样里 fib/closure
+        // 的 _M_default_append 占 6~10%）。保留 size 后 execFrame 直接跳过
+        // resize；解释器入口会再 clear() 成语义要求的空栈（见 execFrame）。
+        for (auto& v : f->stack) v = Value();
         f->ip = 0;
         f->insnIp = 0;
         f->tryStack.clear();
@@ -893,6 +900,35 @@ Value VM::execute(Frame& frame) {
                         push(result);
                         break;
                     }
+                    // 内建异常类的直接构造快路径：`raise ValueError("x")` 这类
+                    // 每次走通用路径都要构造 CallArgs（一次 vector 堆分配 + 参数
+                    // 搬运）。直接在栈上取参数生成 ExceptionObj，语义与
+                    // callValueImpl 的 Class 分支一致（单参 strValue，多参 repr 拼接）。
+                    if (op == OP_CALL && nkw == 0 && callable.isObj() &&
+                        callable.u.obj->type == ObjType::Class) {
+                        auto* cls = callable.as<ClassObj>();
+                        if (cls->isException && isBuiltinExceptionName(cls->name)) {
+                            std::string m;
+                            if (npos == 1) {
+                                const Value& a0 = stack[posBase];
+                                if (a0.isObj() && a0.u.obj->type == ObjType::Str)
+                                    m = a0.as<StrObj>()->s;
+                                else
+                                    m = strValue(a0);
+                            } else if (npos > 1) {
+                                m = "(";
+                                for (uint16_t i = 0; i < npos; i++) {
+                                    if (i) m += ", ";
+                                    m += reprValue(stack[posBase + i]);
+                                }
+                                m += ")";
+                            }
+                            Value exc(new ExceptionObj(cls->name, std::move(m)));
+                            stack.resize(funcIdx);
+                            push(exc);
+                            break;
+                        }
+                    }
                     CallArgs args;
                     // 实参个数已知：一次 reserve 掉，避免 vector 反复扩容。
                     // 方法调用还要在头部插 self，预留 +1 —— 否则下面的
@@ -1432,6 +1468,14 @@ Value VM::execute(Frame& frame) {
                     if (!frame.tryStack.empty()) frame.tryStack.pop_back();
                     break;
                 }
+                case OP_EXC_MATCH: {
+                    // except 子句类型检查专用：等价于 isinstance(exc, cls)，
+                    // 但省掉全局名字查找与一次内建调用（CallArgs 堆分配）。
+                    Value clsV = pop();
+                    Value exc = pop();
+                    push(Value(isInstanceValue(*this, exc, clsV)));
+                    break;
+                }
                 case OP_RAISE: {
                     // 不再 throw：先在本帧的异常表里找 handler（绝大多数
                     // try/except 都在同一帧内），命中就就地跳转；接不住才
@@ -1870,48 +1914,76 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
 // 帧参数已绑定：JIT（命中已编译版本时）或解释执行。
 // 从 callFunction 里拆出来，供 callFast 复用 —— 两条调用路径共用同一段
 // JIT 分派 / 调用栈维护逻辑，避免"快路径忘了 push 回溯帧"这类漂移。
-Value VM::execFrame(FuncObj* fn, Frame& frame) {
+// 进入解释器主循环前把值栈恢复成「空 vector」语义：FramePool 为 JIT
+// 复用保留了 stack 的 size，解释器栈操作是按 vector size 工作的。
+static inline void resetStackForInterpreter(Frame& frame) {
+    if (frame.stack.empty()) return;
+    for (auto& v : frame.stack) v = Value();
+    frame.stack.clear();
+}
+
+bool VM::tryExecJit(FuncObj* fn, Frame& frame, Value& out) {
     const IRFunc& irf = *frame.fn;
-    if (jit && jit->enabled && !inGoroutine && !(irf.flags & FF_GENERATOR) &&
-        irf.excTable.empty()) {
-        // 不再先问 isDisabled（那把锁在每次调用上都要抢一次，采样里
-        // 2% + 3% 的 mutex 开销）；resolve 的 thread_local 缓存里已经有
-        // 「已判定不可 JIT」的负结果，热路径全程无锁。
-        size_t need = 0;
+    if (!jit || !jit->enabled || inGoroutine || (irf.flags & FF_GENERATOR) ||
+        !irf.excTable.empty())
+        return false;
+    // 不再先问 isDisabled（那把锁在每次调用上都要抢一次，采样里
+    // 2% + 3% 的 mutex 开销）；resolve 的 thread_local 缓存里已经有
+    // 「已判定不可 JIT」的负结果，热路径全程无锁。
+    // 已编译结果缓存在 FuncObj 上：递归/闭包每调用一次都少走一次 TLS
+    // 缓存查找与常量池切换。
+    JitFn jf = (JitFn)fn->jitEntry;
+    size_t need = fn->jitSlots;
+    if (!jf) {
         // 跨程序调用（exec/包模块）：JIT 编译期把常量**内联**进机器码，
         // 必须用当前 prog（即 fn->ownerProg，由 ProgScope 切好）的常量池。
         const std::vector<IRConst>* savedConsts = jit->consts;
         jit->consts = &prog->consts;
-        JitFn jf = jit->resolve(&irf, &need);
+        jf = jit->resolve(&irf, &need);
         jit->consts = savedConsts;
         if (jf) {
-            // JIT 直接使用 Frame::stack 作为值栈：必须先分配好槽位，
-            // 否则 stack.data() 为空（vector 未分配）→ 段错误。
             if (need == 0) need = jit->stackSlots(&irf);
-            if (need > frame.stack.size()) frame.stack.resize(need);
-            Value jret;
-            // JIT 路径不经过 execute()，必须在这里自行维护调用栈。
-            // 注意：push 必须在 jf() 之前 —— 函数内部抛错时，backtrace()
-            // 要能看到"当前帧"这一层，否则回溯会比解释器少一行。
-            callStack.push_back(&frame);
-            int r = jf(this, &frame, &jret);
-            if (r != 0 && lastBacktrace.empty()) lastBacktrace = backtrace();
-            callStack.pop_back();
-            if (r == 0) return jret;
-            // 助手捕获到的 x-lang 异常：JIT 帧已退出（无 unwind table，不能
-            // 在生成码里展开）。这里同样不 throw —— 写进待传播槽 + 返回
-            // excMark()，让上一层的 execute / callValueImpl / callValue 接着
-            // 找 handler（callValue 会把它转回 C++ 异常）。
-            if (jitHasRaised()) {
-                Value ex;
-                jitTakeRaised(&ex);
-                setPendingExc(std::move(ex));
-                return excMark();
-            }
-            if (r == 1) throw RuntimeError(jitLastError());
-            // r == 2 → 回退解释执行
+            fn->jitEntry = (void*)jf;
+            fn->jitSlots = need;
         }
     }
+    if (!jf) return false;
+    // JIT 直接使用 Frame::stack 作为值栈：必须先分配好槽位，
+    // 否则 stack.data() 为空（vector 未分配）→ 段错误。
+    // 复用帧保留了 size（槽都为 Value()），命中时这里零开销。
+    if (need > frame.stack.size()) frame.stack.resize(need);
+    Value jret;
+    // JIT 路径不经过 execute()，必须在这里自行维护调用栈。
+    // 注意：push 必须在 jf() 之前 —— 函数内部抛错时，backtrace()
+    // 要能看到"当前帧"这一层，否则回溯会比解释器少一行。
+    callStack.push_back(&frame);
+    int r = jf(this, &frame, &jret);
+    if (r != 0 && lastBacktrace.empty()) lastBacktrace = backtrace();
+    callStack.pop_back();
+    if (r == 0) {
+        out = std::move(jret);
+        return true;
+    }
+    // 助手捕获到的 x-lang 异常：JIT 帧已退出（无 unwind table，不能
+    // 在生成码里展开）。这里同样不 throw —— 写进待传播槽 + 返回
+    // excMark()，让上一层的 execute / callValueImpl / callValue 接着
+    // 找 handler（callValue 会把它转回 C++ 异常）。
+    if (jitHasRaised()) {
+        Value ex;
+        jitTakeRaised(&ex);
+        setPendingExc(std::move(ex));
+        out = excMark();
+        return true;
+    }
+    if (r == 1) throw RuntimeError(jitLastError());
+    // r == 2 → 回退解释执行
+    return false;
+}
+
+Value VM::execFrame(FuncObj* fn, Frame& frame) {
+    Value jret;
+    if (tryExecJit(fn, frame, jret)) return jret;
+    resetStackForInterpreter(frame);
     return execute(frame);
 }
 
@@ -1959,6 +2031,12 @@ Value VM::callFast(FuncObj* fn, const Value* argv, size_t npos) {
         syncCellParams(frame.locals, frame.cells, irf);
     }
     if (!fn->cells.empty()) frame.derefs = fn->cells;   // 闭包自由变量
+    // 已编译过的热函数（递归 / 闭包内层调用每轮都走这里）：直接跑 JIT，
+    // 省掉 execFrame 的通用判定与 resetStackForInterpreter。
+    if (fn->jitEntry) {
+        Value jret;
+        if (tryExecJit(fn, frame, jret)) return jret;
+    }
     return execFrame(fn, frame);
 }
 

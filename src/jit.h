@@ -126,6 +126,11 @@ JitWord lax_jit_store_attr_ic(VM* vm, Frame* frame, JitWord spBytes, JitWord icP
 JitWord lax_jit_load_global_ic(VM* vm, Frame* frame, JitWord spBytes, JitWord icPtr);
 // for 循环迭代：返回 (newsp << 1) | hasMore；出错返回 -1。
 JitWord lax_jit_for_iter(VM* vm, Frame* frame, JitWord spBytes);
+// cell / 闭包自由变量读写：直连助手，避免走 lax_jit_op 的 switch 分派。
+JitWord lax_jit_load_cell(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
+JitWord lax_jit_store_cell(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
+JitWord lax_jit_load_deref(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
+JitWord lax_jit_store_deref(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
 // 丢弃一个栈槽（释放引用并清空），用于 `and`/`or` 未命中分支
 void lax_jit_drop(Value* v);
 // 最近一次 JIT 错误信息

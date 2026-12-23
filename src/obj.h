@@ -172,6 +172,36 @@ struct HashIndex {
             if (s.idx == kTombIdx && tombPos == kEmpty) tombPos = i;
         }
     }
+    // 查找或插入（一次探测）：命中返回已有条目下标；未命中则把 idx 写入
+    // 空槽/首个墓碑并返回 kEmpty。避免「先 find 再 insert」对同一探测
+    // 序列走两遍（500k 顺序键 dict 插入的主要开销之一）。
+    template <class Eq>
+    size_t findOrInsert(uint64_t h, size_t idx, Eq eq) {
+        if (slots.empty()) rehashTo(16);
+        const uint32_t fp = fpOf(h);
+        const size_t mask = slots.size() - 1;
+        size_t tombPos = kEmpty;
+        for (size_t i = (size_t)fp & mask;; i = (i + 1) & mask) {
+            Slot& s = slots[i];
+            if (s.idx == kEmptyIdx) {
+                const size_t extra = (tombPos == kEmpty) ? 1 : 0;
+                if ((used + tombs + extra) * 4 >= slots.size() * 3) {
+                    grow(tombs > used);
+                    // 重新探测插入（容量已保证；现有键已在上面排除了）
+                    insert(h, idx);
+                    return kEmpty;
+                }
+                Slot& dst = (tombPos != kEmpty) ? slots[tombPos] : s;
+                dst.fp = fp;
+                dst.idx = (uint32_t)idx;
+                if (tombPos != kEmpty) tombs--;
+                used++;
+                return kEmpty;
+            }
+            if (s.idx != kTombIdx && s.fp == fp && eq(s.idx)) return s.idx;
+            if (s.idx == kTombIdx && tombPos == kEmpty) tombPos = i;
+        }
+    }
     // 删除指定条目（按 hash + 条目下标精确定位）
     void erase(uint64_t h, size_t idx) {
         if (slots.empty()) return;
@@ -207,7 +237,10 @@ private:
     void rehashTo(size_t want) {
         std::vector<Slot> old;
         old.swap(slots);
-        slots.assign(want, Slot{0, kEmptyIdx});
+        slots.resize(want);
+        // idx 全部写成 kEmptyIdx：uint32 全 1 即 0xFFFFFFFF，fp 初值无意义
+        // （所有查询先判断 idx），一次 memset 比逐槽赋 Slot 常量快得多。
+        std::memset(slots.data(), 0xFF, want * sizeof(Slot));
         used = 0;
         tombs = 0;
         const size_t mask = slots.size() - 1;
@@ -392,6 +425,11 @@ struct FuncObj : Obj {
     std::vector<std::string> typeParams;
     // 原生函数附带的不透明状态（解析器组合子、动态代理处理器等扩展用）
     std::shared_ptr<void> data;
+    // JIT 编译结果缓存（vm.cpp 的 execFrame 首次 resolve 成功后写入）：
+    // 递归/闭包热路径每调用一次都要走 resolve，缓存后省掉一次 TLS/哈希查找。
+    // 仅缓存正面结果（已编译的代码指针），JIT 关闭/不可编译时不会用到。
+    void* jitEntry = nullptr;
+    size_t jitSlots = 0;
     bool isNative() const { return !native; }
     FuncObj() : Obj(ObjType::Func) {}
 };
