@@ -79,15 +79,16 @@ except ValueError as e:      # 命中
 
 | 函数 | 说明 |
 |------|------|
-| `type(x) -> type` | 返回类型对象 |
+| `type(x) -> type` | 1 参：返回类型对象 |
+| `type(name, bases, dict) -> type` | 3 参：动态建类（`name` 字符串、`bases` 类元组/列表、`dict` 命名空间字典；等价 `class` 语句） |
 | `len(x) -> int` | 字符串/列表/元组/字典/集合/模块的元素数；实例调用 `__len__` |
-| `isinstance(obj, T) -> bool` | 类型/子类判断 |
-| `issubclass(C, B) -> bool` | 类继承判断 |
+| `isinstance(obj, T) -> bool` | 类型/子类判断（`T` 可为类或类元组） |
+| `issubclass(C, B) -> bool` | 类继承判断；`B` 可为类或类元组，`object` 为根类；参数不是类时抛 `TypeError` |
 | `hasattr(obj, name) -> bool` | 属性是否存在 |
 | `getattr(obj, name[, default]) -> value` | 读取属性 |
 | `setattr(obj, name, value) -> None` | 设置属性 |
 | `delattr(obj, name) -> None` | 删除属性（等价 `del obj.name`，属性不存在抛 `AttributeError`） |
-| `dir([obj]) -> list` | 可用名字/属性列表 |
+| `dir([obj]) -> list` | 可用名字/属性列表；对模块包含常量、函数、类、interface、concept 与类型别名 |
 | `callable(x) -> bool` | 是否可调用 |
 | `hash(x) -> int` | 哈希值 |
 | `repr(x) -> str` | 可读表示 |
@@ -100,7 +101,28 @@ type(1) == int                  # True
 isinstance("a", str)            # True
 len({"a": 1, "b": 2})           # 2
 getattr(obj, "x", 0)            # 不存在时返回 0
+issubclass(True, int)           # False（布尔与整数严格区分）
+issubclass(3, int)              # TypeError: issubclass() 的第一个参数必须是类
 ```
+
+动态建类：
+
+```python
+def greet(self):
+    return "hi " + self.name
+
+C = type("C", (object,), {"greet": greet, "kind": "demo"})
+c = C()
+c.name = "bob"
+c.greet()                       # "hi bob"
+c.kind                          # "demo"
+D = type("D", (C,), {})
+issubclass(D, C)                # True
+```
+
+参数校验（均抛 `TypeError`）：类名不是字符串、`bases` 不是类元组/列表、基类元素不是类（或 `object`）、
+`dict` 不是字典、参数个数不是 1 或 3。`namespace` 中的函数值成为方法，其余成为类属性；
+继承关系与 `__match_args__` 推导与 `class` 语句一致。
 
 ## 4. 数学与聚合
 
@@ -172,7 +194,7 @@ eval(code)          # 3
 exec(compile("x = 5", "<str>", "exec"))
 ```
 
-`ast` 与 `tokenize` 模块提供更细的解析接口，见 [标准库](STDLIB.md)。
+`ast` 与 `tokenize` 模块提供更细的解析接口，见 [标准库 · ast](STDLIB.md#34-ast--语法树接口与可插拔-grammar) 与 [标准库 · tokenize](STDLIB.md#35-tokenize--词法切分)。`ast.parse` 支持 `grammar=` 可插拔语法（已注册语法名、解析函数或带 `parse()` 的规则对象），`ast.register_grammar` / `ast.grammars()` 管理注册表。
 
 ## 9. 并发与运行时
 

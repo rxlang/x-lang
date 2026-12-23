@@ -115,6 +115,28 @@ obj = Object { name: "test", nested: [1, 2] }
 
 **切片**：`a[lower:upper:step]`，各部分可省略；`a[::-1]` 反转，`a[1:]` 取尾部。
 
+**可选链**：`?.` 用于属性/方法，`?[`（或 `?.[`）用于下标，`?(` 用于调用；接收者为 `None`（或链路已短路）时整条链求值为 `None`，后续后缀不再求值：
+
+```python
+cfg?.server?.port              # None 或缺失时得到 None，不抛异常
+d?["a"]?["b"]
+handler?(1, 2)                 # handler 为 None 时返回 None
+```
+
+**空值合并**：`a ?? b` 仅在 `a` 为 `None` 时求值并返回 `b`（`0`、`False`、`""`、空容器都不触发）；可链式书写（`a ?? b ?? c` 取首个非 `None`），右操作数短路（左侧非 `None` 时不求值），优先级低于 `or`、高于 `as` 与条件表达式。
+
+```python
+port = cfg ?? 8080             # cfg 为 None 才用默认值
+name = a ?? b ?? "anonymous"
+```
+
+**字典展开**：字面量 `{**d1, "k": v, **d2}` 按书写顺序合并字典，后面的同名键覆盖前面的；来源字典不被修改。
+
+```python
+base = {"host": "localhost", "port": 80}
+cfg = {**base, "port": 8080}   # {"host": "localhost", "port": 8080}
+```
+
 ## 4. 语句
 
 ### 4.1 赋值
@@ -178,6 +200,8 @@ match value:
         print(a, b)
     case {"key": k}:
         print(k)
+    case {"a": v, **rest}:
+        print(v, rest)        # rest 为除 "a" 外的剩余键（新字典）
     case Point(x=0, y=y):
         print(y)
     case [1, 2] | [3, 4]:
@@ -421,6 +445,27 @@ class PBox:
         pass        # id、name 自动赋值为 self.id、self.name
 ```
 
+### 6.6 动态建类（type 三参）
+
+`type(name, bases, namespace)` 在运行时创建新类，等价于 `class` 语句：
+
+```python
+def greet(self):
+    return "hi " + self.name
+
+C = type("C", (object,), {"greet": greet, "kind": "demo"})
+c = C()
+c.name = "bob"
+c.greet()            # "hi bob"
+isinstance(c, C)     # True
+D = type("D", (C,), {})
+issubclass(D, C)     # True
+```
+
+- `name` 须为字符串，`bases` 为基类元组或列表（元素须为类或 `object`），`namespace` 为字典（函数值成为方法，其余成为类属性）；参数不合法抛 `TypeError`；
+- 与 `class` 语句一致，从 `__init__` 形参推导 `__match_args__` 供类模式位置参数使用；
+- `type(x)` 单参形式仍返回对象类型；`issubclass` 参数不是类时抛 `TypeError`（`issubclass(C, (A, B))` 支持类元组）。
+
 ## 7. 类型系统
 
 ```python
@@ -436,7 +481,7 @@ b = obj instanceof MyClass       # 类型判断
 u = typeof 42                    # 类型查询 → "int"
 n = value!                       # 非空断言
 
-type MyInt = int                 # 类型别名（编译期展开，不产生运行时名字）
+type MyInt = int                 # 类型别名（编译期展开 + 运行时绑定，可当类型对象使用）
 constexpr LIMIT = 10 * 10        # 编译期常量
 
 concept Numeric:
@@ -448,17 +493,20 @@ def f<T: Numeric>(x: T) -> T:
 
 类型注解、泛型参数、接口列表作为元数据保留，可用于反射。`concept` 同时在运行时创建概念类型对象，`isinstance(x, C)` 会按概念声明的方法集做结构化检查。带约束的泛型函数 `def f<T: C>(x: T)` 在调用时校验实参：内置标量/容器类型宽松通过，自定义类型须具备概念要求的方法，否则抛 `TypeError`。`as`、`satisfies`、`instanceof`、`typeof`、`!` 在运行时求值。
 
+类型别名在模块中同样有运行时绑定：`MyInt(5)`、`isinstance(x, MyInt)` 可用，`import`/`dir`/`getattr` 可见；模块运行时命名空间中的 `concept` 同样可经 `dir(mod)`/`getattr(mod, "ConceptName")` 枚举。
+
 x-lang 是动态语言，类型系统的定位是**运行时约束检查**而非静态类型推导。
 
 ## 8. 模块与导入
 
 ```python
 import os
+import os.path as osp
 import math as m
 from sys import argv
 from os import getcwd, listdir
 
-print(os.getcwd(), argv, m.sqrt(4))
+print(os.getcwd(), osp.join("a", "b"), argv, m.sqrt(4))
 ```
 
 - 内置模块（40 个模块名）：`sys`、`os`（含 `os.path`）、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`、`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`、`incremental`、`sourcemap`
@@ -484,6 +532,12 @@ import .sibling as s         # 相对 import 形式
 ```
 
 **导出面 `__all__`**：模块定义 `__all__ = ["name", ...]` 时，`from m import *` 与包导出扫描以 `__all__` 为准；未定义时导出所有不以 `_` 开头的顶层绑定。
+
+**目录包与命名空间包**：目录下存在 `__init__.x` 时为常规包（`import pkg` 执行 `__init__.x`，`pkg.a` 对应 `pkg/a.x` 或 `pkg/a/__init__.x`）；目录存在但无 `__init__.x` 时为命名空间包（`import ns.n1` 直接挂接子模块）。点路径 `import pkg.a` 会把顶层包名 `pkg` 绑进当前作用域，并通过属性访问子模块；`from pkg.sub import deep` 直接绑定子模块。
+
+**循环导入**：模块首次导入时先登记占位模块再执行模块体，双方可在函数体内互相访问对方已完成的绑定。
+
+**模块自省**：`dir(mod)` / `getattr(mod, name)` 可枚举和读取模块中的常量、函数、类、interface、concept 与类型别名。
 
 ### 8.1 包与 import 2：导出面与冲突检查
 
@@ -652,6 +706,8 @@ Exception ├ ArithmeticError ── ZeroDivisionError / OverflowError
 回溯 (最近调用在上):
   File "app.x", line 10, in <module>
 ```
+
+运行时错误会按位置表定位到具体列与表达式范围，并打印源码行与 `^~~~` 插入符（单字符错误仅显示 `^`），与 `xen ast --disasm` 的 `; L行:列-行:列` 源码范围、sourcemap 位置表同一口径。
 
 纯运行时错误（不属于任何 x-lang 异常的场景，例如内部错误）打印 `运行时错误: ...`。
 

@@ -41,6 +41,7 @@ JIT 产生错误结果比不 JIT 更糟。实测发现并修复三个严重 bug�
 | None 常量用 `pushConstInt(0)` | `return None` 在 JIT 下变成整数 0，`is None` 为 False | 新增 `Assembler::pushConstNone()`，四平台生成 tag=NONE 的 Value |
 | MOD/DIV/FLOORDIV/位运算走内联快路径 | `29 % 7` 返回 29（左操作数），因 `binaryIntOp` 只实现 ADD/SUB/MUL | `binaryDispatch` 对非 `inlineArith` 运算强制走 helper |
 | 一元负号/取反读错 tag 偏移 | `-x` 报"不支持一元 -"，因从 `sp-8`(payload) 读 tag 而非 `sp-16` | 修正 tag 偏移与 helper 参数指针 |
+| 属性 IC 读快路径先释放旧值再 incref 新值 | 链式临时实例 `g.get("x").outputs[0]`、`Builder().map_node(...)` 偶发 SIGSEGV（旧对象释放后新字段值悬垂） | `loadAttrIC` 重排为「拷新值 → incref 新值 → release 旧对象」；`g_sharedRefs` 非零时快路径退慢路径，并加入 `buildgraph.x` 热循环回归 |
 
 其他：热点阈值 20 → 8（真实程序更快受益）；引擎加锁；降低阈值后纯算术热点实测约 20% 加速。
 
@@ -60,6 +61,7 @@ JIT 产生错误结果比不 JIT 更糟。实测发现并修复三个严重 bug�
 | `tests/unit_tests.cpp` | 无外部依赖的单元测试 |
 | `tests/regression.x` | 覆盖并发/类型/JIT 修复的回归脚本 |
 | `tests/fixes.x` | 历轮修复（属性 IC、字典索引、全局表、推导式作用域…）的回归 |
+| 愿望清单测试集 | `closure_layer.x`（收口层）、`syntax_wishes.x`（语法层）、`pkgmodel/main.x`（包模型）、`peg_parser.x`、`quote_codegen.x`、`dynamic_proxy.x`、`spi_loader.x`、`cordis.x`、`buildgraph.x`、`sourcemap.x`，均在功能与 JIT 一致性两侧回归 |
 
 JIT 一致性测试会对同一脚本在**强制 JIT（`--jit-threshold 1`）/ 默认 / 禁用**
 三种模式下运行并逐字节比对输出，防止语义漂移。

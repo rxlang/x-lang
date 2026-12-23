@@ -36,7 +36,7 @@
 | [包机制](api/PACKAGES.md) | 清单、导出面与 import 2、`.xe` 容器、安装与解析顺序 |
 | [语言参考](api/LANGUAGE.md) | 语法、数据类型、表达式、语句、类型系统、并发 |
 | [内置函数](api/BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
-| [标准库](api/STDLIB.md) | 30 个内置模块：`sys` `os` `math` `json` `time` `random` `re` `hashlib` `base64` `uuid` `pathlib` `collections` `sql` `registry` … |
+| [标准库](api/STDLIB.md) | 40 个内置模块名：基础 `sys` `os` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize`，满血库 `hashlib` `base64` `uuid` `pathlib` `collections` `sql` `registry` …，能力层 `peg` `quote` `cordis` `util` `proxy` `buildgraph`/`incremental` `sourcemap` |
 | [内建类型方法](api/TYPES.md) | str / list / dict / set / int / float / file / chan / regex 等方法 |
 | [扩展 ABI](api/EXTENSION.md) | C 接口、`lax_extension_register`、编译与打包 |
 
@@ -52,7 +52,7 @@
 | [VM 实现](Achieve/VM.md) | 执行帧、主循环、调用链、异常传播与回溯、生成器 |
 | [JIT 实现](Achieve/JIT.md) | 热点探测、指令子集、IC、慢速路径助手、异常通道 |
 | [对象模型实现](Achieve/OBJECTS.md) | 值表示与哨兵、引用计数、隐藏类、字典/全局表布局 |
-| [标准库实现](Achieve/STDLIB.md) | 单文件库选型、模块接入、23 模块实现要点 |
+| [标准库实现](Achieve/STDLIB.md) | 单文件库选型、模块接入、满血模块与能力层实现要点 |
 | [SQL 与注册表实现](Achieve/SQL_REGISTRY.md) | SQLite 接入、句柄与实例、注册表键值模型、WAL、项目注册表播种 |
 | [并发实现](Achieve/CONCURRENCY.md) | `go`、`chan`、`select`、`await`、`defer` 的运行时支撑 |
 | [打包与扩展实现](Achieve/PACKAGING.md) | IR 序列化、`xen build` 自拼接、`.so` 加载与内嵌、`.xe` 容器、清单与锁、`_x_/` 缓存 |

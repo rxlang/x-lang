@@ -17,6 +17,7 @@
 - **4.6 sourcemap 生成**：新增内置模块 `sourcemap`：`SourceMap`/`Builder` 支持 1-based（另有 `add_mapping0` 0-based）映射、`add_node`/`emit_node`/`emit_line`/`mark` 直接消费 AST/`GenericNode` 位置、可选 `emit` 累积生成代码并跟踪行列（中文按码点）、`sourcesContent`/`file`/`sourceRoot`，输出标准 Source Map v3 JSON 与 VLQ `mappings`；提供 `decode_mappings`、`vlq_encode/decode`、`position(node)` 往返解码与位置读取。
 - **修复**：JIT 属性内联缓存（`loadAttrIC`）在链式临时实例访问 `f().field` 上先释放旧对象、再对新值 `incref`，当字段值是旧对象唯一持有的堆对象时触发 use-after-free（热循环下偶发段错误）。改为先给新值加引用再释放旧对象，并让多线程 `sharedRefs` 模式退回 C++ 慢路径。
 - **测试**：新增 `tests/closure_layer.x`、`syntax_wishes.x`、`pkgmodel/`、`peg_parser.x`、`quote_codegen.x`、`dynamic_proxy.x`、`spi_loader.x`、`cordis.x`、`buildgraph.x`、`sourcemap.x`（各含独立断言计数与 `PASSED` 输出），全部接入功能测试与 JIT 三模式一致性循环；`make test` 全绿。
+- **文档**：全面同步 `README.md`、`docs/` 总览与 API/实现文档——新语法（`?.`/`??`/`{**d}`/`{**rest}`/循环 else/相对 import/动态类）、40 个内置模块名与能力层实现（`peg`/`quote`/`cordis`/`util`/`proxy`/`buildgraph`/`sourcemap`）、`ast`/`tokenize` 接口、IR 当前 v6 与统一位置表、JIT 属性 IC 所有权修复、包/命名空间模型与测试清单。
 
 ### 2026-12-22（re flags 跨行/大小写/多行 + 正则引擎统一）
 

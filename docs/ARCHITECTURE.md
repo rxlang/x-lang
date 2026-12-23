@@ -61,6 +61,8 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 `CompileOptions` 控制 import 查找目录、优化开关、文件读取回调与模块缓存。
 
+**统一位置模型**：每条指令在 `IRFunc::lineTable` 里记录 `IRPos{ip, line, col, endLine, endCol}`（1-based 行列按码点），反汇编 `; L行:列-行:列` 注释、运行时错误回溯的 `^~~~` 插入符与 `sourcemap` 模块共享这一份数据。`peg` 产出的 `GenericNode` 复用同一口径（另有 0-based `start/end/span` 与 UTF-8 `byte_start/byte_end`），并可直接被 `ast.dump/walk/NodeVisitor` 消费。
+
 ## 3. IR 设计
 
 `IRProgram` 是编译产物的数据结构，包含：
@@ -79,11 +81,13 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 | `registrySeed` | 项目级注册表种子（v4）：x.json `registry` 段编译期焊入，运行时首开播种 |
 | `pkgName` / `pkgVersion` | 包标识（v4） |
 | `embeddedPkgs` | 内嵌包（v4）：包名 → `export.e` 字节，`xen build` 项目模式焊入依赖 |
+| `funcs[].kwonlyStart` | 仅关键字参数起始槽（v5） |
+| `funcs[].lineTable` | 源码位置表：`(ip, line, col, endLine, endCol)`（v6 起含列与结束位置） |
 | `main_func` | 主模块函数索引 |
 
 指令按用途分为：栈操作、常量/变量读写、属性/下标、调用/构造、容器构建、控制流、运算与比较、迭代与返回、生成器与断言、import、新特性（类型检查、通道、并发、await）等。每条指令的操作数编码由 `opInfo()` 描述，`decodeInsn()` 统一解码，供 VM、JIT 和反汇编共用。
 
-序列化格式以 `LAXIR\0` 魔数开头，后跟 u16 版本（**当前 v4**，反序列化兼容 v3）与各表的长度前缀数据；v4 在尾部新增 exports / registrySeed / pkgName / embeddedPkgs 四段。详见 [IR 实现文档](Achieve/IR.md)。
+序列化格式以 `LAXIR\0` 魔数开头，后跟 u16 版本（**当前 v6**，反序列化兼容 v1–v6）与各表的长度前缀数据；v4 在尾部新增 exports / registrySeed / pkgName / embeddedPkgs 四段，v5 在函数表增加 `kwonlyStart`，v6 把行号表扩展为 `(ip, line, col, endLine, endCol)`。详见 [IR 实现文档](Achieve/IR.md)。
 
 ## 4. 执行引擎
 
@@ -146,6 +150,7 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 - 整数/浮点标量运算、比较走 SLJIT 内联快速路径（有符号比较用 `SLJIT_SIG_*`，浮点比较用 `SLJIT_ORDERED_*` 保证 NaN 语义与解释器一致）；
 - 其余类型/对象操作通过 `lax_jit_binary` / `lax_jit_compare` 等 `extern "C"` 助手走慢速路径；
 - **属性读写走隐藏类单态 IC**（`JitAttrIC`：Shape 指针 + 槽下标），命中直接数组下标，未命中退到 `lax_jit_op` 慢路径回填；**全局读走单态 IC**（`JitGlobalIC`：模块 + 页指针 + 槽址），把 `GlobalTable` 的页指针直接当缓存键比较；
+- **IC 快路径的所有权顺序**：属性读快路径先拷贝新值、给新值 incref，再 release 旧值——旧对象可能是该槽值的唯一持有者（链式临时实例 `f().field` 常见），先释放会 use-after-free；`g_sharedRefs` 非零时属性 IC 直接跳慢路径，保证多线程下引用计数走原子路径；
 - **引用计数内联**：生成码里直接做「读 `g_sharedRefs` → 非原子 inc/dec」的快路径，只有多线程才回调 `lax_jit_incref` / `lax_jit_release`；
 - **x-lang 异常不穿生成码**：JIT 帧没有 unwind table，助手捕获到 `RaisedException` 时写进 `g_jitRaised` 并返回 -1，生成码退出后由 `execFrame` 写进待传播槽（见 [JIT 实现](Achieve/JIT.md) §5.1）；
 - 出错时通过 `frame->ip` 查行表生成与解释器一致的回溯；
@@ -191,11 +196,13 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 
 **包解析（import 2）**：内置模块未命中时回落包机制——先查 `prog->embeddedPkgs`（`xen build` 内嵌的依赖），再查磁盘安装目录（项目源码 → 项目 `.x/module/` → 全局 `~/.x/module/`，`$X_HOME` 可覆盖），命中后 `loadPkgModule` 反序列化 `export.e` 并在临时 `ProgScope` 中执行模块体，导出面即顶层绑定。`from m import a, b` 精确导入；命名冲突（`export.x` 内重名、导入名与作用域冲突）在编译期报错。跨 IRProgram 调用通过 `FuncObj::ownerProg` 保持所属常量池（JIT 编译期常量内联在 execFrame 中切换 `jit->consts`）。
 
-**`_x_` 缓存**：`xen run` 把编译产物缓存在源码旁 `_x_/<entry>.e`（`XECCH` 魔数 + 源码指纹 + IR 字节），入口及依赖的路径/mtime/size 全命中才复用。
+**包/命名空间模型**：编译期模块解析同时支持文件模块 `<name>.x`、目录包 `<pkg>/__init__.x`、无 `__init__.x` 的命名空间包与相对导入（`from . import m` / `from .m import x` / `import .m` / `..`）。`import a.b` 逐级绑定顶层包并挂接子模块；`from m import *` 在运行时按模块 `__all__`（缺省跳过 `_` 私有名）执行 `OP_IMPORT_STAR`；循环导入先登记占位模块再执行模块体。模块运行时命名空间（`dir`/`getattr`）包含常量、函数、类、interface、concept 与类型别名。
+
+**`_x_` 缓存**：`xen run` 把编译产物缓存在源码旁 `_x_/<entry>.e`（`XECCH` 魔数 + 源码指纹 + IR 字节），入口及依赖的路径/mtime/size 全命中才复用。`buildgraph` 的 `build_id()` 与 `XECCH` 共用 `pkgBuildId()`（`xen` 可执行文件 mtime+size）与 `pkgFileStat()`（文件 mtime+size）口径，编译器变化时增量构建图整体失效。
 
 **SQL / 注册表**：`sql` 与 `registry` 为内置模块（`sqlmod.cpp`）：SQLite 3.49 amalgamation（公有领域，`third_party/sqlite/`）按 C 编译；注册表为类 Windows 的根/子键/值树，SQLite WAL 存储、每进程独立连接，支持 global / project（registrySeed 播种）/ `x-uid:` 临时注册表。
 
-`createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），优先提供 23 个满血标准库模块（与内核模块 `sys`/`argparse`/`ast`/`tokenize`/`re` 及 `sqlmod.cpp` 的 `sql`/`registry` 合计 30 个可导入模块）；其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque）复用 `InstanceObj` + 闭包捕获状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
+`createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），提供 23 个满血标准库模块；连同内核模块（`sys`/`argparse`/`ast`/`tokenize`/`re`）、`os.path` 别名、`sqlmod.cpp` 的 `sql`/`registry` 以及能力层 7 个模块（`pegmod.cpp` 的 `peg` 与 `ast.parse(grammar=)` 支撑、`quotemod.cpp` 的 `quote`、`cordismod.cpp` 的 `cordis`、`utilmod.cpp` 的 `util`、`proxymod.cpp` 的 `proxy`、`buildgraphmod.cpp` 的 `buildgraph`/`incremental`、`sourcemapmod.cpp` 的 `sourcemap`），合计 **40 个可导入模块名**。其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque、SourceMap Builder、Cordis Context、ServiceLoader、Proxy 等）复用 `InstanceObj` + `shared_ptr` 状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
 
 ### 6.2 扩展 ABI
 
@@ -250,9 +257,12 @@ common.h ──▶ lexer.h ──▶ parser.h ──▶ ast.h
                      vm.h ──▶ jit.h ──▶ jit_sljit.cpp ──▶ sljit/
                         │
                         ├──▶ builtins.cpp
+                        ├──▶ stdlib.cpp（满血模块） / sqlmod.cpp（SQL + 注册表）
+                        ├──▶ pegmod.cpp / quotemod.cpp（解析基础设施 / 准引用）
+                        ├──▶ cordismod.cpp / utilmod.cpp / proxymod.cpp（插件框架 / SPI / 代理）
+                        ├──▶ buildgraphmod.cpp / sourcemapmod.cpp（增量构建 / sourcemap）
                         ├──▶ ext_api.cpp
                         ├──▶ pkg.cpp（包机制：.xe 容器 / 清单 / _x_ 缓存）
-                        ├──▶ sqlmod.cpp（SQL + 注册表模块）
                         └──▶ main.cpp（xen CLI）
 ```
 
@@ -263,6 +273,6 @@ common.h ──▶ lexer.h ──▶ parser.h ──▶ ast.h
 - `compiler`：中端
 - `vm/jit/jit_sljit.cpp`：SLJIT 单后端（third_party/sljit/）
 - `alloc`：小对象分配器（mmap 区域 + 尺寸类空闲链表，sanitizer 构建下自动关闭）
-- `stdlib`：满血标准库模块（nlohmann/json、xhash）
+- `stdlib`：满血标准库模块（nlohmann/json、xhash）；能力层模块见 `pegmod` / `quotemod` / `cordismod` / `utilmod` / `proxymod` / `buildgraphmod` / `sourcemapmod`
 - `builtins/ext_api/main`：外围设施
 - `sampler`：`LAX_SAMPLE=1` 的 1ms PC 采样剖析

@@ -68,7 +68,7 @@ chmod(outPath, 0755);
 
 产物 = **完整 xen 可执行文件 + IR + 尾部标记**。因为 xen 本身包含编译器、VM、JIT、内置函数和标准库，所以打包产物自带运行所需的一切，无需安装 xen。
 
-**项目模式**（`xen build .`）在此基础上额外把三样东西焊进 IR（IR v4 新段）：
+**项目模式**（`xen build .`）在此基础上额外把三样东西焊进 IR（IR v4 起的包机制段，当前 IR v6）：
 
 | 段 | 内容 | 作用 |
 |----|------|------|
@@ -211,6 +211,8 @@ if (!p.empty()) return loadPkgModule(vm, readFile(p), mod);
 1. `deserializeIR()` 得到包程序；
 2. 把包程序塞进 `pkgProgs`（`shared_ptr` 保持存活，函数对象会引用它）；
 3. 切 `ProgScope`（thread_local 当前程序）后执行模块体——导出面即模块顶层绑定。
+
+普通源码的包/命名空间模型（目录包 `__init__.x`、命名空间包、相对导入、`from m import *` 按 `__all__`、循环导入占位）在编译器侧解析（见 [编译器实现](COMPILER.md) §5.4 与 [语言参考](../api/LANGUAGE.md) §8），运行时只负责模块加载与全局表。`pkgBuildId()` / `pkgFileStat()` 也对外暴露给 `buildgraph`，保证增量构建与 `_x_/` 缓存共用同一指纹口径。
 
 **跨程序调用的坑**：JIT 编译期常量内联用的是「编译时程序」的常量池。跨 `IRProgram` 调用时
 `execFrame` 在 `jit->resolve` 前后把 `jit->consts` 切到 `FuncObj::ownerProg` 的常量池，

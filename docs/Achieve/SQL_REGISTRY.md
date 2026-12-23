@@ -135,7 +135,7 @@ void seedProjectRegistry(sqlite3* db) {
 { "app\\config": { "port": 8080, "name": "xen" } }
 ```
 
-`xen run` 与 `xen build .` 都会把它写进 `IRProgram::registrySeed`（IR v4 新段）。
+`xen run` 与 `xen build .` 都会把它写进 `IRProgram::registrySeed`（IR v4 起包机制段，当前 IR v6）。
 播种**只发生在库为空时**——用户跑过一次之后自己改的值不会被下次启动覆盖。
 
 种子不是合法 JSON 时静默忽略：注册表照常可用，只是没有预置内容（不让配置错误

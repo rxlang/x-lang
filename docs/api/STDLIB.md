@@ -1,13 +1,13 @@
 # 标准库（满血版）
 
-x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由三组来源构成：
+x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由四类来源构成：
 
 | 来源 | 模块 |
 |------|------|
-| C++17 标准库直接包装 | `sys` `os` `time` `random` `math` `re` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil` `uuid` `urllib.parse` |
+| C++17 标准库直接包装 | `sys` `os`（含 `os.path`） `time` `random` `math` `re` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil` `uuid` `urllib` `urllib.parse` |
 | header-only 单文件库 | `json`（[nlohmann/json v3.11.3]）、`hashlib` `base64` `binascii`（[xhash.h]，自写单文件，MD5/SHA1/SHA256/SHA512/CRC32）、`sql` `registry`（SQLite amalgamation，WAL；registry 为类 Windows 注册表） |
 | 语言内核 | `argparse` `ast` `tokenize` |
-| 愿望清单能力层 | `peg` `quote` `cordis` `util` `proxy` `buildgraph`（别名 `incremental`） `sourcemap` |
+| 愿望清单能力层 | `peg` `quote` `cordis` `util` `proxy` `buildgraph`（别名 `incremental`） `sourcemap`（7 个实现 / 8 个模块名） |
 
 > 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
 
@@ -390,15 +390,74 @@ concept 按结构化方法集合匹配，interface 按类链（`implements`/继�
 
 `GenericNode` 额外暴露 `filename`（同 `source`，源文件名）与 `byte_start`/`byte_end`（UTF-8 字节偏移），与 `line/col/end_*`（码点、1-based）、`start/end/span`（码点、0-based）共同构成统一位置模型，供 4.1 解析节点与 4.6 sourcemap 直接使用。
 
+## 34. `ast` — 语法树接口与可插拔 grammar
+
+`ast` 模块把 x 自身源码（默认语法 `"x"`）或自定义语法（PEG 规则 / 解析函数）解析为 AST 节点对象；`peg` 产出的 `GenericNode` 也可被同一套 API 消费。
+
+| 成员 | 说明 |
+|------|------|
+| `parse(src[, filename][, grammar])` | 解析源码，返回根节点（默认 `Module`）；`grammar` 可关键字传入，或传已注册语法名 / 解析函数 `fn(src, filename)` / 带 `parse(src, filename)` 的规则对象 |
+| `register_grammar(name, fn)` | 注册自定义语法（返回 `fn`）；默认已注册 `"x"` |
+| `grammars() -> list` | 已注册语法名列表 |
+| `dump(node) -> str` | 节点树的 JSON 字符串表示 |
+| `walk(node) -> list` | 深度优先（含自身）收集所有后代节点 |
+| `literal_eval(src)` | 解析并求值纯字面量表达式（常量） |
+| `NodeVisitor` | 可继承的访问者基类：`visit(node)` 分派到 `visit_<类型名>`，未定义则回落 `generic_visit(node)` 遍历子节点 |
+| `AST` / `nodes` | AST 节点基类标记 / 全部内置节点类型名列表 |
+
+节点对象属性：
+
+| 属性 | 说明 |
+|------|------|
+| `type` / `kind` / `_type` | 节点类型名（如 `"Module"`、`"FunctionDef"`、PEG 自定义标签 `"Let"`） |
+| `line` / `col` / `end_line` / `end_col` | 1-based 行列（按码点；普通 AST 均有，PEG `GenericNode` 还带完整范围） |
+| 字段访问 | 节点字段直接作属性读取（如 `node.name`、`node.body`、`node.args`）；`._fields` / `._field_types` 列出字段名与类型 |
+| `children` / `dump()` / `repr()` | 子节点列表 / JSON 串 / 紧凑表示 |
+| `start` / `end` / `span` / `text` | 仅 `GenericNode`：0-based 码点起止偏移、`(start, end)`、源码原文切片 |
+| `filename` / `source` | `GenericNode` 的源文件名（普通 AST 节点返回 `None`） |
+| `byte_start` / `byte_end` | `GenericNode` 的 UTF-8 字节偏移（无源码时 `-1`） |
+
+```python
+import ast
+node = ast.parse("x = 1\n")
+node.type, node.line, node.body[0].type        # "Module", 1, "Assign"
+
+class Names(ast.NodeVisitor):
+    def __init__(self): self.names = []
+    def visit_Name(self, n): self.names.append(n.id)
+
+v = Names()
+v.visit(ast.parse("a = b + c\n"))
+print(v.names)                                 # ["a", "b", "c"]
+```
+
+## 35. `tokenize` — 词法切分
+
+| 成员 | 说明 |
+|------|------|
+| `tokenize(src) -> list` | 对源码做词法分析，返回 Token 对象列表 |
+
+Token 对象属性：`type`（`"NAME"` / `"NUMBER"` / `"STRING"` / `"OP"` / `"NEWLINE"` / `"INDENT"` / `"DEDENT"` / `"EOF"` 等）、`text`（原始文本）、`line` / `col`（1-based 行列）、`string`（字符串解码值）、`int` / `float`（数字值）。
+
+```python
+from tokenize import tokenize
+toks = tokenize("x = 1")
+print([t.type for t in toks])                  # ["NAME", "OP", "NUMBER", "NEWLINE", "EOF"]
+```
+
 ## 模块导入形式
 
 ```python
 import os                        # os.getcwd()
+import os.path as osp            # osp.join("a", "b")
 import math as m                 # m.sqrt()
 from sys import argv             # argv
 from os import getcwd, listdir   # getcwd(), listdir()
 import urllib.parse              # urllib.parse.quote()
 ```
 
-文件模块：`import foo` 查找 `foo.x`（当前目录及编译搜索目录）。[nlohmann/json]: https://github.com/nlohmann/json
+文件模块：`import foo` 查找 `foo.x`（当前目录及编译搜索目录）。
+包/命名空间与相对导入（`from . import m`、`import .m`、`..`、`__init__.x`、`__all__`、循环导入）见 [语言参考 · 模块与导入](LANGUAGE.md#8-模块与导入) 与 [包机制](PACKAGES.md#3-导出面与-import-2)。
+
+[nlohmann/json]: https://github.com/nlohmann/json
 [xhash.h]: ../../third_party/xhash/xhash.h

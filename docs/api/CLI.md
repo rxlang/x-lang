@@ -54,7 +54,7 @@ xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 
 **行为**
 
-1. 编译目标文件（含其 `import` 的文件模块）为 `IRProgram`（IR v4）；
+1. 编译目标文件（含其 `import` 的文件模块）为 `IRProgram`（当前 IR v6，序列化格式见 [IR 实现](../Achieve/IR.md)）；
 2. 读取当前项目 `x.json` 的 `registry` 段焊入 `registrySeed`（项目级注册表首开播种）；
 3. 加载 `--ext` 指定的扩展与脚本中内嵌的扩展；
 4. 由 VM 执行主模块；`import` 未命中内置模块时按「内嵌包 → 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`」解析包。
@@ -85,7 +85,8 @@ xen ast <file.x> [--disasm]
 **行为**
 
 - 默认模式：对源码做词法与语法分析，输出 AST 的 JSON 表示（含节点类名、行号、字段）。
-- `--disasm` 模式：完整编译为 IR，输出人类可读的字节码清单（常量/名字/函数/类数量、每个函数的指令序列与跳转目标）。
+- `--disasm` 模式：完整编译为 IR，输出人类可读的字节码清单（常量/名字/函数/类数量、每个函数的指令序列、跳转目标与异常表），每条指令末尾附 `; L行:列-行:列` 源码范围（与运行时错误定位、sourcemap 共用同一份 IR 位置表）。
+- 编译错误打印文件名/行/列与源码行插入符；运行时错误回溯同样定位到列与表达式范围（单字符显示 `^`，多字符显示 `^~~~`）。
 
 **示例**
 
@@ -97,12 +98,12 @@ xen ast tests/smoke.x --disasm
 输出示例（反汇编）：
 
 ```text
-; xen IR disassembly — hello.x
+; lax IR disassembly — hello.x
 ; constants: 3, names: 3, funcs: 2, classes: 0
 
 func[0] <module> (params=0, locals=0, cells=0, free=0, module)
-     0: MAKE_FUNCTION func=1 defaults=0 free=0
-     9: STORE_GLOBAL fib (0)
+     0: MAKE_FUNCTION func=1 defaults=0 free=0    ; L1:1-6:13
+     9: STORE_GLOBAL fib (0)    ; L1:1-6:13
 ```
 
 ## 3. `xen build`

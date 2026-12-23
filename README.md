@@ -16,7 +16,7 @@
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，**40 个内置模块名**（满血版）。除基础模块 `os`（含 `os.path`） `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，`sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表），以及能力层 `peg`（PEG/解析组合子 + 带位置通用节点） `quote`（准引用 / hygienic codegen） `cordis`（插件框架） `util`（SPI ServiceLoader） `proxy`（子类代理/动态代理/AOP） `buildgraph`（`incremental` 增量构建 DAG） `sourcemap`（Source Map v3 生成）；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
-- **工程能力**：IR 可序列化为二进制（v4），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`add`/`search`/`info`/`publish`/`unpublish`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
+- **工程能力**：IR 可序列化为二进制（当前 v6：v4 起含导出面/注册表种子/内嵌包等包段，v5 增加仅关键字参数槽，v6 位置表含列与结束位置），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`add`/`search`/`info`/`publish`/`unpublish`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
 
@@ -101,7 +101,7 @@ xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）
 
 `run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。registry 相关环境变量：`XEN_REGISTRY_URL`（API 地址）、`XEN_REGISTRY_TOKEN`（publish/unpublish 鉴权）、`XEN_GITHUB_TOKEN` / `XEN_GITEE_TOKEN`（发 release）、`XEN_MIRRORS`（下载镜像前缀）。详细接口见 [CLI 文档](docs/api/CLI.md)。
 
-**包机制**：`x.json`（应用清单，含 npm 式 `scripts`/`dependencies`/`registry`）与 `x.mod.json`（模块清单，`export`/`cxx`/`deps`）声明项目，`x.lock.json` 锁定依赖版本。模块的 `src/export.x` 声明导出面（函数/类/接口/boxing/常量），import 2 支持 `from m import a, b` 精确导入，命名冲突直接编译报错。运行时解析顺序：内置模块 → 内嵌包（`xen build .` 焊入）→ 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`。编译产物缓存在源码旁 `_x_/` 目录（`.e`），源码不变直接复用；`add`/`install`/`publish` 会把版本历史记到项目根 `.xgit/`（`index.json` + `history.jsonl`，不上传）。
+**包机制**：`x.json`（应用清单，含 npm 式 `scripts`/`dependencies`/`registry`）与 `x.mod.json`（模块清单，`export`/`cxx`/`deps`）声明项目，`x.lock.json` 锁定依赖版本。模块的 `src/export.x` 声明导出面（函数/类/接口/boxing/常量），import 2 支持 `from m import a, b` 精确导入与 `from m import *`（按 `__all__` / 公开名），相对导入（`from . import / import .m / ..`）、目录包（`__init__.x`）、命名空间包与循环导入均可用，命名冲突直接编译报错。运行时解析顺序：内置模块 → 内嵌包（`xen build .` 焊入）→ 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`。编译产物缓存在源码旁 `_x_/` 目录（`.e`），源码不变直接复用；`add`/`install`/`publish` 会把版本历史记到项目根 `.xgit/`（`index.json` + `history.jsonl`，不上传）。
 
 ## 预编译构建与自动更新
 
@@ -260,6 +260,13 @@ x-lang/
 │   ├── alloc.cpp          # 小对象分配器（mmap 区域 + 尺寸类空闲链表）
 │   ├── builtins.cpp       # 内置函数与基础内置模块
 │   ├── stdlib.cpp         # 满血标准库模块（json/hashlib/pathlib/…）
+│   ├── pegmod.cpp         # peg 模块：PEG/解析组合子 + 带位置 GenericNode
+│   ├── quotemod.cpp       # quote 模块：准引用 Fragment / template / hygienic 重写
+│   ├── cordismod.cpp      # cordis 模块：插件框架（服务/事件/注入/fork/dispose）
+│   ├── utilmod.cpp        # util 模块：SPI ServiceLoader
+│   ├── proxymod.cpp       # proxy 模块：子类代理 / 动态代理 / AOP
+│   ├── buildgraphmod.cpp  # buildgraph / incremental 模块：增量构建 DAG 与账本
+│   ├── sourcemapmod.cpp   # sourcemap 模块：Source Map v3 生成与位置解码
 │   ├── sampler.cpp        # LAX_SAMPLE=1 的采样剖析器
 │   ├── ext_api.cpp        # 扩展 ABI（C 接口 + dlopen + 全局指令注册）
 │   ├── abi.h              # 对外暴露的扩展头文件
@@ -339,6 +346,16 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 ./build/native/xen run tests/comprehensive.x      # 综合覆盖
 ./build/native/xen run tests/fixes.x              # 历轮修复的回归
 ./build/native/xen run tests/sql_registry.x       # SQL API + 注册表 API
+./build/native/xen run tests/closure_layer.x      # 收口层（re 偏移/os.path/pop/导出面）
+./build/native/xen run tests/syntax_wishes.x      # 语法层（?. / ?? / 展开 / 循环 else / 动态类）
+./build/native/xen run tests/pkgmodel/main.x      # 包模型（相对 import/目录包/命名空间/__all__）
+./build/native/xen run tests/peg_parser.x         # PEG 组合子 / 通用节点 / 可插拔 grammar
+./build/native/xen run tests/quote_codegen.x      # 准引用 / hygienic codegen
+./build/native/xen run tests/dynamic_proxy.x      # 子类代理 / 动态代理 / AOP
+./build/native/xen run tests/spi_loader.x         # SPI ServiceLoader
+./build/native/xen run tests/cordis.x             # Cordis 插件框架与组合用例
+./build/native/xen run tests/buildgraph.x         # 增量构建 DAG / 账本 / 指纹
+./build/native/xen run tests/sourcemap.x          # Source Map v3 生成与解码
 
 sh tests/pkg_e2e.sh                                # 包机制端到端（15 项）
 ```

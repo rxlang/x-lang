@@ -91,18 +91,18 @@
 | `parseStatement()` | 分派到简单语句或复合语句 |
 | `parseSimpleStmt()` | 赋值、注解赋值、增强赋值、表达式语句 |
 | `parseBlock()` | 一连串语句直到 `DEDENT` |
-| `parseIf/While/For()` | 条件与循环 |
+| `parseIf/While/For()` | 条件与循环（`while`/`for` 体后可选 `else` 块，写入 `orelse`） |
 | `parseFunctionDef(decorators)` | `def`，含注解、默认值、泛型参数、装饰器 |
 | `parseClassDef/InterfaceDef/EnumDef()` | 类、接口、枚举 |
-| `parseMatch()` + `parsePattern()` 系列 | 模式匹配与模式（值/单例/序列/映射/类/as/或） |
-| `parseImport()` | `import` / `from ... import` |
+| `parseMatch()` + `parsePattern()` 系列 | 模式匹配与模式（值/单例/序列/映射（含 `**rest` 剩余绑定）/类/as/或） |
+| `parseImport()` | `import` / `from ... import`，支持相对形式前导点（`.m` / `..pkg.m`）与 `import *` |
 | `parseReturn/Assert/GlobalNonlocal()` | 返回、断言、作用域声明 |
 
 新特性语句：`parseGo()`、`parseDefer()`、`parseSelect()`、`parseSwitch()`、`parseTypeAlias()`、`parseConceptDef()`、`parseConstexprDecl()`、`parseComprehensions()`。
 
 ### 2.3 表达式优先级链
 
-`parseTest()` 向下依次调用：
+`parseTestInner()` 向下依次调用：
 
 ```
 parseOr → parseAnd → parseNot → parseComparison
@@ -110,11 +110,12 @@ parseOr → parseAnd → parseNot → parseComparison
 → parseArith → parseTerm → parseFactor → parsePower → parsePostfix → parseAtom
 ```
 
+- `parseTestInner()` 在 `parseOr()` 之后解析空值合并 `??`（`while (checkOp("??"))` 链式，右侧为 `parseOr()`；因此 `??` 优先级低于 `or`、高于 `as`/`satisfies` 与条件表达式），生成 `Coalesce` 节点；
 - `parseComparison()` 解析比较链（`in`、`not in`、`is`、`is not` 作为比较运算符）；
 - `parseFactor()` 处理一元 `+ - ~`；
 - `parsePower()` 处理右结合的 `**`；
-- `parsePostfix()` 处理调用、属性、下标/切片；
-- `parseAtom()` 处理标识符、常量、括号元组、列表/集合/字典/对象字面量、lambda、yield、f-string；
+- `parsePostfix()` 处理调用、属性、下标/切片：识别 `?.`、`?(`、`?[`、`?.[` 并给 `Attribute`/`Call`/`Subscript` 打上 `optional` 标志（可选链短路由代码生成实现）；
+- `parseAtom()` 处理标识符、常量、括号元组、列表/集合/字典/对象字面量、lambda、yield、f-string；字典字面量支持 `{**d}`（`Dict.keys` 中对应项存 `nullptr` 表示展开）；
 - `parseLambda()` 与 `parseYield()` 在最低优先级接入。
 
 `noCmp` 标志用于在 `for` 目标等上下文跳过比较运算，避免 `in` 被误吞。
@@ -150,3 +151,5 @@ parseType → parseTypeConditional → parseTypeUnion → parseTypeIntersect
 ## 3. 错误定位
 
 Lexer 与 Parser 的错误都通过 `XError(msg, filename, line, col)` 抛出，CLI 在编译阶段捕获并打印。语法错误的行列号直接来自当前 Token。
+
+Parser 在每个节点解析完成后调用 `finishNode()` 回填 `endLine` / `endCol`（1-based 码点列，覆盖节点末尾 token 的范围），供编译器写入 IR 位置表（`IRPos{ip,line,col,endLine,endCol}`），进而驱动反汇编源码范围、运行时错误 `^~~~` 插入符与 sourcemap。

@@ -128,20 +128,29 @@ struct IRConst { uint8_t type; union { bool b; int64_t i; double d; }; string s;
 ### 3.2 IRFunc
 
 ```cpp
+struct IRPos {                 // 源码位置条目（二进制 v6 起完整保存）
+    uint32_t ip = 0;           // 指令起始字节偏移
+    uint32_t line = 0, col = 0;          // 1-based 码点
+    uint32_t endLine = 0, endCol = 0;    // 覆盖范围的结束位置
+};
+
 struct IRFunc {
     string name;
     uint32_t name_idx;
     uint8_t flags;            // FF_GENERATOR / FF_METHOD / FF_LAMBDA /
                               // FF_MODULE / FF_CLASSBODY / FF_VARARG
     uint16_t n_params, n_locals, n_cells, n_free;
+    uint16_t kwonlyStart;     // 仅关键字参数起始 slot（二进制 v5 起）
     vector<uint32_t> free_names, cell_names, local_names;
     vector<uint8_t> code;
     vector<uint32_t> param_anno_idx;
     uint32_t return_anno_idx, doc_idx;
     vector<string> type_params;
-    vector<pair<uint32_t, uint32_t>> lineTable;
+    vector<IRPos> lineTable;
 };
 ```
+
+`lineTable` 由 `Compiler::markPos()` 在语句/表达式生成时写入（同一行列去重），是反汇编源码范围、运行时错误插入符与 `sourcemap` 的统一位置来源。
 
 `n_locals` 即帧大小；`local_names` 中 `UINT32_MAX` 表示隐藏临时槽。
 
@@ -170,7 +179,7 @@ struct IRClass {
 
 ```
 magic(6)  "LAXIR\0"
-u16       version（当前为 4）
+u16       version（当前为 6）
 u32       flags
 str       source_name
 u32       main_func
@@ -186,13 +195,15 @@ u32       extensions.size()     per: str name + bytes
 u32       concepts.size()       per: str name + str methods
 u32       modules.size()        per: u8 kind + u32 func_idx + str name + str path
 
--- v4 新增（包机制）--
+-- v4 起（包机制）--
 u32       exports.size()        per: str name + u8 kind
 u32       registrySeed.size()   per: str path + str name + u8 type + i64/f64/str 载荷
 str       pkg_name
 str       pkg_version
 u32       embeddedPkgs.size()   per: str name + bytes（该包的 export.e）
 ```
+
+函数表条目内的位置表与仅关键字槽按版本区分：v5 在条目尾部多一个 `u16 kwonlyStart`；v6 把 `lineTable` 每条从 `(ip, line)` 扩展为 `(ip, line, col, endLine, endCol)`。
 
 `str` 编码为 `u32 长度 + 字节`；`bytes` 同理。
 
@@ -220,7 +231,9 @@ u32 param_anno_idx.size() + n*u32
 u32 return_anno_idx
 u32 doc_idx
 u32 type_params.size()  + n*str
-u32 lineTable.size()    + n*(u32,u32)
+u32 lineTable.size()    + n*(u32,u32,u32,u32,u32)   // v6+；旧版 n*(u32,u32)，col/end* 置 0
+u32 excTable.size()     + n*(u32,u32,u32,u32)       // v2+
+u16 kwonlyStart                                     // v5+
 ```
 
 ### 4.3 类表条目
@@ -244,10 +257,12 @@ u32 doc_idx
   - **2** = 函数表增加异常处理器表（`excTable`）；
   - **3** = 模块表增加 `path`；
   - **4** = 尾部新增导出面（`exports`）、注册表种子（`registrySeed`）、包标识
-    （`pkgName`/`pkgVersion`）与内嵌包（`embeddedPkgs`）四段。
-- **向后兼容**：`deserializeIR()` 接受 v3 与 v4——读取 v3 时四个新段视为空。
-  `ver > 4` 直接报「不支持的 IR 版本」，避免误读未知格式。
-  读端按版本条件读取（`ver >= 2` 读 excTable，`ver >= 3` 读 path），旧文件仍可加载。
+    （`pkgName`/`pkgVersion`）与内嵌包（`embeddedPkgs`）四段；
+  - **5** = 函数表增加 `u16 kwonlyStart`（仅关键字参数起始槽）；
+  - **6** = 位置表每条扩展为 `(ip, line, col, endLine, endCol)`（支持列与范围插入符/sourcemap）。
+- **向后兼容**：`deserializeIR()` 接受 v1–v6；读端按版本条件读取（`ver >= 2` 读 excTable，
+  `ver >= 3` 读 path，`ver >= 4` 读包机制段，`ver >= 5` 读 kwonlyStart，`ver >= 6` 读完整位置表），
+  旧版本缺失字段用默认值；`ver > 6` 直接报「不支持的 IR 版本」，避免误读未知格式。
 
 此格式同时用于 `xen build` 的独立程序与嵌入模式加载，见 [打包与扩展实现](PACKAGING.md)。
 
@@ -265,6 +280,6 @@ func[0] <module> (params=0, locals=0, cells=0, free=0, module)
     ...
 ```
 
-实现遍历每个函数，用 `decodeInsn()` 逐条解码，先输出固定字段（opcode 名与数字操作数），再按 `OpInfo::fmt` 解析变长操作数（如 `var-u32`）与 name/const 引用（附注释显示值）。跳转目标由相对偏移计算后以 `-> target` 形式显示。
+实现遍历每个函数，用 `decodeInsn()` 逐条解码，先输出固定字段（opcode 名与数字操作数），再按 `OpInfo::fmt` 解析变长操作数（如 `var-u32`）与 name/const 引用（附注释显示值）。跳转目标由相对偏移计算后以 `-> target` 形式显示；每条指令末尾查 `lineTable` 取最后一条 `ip <= 当前ip` 的位置，输出 `; L行:列-行:列` 源码范围（与运行时错误插入符、sourcemap 共用同一份位置表）。
 
 `xen ast --disasm` 调用此函数。

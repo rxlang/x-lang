@@ -122,7 +122,7 @@ JIT 帧没有 unwind table，无法在生成码里就地分发 handler）。
 | `lax_jit_call(vm, frame, spBytes, packed)` | 函数调用（直接读字节码取参数，避免 `decodeInsn` 的堆分配；返回新 spBytes） |
 | `lax_jit_load_global` / `lax_jit_store_global` | 全局读写的慢路径，返回新 spBytes |
 | `lax_jit_load_global_ic` | 全局读的单态 IC（`JitGlobalIC`：模块 + 页指针 + 槽址），命中跳过助手 |
-| `lax_jit_load_attr_ic` / `lax_jit_store_attr_ic` | 属性读写的隐藏类单态 IC（`JitAttrIC`：Shape 指针 + 槽下标），未命中退到 `lax_jit_op` 的 `OP_LOAD_ATTR` / `OP_STORE_ATTR` |
+| `lax_jit_load_attr_ic` / `lax_jit_store_attr_ic` | 属性读写的隐藏类单态 IC（`JitAttrIC`：Shape 指针 + 槽下标），未命中退到 `lax_jit_op` 的 `OP_LOAD_ATTR` / `OP_STORE_ATTR`；`loadAttrIC` 快路径先检测 `g_sharedRefs`，多线程直接退慢路径 |
 | `lax_jit_op(vm, frame, spBytes, packed)` | 通用辅助指令分派（`packed = (ipOff << 8) \| op`），内部直接调 `VM::opXxx` |
 | `lax_jit_for_iter(vm, frame, spBytes)` | `for` 迭代，返回 `(newsp << 1) \| hasMore`，-1 出错 |
 | `lax_jit_drop(&v)` | 丢弃栈顶槽（`and`/`or` 未走分支时） |
@@ -164,6 +164,7 @@ static void jitCatchRaised(const RaisedException& e) {
 8. **错误回溯**：JIT 执行期间维护 `frame->ip` 与 `callStack`，出错时用 `frame->ip` 查行表，回溯与解释器逐帧一致。`callStack.push_back` 必须在 `jf()` **之前**——函数内部抛错时 `backtrace()` 要能看到"当前帧"这一层，否则回溯会比解释器少一行。
 9. **异常不穿生成码**：C++ 异常绝不能穿过 JIT 生成的机器码（无 unwind table）。所有助手的 `catch` 都在助手内部完成，通过 `g_jitRaised` + 返回 -1 走错误出口（见 §5.1）。
 10. **引用计数内联**：`emitIncrefInline` / `emitReleaseInline` 必须与 `Obj::incref/decref` 的语义一致，且在 `g_sharedRefs` 置位后切换到原子路径；`dec` 减到 0 时跳 `lax_jit_destroy` 只做析构（计数已经减过了，不能再减一次）。
+11. **属性 IC 的所有权顺序**：`loadAttrIC` 命中快路径时，旧对象必须先保留在临时寄存器，**先把新值拷入槽并给新值 incref，再释放旧对象**。旧对象可能是该字段值（乃至槽本身）的唯一持有者——链式临时实例 `f().field`、`Builder().map_node(...)` 会在属性读取前释放实例，若先 release 旧对象再 incref 新值，新值已是悬垂指针，运行时表现为后续访问随机段错误。多线程下 `g_sharedRefs != 0` 时 IC 快路径直接跳慢路径，避免非原子计数与慢路径回填竞争。
 
 ## 7. 禁用 JIT 的场景
 

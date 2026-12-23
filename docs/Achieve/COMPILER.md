@@ -153,7 +153,15 @@ struct Gen {
 
 ### 5.4 import 处理
 
-`isBuiltinModuleName()` 判断内置模块；文件模块按 `searchDirs` 查找并调用 `compileModuleSource()`，结果缓存于 `moduleCache`（path → func idx）与 `moduleNameCache`（name → func idx）。编译期把 AST 节点映射到模块表索引，生成 `OP_IMPORT_MODULE`（u32 module_idx）与 `OP_IMPORT_ATTR`（u32 name_idx）。
+`isBuiltinModuleName()` 判断 40 个内置模块名；文件模块按源码位置查找并调用 `compileModuleSource()`，结果缓存于 `moduleCache`（path → func idx）与 `moduleNameCache`（name → func idx，相对名以「起点目录 + 原名」为键避免同名串扰）。编译期把 AST 节点映射到模块表索引，生成 `OP_IMPORT_MODULE`（u32 module_idx）、`OP_IMPORT_ATTR`（u32 name_idx）与 `OP_IMPORT_STAR`（u32 module_idx）。
+
+**解析算法（2.6 / 4.4 包模型）**：
+
+- `splitModuleDots()` 把模块名拆成前导点数 `dots` 与余下路径 `rest`：`dots > 0` 为相对形式（`.m` / `..pkg.m`），从当前文件目录起步，每多一个点向上一级；`rest` 为空表示包自身（找 `<dir>/__init__.x`）；
+- 绝对名先查当前目录再查 `searchDirs`，按 `<name>.x` → `<name>/__init__.x` 顺序命中；目录存在但无 `__init__.x` 时按命名空间包生成空模块（且不得遮蔽同名已安装包/原生包）；
+- 点路径 `import a.b` 逐级注册前缀（顶层包 `a` 绑定进作用域、子模块挂到 `a.b` 属性）；`from . import m` 在包内解析同目录/上跳目录子模块；
+- `from m import *` 编译为 `OP_IMPORT_STAR`，运行时读取模块 `__all__`（须为字符串列表，否则抛 `ImportError`）或回退公开名（跳过 `_` 开头）；
+- 循环导入先登记占位模块再执行模块体，函数体内可延迟访问对方绑定。
 
 ### 5.5 推导式
 
@@ -212,6 +220,17 @@ STORE_ATTR name
 `raise exc` → 求值后 `OP_RAISE`；裸 `raise`（仅限 `except` 内）→ `OP_RERAISE`，
 用 `frame.curExc` 重抛当前异常。运行时的 handler 匹配与传播见
 [VM 实现](VM.md) §8。
+
+### 5.9 新增语法与收口层代码生成
+
+- **可选链 `?.` / `?[` / `?(`**：`Attribute`/`Subscript`/`Call.optional` 为真时，先复制接收者判断是否为 `None`；是则丢弃后续后缀并压 `None`（整条链不再求值），否则正常执行访问/下标/调用；
+- **空值合并 `??`**：生成左侧求值 → `DUP` → 判 `None` → 非 `None` 跳过右侧并保留左值；为 `None` 时弹出并求右侧（右值短路）；
+- **字典展开 `{**d}`**：`Dict.keys[i] == nullptr` 的条目先构造目标字典再按序合并来源映射（后者覆盖前者，不修改来源）；
+- **映射剩余模式 `**rest`**：`MatchMapping.rest` 非空时，匹配所需键后把未消费键收集成新字典绑定到变量；
+- **`for`/`while ... else`**：`orelse` 块在循环正常结束后执行；`break` 的目标指向循环出口（跳过 `else`）；`else` 内的 `break`/`continue` 继续由外层循环的 `LoopCtx` 处理；
+- **类型别名与导出面**：`TypeAlias` 预收集到别名表（支持先使用后定义），同时生成运行时绑定；严格导出模式下 `checkNameConflicts()` 收集顶层绑定并检查重名/导入冲突；
+- **动态建类**：`type(name, bases, dict)` 由内建函数在运行时创建 `ClassObj`（见 [对象模型](OBJECTS.md) §8）；
+- **位置表**：`markPos()` 在每个语句/表达式起始记录 `IRPos{ip,line,col,endLine,endCol}`（与上一项同行列去重），生成结束写入 `IRFunc::lineTable`，供反汇编、运行时错误范围与 sourcemap 使用。
 
 ## 6. 常量折叠与优化
 

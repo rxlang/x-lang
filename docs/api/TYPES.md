@@ -110,7 +110,7 @@ print(bytes([65, 66]))                # b'AB'
 |------|------|
 | `get(key[, default])` | 取值，不存在返回默认值 |
 | `keys()` / `values()` / `items()` | 键/值/键值对视图 |
-| `pop(key[, default])` / `popitem()` | 删除并返回 |
+| `pop(key[, default])` / `popitem()` | 删除并返回；`default` 可位置传参或 `default=` 关键字传入，缺省且键不存在时抛 `KeyError` |
 | `update(other)` | 批量更新 |
 | `setdefault(key[, default])` | 不存在时设置默认值 |
 | `clear()` / `copy()` | 清空/浅拷贝 |
@@ -212,14 +212,22 @@ ch.recv()
 
 ## 11. 正则匹配对象
 
-由 `re.match/search/fullmatch` 返回。
+由 `re.match/search/fullmatch/finditer` 返回。
 
 | 方法 | 说明 |
 |------|------|
 | `group([n])` | 第 n 个捕获组（默认 0 为整体） |
 | `groups()` | 全部捕获组 |
-| `start([n])` / `end([n])` | 第 n 组的起止位置 |
+| `start([n])` / `end([n])` / `span([n])` | 第 n 组的起止位置（**码点**偏移，可直接切片，与 `str.find`/`len` 一致） |
+| `byte_start([n])` / `byte_end([n])` / `byte_span([n])` | 第 n 组的起止位置（**UTF-8 字节**偏移） |
 | `__len__()` | 捕获组数量 |
+
+```python
+m = re.search("b", "你abc")
+m.start(), m.end(), m.span()          # 2, 3, (2, 3)
+m.byte_start(), m.byte_end()          # 4, 5
+"你abc"[m.start():m.end()]            # "b"
+```
 
 ## 12. 参数命名空间
 
@@ -243,6 +251,17 @@ args.get("name")
 
 ## 14. 用户定义类型
 
-实例可通过 `class` 定义属性与方法；`__init__` 在构造时调用；`__add__`、`__eq__` 等特殊方法用于运算符重载；`__len__` 供 `len()` 调用。
+实例可通过 `class`（或运行时 `type(name, bases, dict)`）定义属性与方法；`__init__` 在构造时调用；`__add__`、`__eq__` 等特殊方法用于运算符重载；`__len__` 供 `len()` 调用。
+
+## 15. 模块对象
+
+由 `import` 得到的模块对象可通过属性访问其顶层绑定，也可反射读写：
+
+| 操作 | 说明 |
+|------|------|
+| `mod.name` / `getattr(mod, "name")` | 读取常量、函数、类、interface、concept、类型别名等；`from mod import *` 按 `__all__`（缺省跳过 `_` 开头） |
+| `dir(mod)` | 列出模块导出面名字 |
+| `mod.name = v` / `setattr(mod, "name", v)` | 写入模块全局 |
+| `mod.__name__` / `mod.__file__` | 模块名与源文件路径（内置模块无 `__file__`） |
 
 方法表的注册方式见 [对象模型实现](../Achieve/OBJECTS.md)。

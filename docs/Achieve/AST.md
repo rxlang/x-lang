@@ -16,6 +16,7 @@ AST 层承担三项职责：
 class AST {
 public:
     int line = 0, col = 0;
+    int endLine = 0, endCol = 0;   // 节点覆盖范围的结束位置（1-based 码点列，parser 回填）
     virtual const char* clsName() const = 0;
     virtual void accept(Visitor& v) = 0;
     virtual std::vector<std::string> fields() const = 0;
@@ -29,6 +30,7 @@ public:
 };
 ```
 
+- `line` / `col` / `endLine` / `endCol`：源码范围（1-based 码点，`finishNode()` 回填）；
 - `clsName()`：节点类名（如 `"FunctionDef"`）；
 - `fields()` / `fieldTypes()`：类似 Python 的 `_fields` / `_field_types`；
 - `children()`：子节点列表，供遍历；
@@ -65,7 +67,7 @@ Constant, Name, BinOp, UnaryOp, BoolOp, Compare, Call, Attribute, Subscript,
 Slice, Lambda, List, Tuple, Set, Dict, ObjectLit, Yield, arguments, arg, Alias,
 IfExp,
 MatchValue, MatchSingleton, MatchSequence, MatchMapping, MatchAs, MatchOr,
-MatchClass,
+MatchClass, Coalesce,
 TypeAlias, TypeAssert, TypeNonNull, TypeQuery, Await, Go, Defer, Select,
 SelectCase, ChanType, Switch, SwitchCase, Labeled, ListComp, DictComp, SetComp,
 GenExpr, Comprehension, Instanceof, ConceptDef, ConstexprDecl,
@@ -73,6 +75,8 @@ TypeName, TypeLiteral, TypeOptional, TypeUnion, TypeIntersect, TypeKeyof,
 TypeConditional, TypeMapped, TypeInfer, TypeTemplate, ChanRecv, ChanSend,
 Try, ExceptHandler, Raise, With, WithItem, Del
 ```
+
+新语法相关字段：`For`/`While` 增加 `orelse`（循环 `else` 块）；`Attribute`/`Subscript`/`Call` 增加 `optional` 标志（`?.` 可选链）；`Dict.keys[i] == nullptr` 表示该条目是 `**` 展开；`MatchMapping` 增加 `rest`（`**rest` 绑定名）；`Coalesce` 表示 `??`。
 
 通过不同的宏参数展开：
 
@@ -151,3 +155,26 @@ void Assign::accept(Visitor& v) override { v.visitAssign(*this); }
 - 标量按类型输出。
 
 `repr()` 提供 Python 风格的紧凑表示。`xen ast <file>` 直接打印 `mod->dump()`。
+
+## 9. 通用节点 GenericNode（PEG 解析产出）
+
+`peg` 模块不依赖编译期节点类，而是构造 `ast::GenericNode`（继承 `AST`）：
+
+```cpp
+class GenericNode : public AST {
+public:
+    std::string tag;                                   // 节点类型名（如 "Let"、"Call"）
+    std::vector<std::string> fieldNames;               // 字段顺序
+    std::map<std::string, FieldValue> fieldValues;     // 动态字段
+    std::shared_ptr<std::string> source;               // 原文（共享，.text/.byte_* 用）
+    std::string filename;                              // 源文件名
+    int64_t startOffset = -1, endOffset = -1;          // 0-based 码点偏移
+    ...
+    void addField(const std::string& name, const FieldValue& v);
+};
+```
+
+- `clsName()` 返回 `tag`，`fields()/children()/getField()/setField()` 按动态字段实现，因此可直接被 `ast.dump/walk/NodeVisitor` 等脚本侧 AST 接口消费；
+- `Visitor::visitGeneric` 默认遍历子节点，脚本侧 `NodeVisitor.visit_<tag>` 可处理自定义类型；
+- 脚本对象（`ObjType::AstNode`）暴露统一位置属性：`type/kind`、`line/col/end_line/end_col`、`start/end/span`、`text`、`filename/source`（`GenericNode` 返回源文件名，普通 AST 节点为 `None`）、`byte_start/byte_end`（按 `utf8ByteOffset` 换算）、`_fields/_field_types`、`children`、`dump()`、`repr()`，以及任意字段名读取；
+- 行列 1-based 按码点，`start/end/span` 0-based 按码点，`byte_*` 按 UTF-8 字节——与 `re` 偏移、IR 位置表、`sourcemap` 同一口径。

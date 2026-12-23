@@ -147,6 +147,34 @@ import demo                      # 也可整模块导入，用 demo.hello(...)
 作用域规则与语言一致：函数/类/接口体开新作用域（形参先入集合），`if`/`try`/`for`/`while`/
 `with`/`match` 子块与所在作用域同级。
 
+### 3.1 包 / 命名空间模型与相对导入
+
+除 `.xe` 包外，普通源码目录也按包模型解析：
+
+| 形态 | 解析 |
+|------|------|
+| 文件模块 `<name>.x` | `import <name>` 编译并执行该文件 |
+| 常规包 `<pkg>/__init__.x` | `import pkg` 执行 `__init__.x`；`pkg.a` 对应 `pkg/a.x` 或 `pkg/a/__init__.x` |
+| 命名空间包（目录无 `__init__.x`） | 目录存在时合成空模块，`import ns.n1` 直接挂接子模块 |
+
+相对导入（相对于当前文件所在包）：
+
+```python
+from . import helper          # 同包模块
+from .helper import bump      # 同包模块的名字
+from ..helper import relval   # 上一级包
+import .helper as h           # 相对 import 形式
+```
+
+- `import pkg.a` 会把顶层包名 `pkg` 绑进当前作用域，并把子模块挂到 `pkg.a` 属性；`from pkg.sub import deep` 直接绑定子模块；
+- 同目录 `.x` 与搜索目录仍按绝对名查找；命名空间目录不会遮蔽同名的已安装包/原生包；
+- 循环导入使用「先登记占位模块、再执行模块体」机制：模块内函数可在调用时访问对方已完成的绑定。
+
+### 3.2 导出控制与模块自省
+
+- `from m import *`：若模块定义 `__all__ = ["name", ...]` 则只导入其中名字（非字符串/非列表抛 `ImportError`）；无 `__all__` 时导入所有不以 `_` 开头的顶层绑定。
+- 模块自省：`dir(mod)` / `getattr(mod, name)` 可枚举和读取模块常量、函数、类、interface、concept 与类型别名；`__name__` / `__file__` 见 [语言参考](LANGUAGE.md#82-模块自省__name__--__file__)。
+
 ### 原生包（`native: true`）
 
 API 由 C++ 扩展 `.so` 提供、没有 `.x` 导出面的包，称**原生包**。清单里标记：
@@ -219,7 +247,7 @@ $X_HOME/
 
 `import` 的解析顺序：
 
-1. **内置模块**（30 个，`sql`/`registry` 等）
+1. **内置模块**（40 个模块名，含 `sql`/`registry` 与能力层 `peg`/`quote`/`cordis`/`util`/`proxy`/`buildgraph`/`sourcemap` 等）
 2. **内嵌包**：`xen build` 焊入产物的 `embeddedPkgs`（离线可用的关键）
 3. **项目源码**：同目录 `.x` 文件
 4. **项目本地包**：`./.x/module/<name>/`

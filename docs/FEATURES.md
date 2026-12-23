@@ -24,6 +24,8 @@
 | 比较 | `==` `!=` `<` `<=` `>` `>=` `is` `is not` `in` `not in` |
 | 链式比较 | `0 <= x < 10`（Python 语义：逐段短路，中间值只求值一次） |
 | 布尔 | `and` `or` `not` |
+| 可选链 | `a?.b`、`a?[i]`、`a?(...)`：接收者为 `None`（或链已短路）时整条链求值为 `None`，不抛 `AttributeError`/`TypeError` |
+| 空值合并 | `a ?? b`：仅当 `a` 为 `None` 时求值并返回 `b`（`0`/`False`/`""` 不触发；可链式 `a ?? b ?? c` 取首个非 `None`；优先级低于 `or`、高于 `as`/条件表达式，右值短路） |
 | 增强赋值 | `+=` `-=` `*=` `/=` `//=` `%=` `**=` `<<=` `>>=` `&=` `\|=` `^=` |
 | 下标/切片 | `a[i]`、`a[1:]`、`a[::2]`、`a[1:5:2]` |
 
@@ -31,6 +33,7 @@
 
 - 标量：`int`（64 位）、`float`（double）、`bool`、`None`
 - 容器：`str`、`list`、`tuple`、`set`、`dict`（保序）、`range`、`bytearray` / `bytes`（字节数组）
+- 字典展开：`{**d1, "k": v, **d2}` 按书写顺序合并（后者覆盖同名键；不修改来源字典）
 - 对象字面量：`Object { name: "test", nested: [1, 2] }`
 - 切片表达式：`a[lower:upper:step]`（三段均可省略，支持负步长，如 `a[::-1]`）
 
@@ -39,9 +42,9 @@
 | 特性 | 示例 |
 |------|------|
 | 条件 | `if x > 10: ... elif x > 5: ... else: ...` |
-| 循环 | `for i in items: ...`、`while x > 0: ...` |
+| 循环 | `for i in items: ...`、`while x > 0: ...`；支持循环 `else:`（未被 `break` 中断时执行；`else` 内 `break`/`continue` 作用于外层循环） |
 | 中断 | `break`、`continue`、标签 break（`outer:` + `break outer`） |
-| 模式匹配 | `match x:` + `case 1:` / `case [a, b]:` / `case {"key": k}:` / `case _:` |
+| 模式匹配 | `match x:` + `case 1:` / `case [a, b]:` / `case {"key": k}:` / `case {"key": k, **rest}:`（剩余键收集进新字典）/ `case _:` |
 | 多分支 | `switch x:` + `case 1, 2:` / `default:` |
 | 断言 | `assert cond, "message"`（失败抛 `AssertionError`，可被捕获） |
 | 异常 | `try:` / `except T as e:` / `else:` / `finally:`、`raise X("msg")`、裸 `raise` 重抛 |
@@ -147,6 +150,7 @@ Exception
   `Base.method(self, ...)`，零运行时开销）；嵌套函数内可用显式两参形式 `super(Base, self)`
 - 参数属性：构造方法参数可标注 `private` / `public` / `readonly`，自动赋值给 `self`
 - 类变量注解与反射信息（`__annotations__` 风格）
+- 动态建类：`type(name, bases, dict)`（`bases` 为基类元组/列表，`dict` 中函数成为方法、其余成为类属性；继承基类并参与 `isinstance`/`issubclass`；`__init__` 形参自动推导 `__match_args__`）
 
 ## 5. 类型系统
 
@@ -159,7 +163,7 @@ Exception
 | 类型查询 | `typeof n` → `"int"` / `"float"` / `"str"` / `"bool"` / `"NoneType"` / `"list"` / `"tuple"` / `"dict"` / `"set"` |
 | 非空断言 | `u = n!` |
 | 联合/可选类型 | `z: int \| string = 1`、`T?` |
-| 类型别名 | `type MyInt = int`（编译期展开 + 运行时绑定：可作注解，也可当类型对象用于 `MyInt(5)` / `isinstance(x, MyInt)`） |
+| 类型别名 | `type MyInt = int`（编译期展开 + 运行时绑定：可作注解，也可当类型对象用于 `MyInt(5)` / `isinstance(x, MyInt)`；`import`/`dir`/`getattr` 可见） |
 | 高级类型 | `keyof`、`infer`、条件类型、映射类型、类型模板（AST/反射层） |
 | 概念约束 | `concept Numeric:` + `def f<T: Numeric>(x: T)`；`Numeric.__methods__` 返回概念要求的方法名列表（运行时自描述） |
 | 常量 | `constexpr LIMIT = 10 * 10`、`constexpr def ...` |
@@ -185,20 +189,25 @@ Exception
 
 ## 7. 模块与 I/O
 
-- `import os`、`from sys import argv`、`from m import (a, b)`（括号可跨行）、`import urllib.parse`
+- `import os`、`import os.path`、`from sys import argv`、`from m import (a, b)`（括号可跨行）、`import urllib.parse`
 - **import 2**：`from m import a, b` 精确导入包/模块的导出面；`src/export.x` 可导出函数、
   类、接口、boxing 类（`class Box(Integer)`）与常量；`export.x` 内重名报「导出名冲突」，
   与当前作用域已有名字冲突报「导入名冲突」——都在编译期直接失败，不做静默覆盖
-- 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径），
+- **包/命名空间模型**：相对导入 `from . import m`、`from .m import x`、`import .m`、`..` 上跳；
+  目录包 `<pkg>/__init__.x` 与无 `__init__.x` 的命名空间包；`import a.b` 逐级挂接命名空间；
+  循环导入用占位模块支持；支持 `from m import *`（优先 `__all__`，缺省导出不以 `_` 开头的公开名）
+- 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径）、
+  `dir(mod)`/`getattr(mod, name)` 枚举模块常量、函数、类、concept 与类型别名，
   因此 `if __name__ == "__main__": main()` 可直接使用
 - **40 个内置模块名**（满血版，含别名与愿望清单能力层，见 [标准库](api/STDLIB.md)）：
-  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`（共 30 个：基础 10 + 编码/哈希 5 + 数据结构 6 + 函数式与文本 7 + 数据库与注册表 2）
-  - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib.parse`
-  - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`
-  - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`
+  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`，另含 `os.path` 命名空间别名（基础 10 + 别名 1）
+  - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`（6 个）
+  - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`（6 个）
+  - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`（7 个）
   - 数据与配置：`sql`（内嵌 SQLite 3.49，Connection/Statement）、`registry`（类 Windows
-    根/子键/值树，global / project / `x-uid:` 临时注册表，SQLite WAL + 每进程独立连接）
-  - 愿望清单能力层：`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（`incremental`）、`sourcemap`
+    根/子键/值树，global / project / `x-uid:` 临时注册表，SQLite WAL + 每进程独立连接）（2 个）
+  - 愿望清单能力层：`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（`incremental`）、`sourcemap`（8 个模块名 / 7 个实现）
+  - 合计：基础 11 + 编码/哈希 6 + 数据结构 6 + 函数式与文本 7 + 数据与配置 2 + 能力层 8 = **40 个模块名**
 - 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
 - 标准输入输出：`print`、`input`
 
@@ -207,9 +216,12 @@ Exception
 - 类型转换：`int`、`float`、`str`、`bool`、`list`、`tuple`、`set`、`dict`、`range`、`bytearray`、`bytes`、`object`
 - 数学：`abs`、`round`、`pow`、`min`、`max`、`sum`
 - 序列：`sorted`、`reversed`、`enumerate`、`zip`、`map`、`filter`、`iter`、`next`、`all`、`any`
-- 反射：`type`（返回 `"<class 'int'>"` 形式的类型名）、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`
+- 反射：`type`（1 参返回类型对象，3 参 `type(name, bases, dict)` 动态建类）、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`
   - `isinstance(x, object)` / `issubclass(C, object)` 恒为真（`object` 作根类，虽然 `object()` 本身是造空实例的内置函数）
   - `isinstance` / `issubclass` 沿继承链识别装箱子类：`isinstance(Box(7), Integer)`、`issubclass(Box, Integer)` 成立；布尔与整数仍严格区分（`isinstance(True, int)` 为假）
+  - `issubclass(C, (A, B))` 支持类元组；非类参数一律抛 `TypeError`（不再静默返回 `False`）
+  - `type(name, bases, dict)`：`name` 须为字符串、`bases` 为类元组/列表、`dict` 为命名空间字典，否则 `TypeError`；等价于动态定义 `class`（含方法/属性/继承/`__match_args__`）
+  - `dir(mod)` / `getattr(mod, name)` 枚举模块导出面：常量、函数、类、interface、concept、类型别名
 - 类自描述属性：`C.__name__`、`C.__doc__`、`C.__annotations__`，以及 `C.__methods__`（仅 concept，方法名列表）、`C.__ops__`（任意类，重载运算符名列表）——均可经 `getattr` / `hasattr` 查询，`dir(C)` 可见
 - 字符串：`chr`、`ord`、`hex`、`oct`、`bin`、`format`
 - 元编程：`compile`、`exec`、`eval`、`locals`（当前帧局部变量快照字典）、`globals`（当前模块全局命名空间快照字典）、`ast.parse/dump/walk`、`tokenize.tokenize`
@@ -224,16 +236,16 @@ Exception
 | 字节码 IR | 每条指令有固定/变长编码，可 `xen ast --disasm` 查看 |
 | 栈式 VM | 每帧含局部变量槽、cell、栈、指令指针、defer 列表、异常表栈 |
 | JIT | 基于内嵌 SLJIT；x86-64 / x86-32 / arm64 / arm32 单后端（全平台可 JIT；32 位标量运算回退助手）；循环函数首调即编译、其余阈值可配（默认 8）；支持调用、全局读写、属性读写、下标、容器、迭代、整数/浮点运算与比较的本地代码生成（属性/全局读走单态 IC，引用计数内联）；三模式语义一致性测试 |
-| IR 序列化 | 二进制格式 `LAXIR\0` + 版本（当前 v4）+ 常量池/名字池/函数表等；v4 新增导出面、注册表种子、包名/版本、内嵌包段 |
+| IR 序列化 | 二进制格式 `LAXIR\0` + 版本（当前 **v6**）+ 常量池/名字池/函数表等；v4 新增导出面、注册表种子、包名/版本、内嵌包段，v5 增加仅关键字参数槽 `kwonlyStart`，v6 位置表记录 `(ip, line, col, endLine, endCol)`（反汇编/回溯/sourcemap 共用）；反序列化兼容 v3–v6 |
 | 独立打包 | `xen build` 将自身可执行文件 + IR + `LAXTRAIL` trailer 拼接；项目模式内嵌依赖与注册表种子 |
 | 包管理（xen） | `xen init/pack/install/add/search/info/publish/unpublish`：x.json / x.mod.json / x.lock.json 清单（npm 式 scripts/dependencies/registry）、`.xe` 二进制容器（元信息 + `.e` + 各平台 C++ 扩展按 arch 标记）、全局 `~/.x/module/` 安装、sha256 integrity 锁定、`.xgit/` 本地版本历史 |
-| import 2 | `from m import a, b` 精确导入；`src/export.x` 导出面支持函数/类/接口/boxing/常量；命名冲突（导出重名 / 导入与作用域冲突）直接编译报错；解析顺序：内置模块 → 内嵌包 → 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/` |
+| import 2 | `from m import a, b` 精确导入与 `from m import *`（按 `__all__` / 公开名）；`src/export.x` 导出面支持函数/类/接口/boxing/常量；相对 import、目录包（`__init__.x`）、命名空间包与循环导入；命名冲突（导出重名 / 导入与作用域冲突）直接编译报错；解析顺序：内置模块 → 内嵌包 → 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/` |
 | `_x_` 缓存 | 编译产物缓存在源码旁 `_x_/<entry>.e`（指纹 = 路径+mtime+size），全命中直接复用 |
 | SQL API | `sql` 模块（SQLite 3.49 内嵌单文件）：Connection/Statement、exec/query/prepare/bind/step |
 | 注册表 API | `registry` 模块（类 Windows 根/子键/值树）：global / project（x.json `registry` 段编译期焊入种子）/ `create_temp()` 临时 `x-uid:`；SQLite WAL + 每进程独立连接 |
 | 扩展 CLI | `lax_register_command` 注册全局指令，`xen cmd` 管理，`xen <name>` dlopen 派发 `lax_cmd_main` |
 | 发行版 | `x.install.sh` 一键安装（多镜像 + sha256）、`xen update` 自更新、CI 六平台自动发布 release（含 `latest.json` 清单） |
-| 错误诊断 | 带文件/行/列的 `XError`，运行时错误附调用回溯 |
+| 错误诊断 | 带文件/行/列的 `XError`；运行时错误附调用回溯，并按位置表列范围用 `^~~~` 标出出错 span（与反汇编源码范围、sourcemap 同一口径） |
 | 调试 | `--trace` 执行跟踪、`LAX_JIT_STATS=1` 编译统计（成功/失败原因）、`--jit-threshold N` 阈值调节、`LAX_JIT_DUMP` 编译诊断、`LAX_SAMPLE=1` 采样剖析、`LAX_PROF=1` 指令频次统计 |
 
 详见 [架构文档](ARCHITECTURE.md)。

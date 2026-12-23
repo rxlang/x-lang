@@ -72,6 +72,13 @@ JIT 三模式一致性比对是硬性门禁。
 | `src/alloc.cpp` | 小对象分配器（mmap 区域 + 尺寸类空闲链表） |
 | `src/builtins.cpp` | 内置函数与基础内置模块注册 |
 | `src/stdlib.cpp` | 满血标准库模块（json/hashlib/pathlib/…） |
+| `src/pegmod.cpp` | `peg` 模块：PEG 组合子解析器与 `GenericNode` 位置节点 |
+| `src/quotemod.cpp` | `quote` 模块：准引用片段、模板与 hygienic 重命名 |
+| `src/cordismod.cpp` | `cordis` 模块：插件框架（服务/事件/注入/fork/dispose） |
+| `src/utilmod.cpp` | `util` 模块：SPI `ServiceLoader` |
+| `src/proxymod.cpp` | `proxy` 模块：子类代理、动态代理与 AOP 拦截链 |
+| `src/buildgraphmod.cpp` | `buildgraph` / `incremental` 模块：增量构建 DAG、指纹与账本 |
+| `src/sourcemapmod.cpp` | `sourcemap` 模块：Source Map v3 生成、VLQ 与位置解码 |
 | `src/sampler.cpp` | `LAX_SAMPLE=1` 的 PC 采样剖析器 |
 | `src/ext_api.cpp`、`abi.h` | 扩展 ABI（含全局注册指令 `lax_register_command`） |
 | `src/pkg.{h,cpp}` | 包机制：清单读写、`.xe` 容器、`_x_` 缓存、C++ 扩展编译、路径解析 |
@@ -99,7 +106,10 @@ JIT 三模式一致性比对是硬性门禁。
   5. `jit.cpp` 的 `jitSupports()`（若不支持则明确排除）；
   6. 序列化 `serializeIR()` / `deserializeIR()`（若引入新字段）。
 - 二进制格式变更必须递增 `serializeIR()` 中的版本号，并保证向后兼容或明确不兼容
-  （当前 v4；`deserializeIR()` 接受 v3/v4，v3 的新段视为空，`ver > 4` 直接报错）。
+  （当前 **v6**：v4 包机制段、v5 仅关键字参数槽 `kwonlyStart`、v6 位置表 `(ip, line, col, endLine, endCol)`；
+  `deserializeIR()` 接受 v1–v6 并按版本条件读取，旧版本缺失字段用默认值，`ver > 6` 直接报错）。
+- 位置信息统一走 `IRFunc::lineTable`（`IRPos{ip, line, col, endLine, endCol}`，行列 1-based 按码点）：
+  反汇编源码范围、运行时错误插入符与 sourcemap 共用，新增代码生成路径时要写入准确范围。
 - `third_party/sqlite/sqlite3.c` 必须用 `$(TOOL_CC)` 按 **C** 编译（C++ 编译会因
   `new` 关键字、`void*` 转换等报大量错误），交叉目标要用对应 `$(CROSS)gcc`。
   `sqlite3.o` 同时要链进 `unit_tests`，否则单测链接失败。
@@ -122,13 +132,20 @@ JIT 三模式一致性比对是硬性门禁。
 
 - 全局函数：在 `builtins.cpp` 的 `registerBuiltins()` 中用 `vm.registerBuiltin("name", lambda)` 注册。
 - 内置模块：在 `createBuiltinModule()` 中按模块名创建 `ModuleObj`，用 `registerBuiltinInModule()` 注册函数；若新增模块名，还需更新 `compiler.cpp` 的 `isBuiltinModuleName()`。
-  - 需要独立源文件时参考 `sqlmod.cpp`：导出 `ModuleObj* createSqlRegistryModule(VM&, const std::string&)`，
-    在 `createBuiltinModule()` 顶部转发即可（`sql`/`registry` 就是这样接入的）。
-  - 类式 API（`Connection`/`Statement`/`Registry`）复用 `InstanceObj` + `setMethod` 注册方法，
+  - 需要独立源文件时参考 `sqlmod.cpp` / `buildgraphmod.cpp`：导出 `ModuleObj* createXxxModule(VM&)`，
+    在 `createBuiltinModule()` 顶部转发并在 `compiler.cpp::isBuiltinModuleName()` 登记（现有 `peg`/`quote`/`cordis`/`util`/`proxy`/`buildgraph`(`incremental`)/`sourcemap` 均如此接入）。
+  - 类式 API（`Connection`/`Statement`/`Registry`/`Graph`/`SourceMap` 等）复用 `InstanceObj` + `setMethod` 注册方法，
     句柄存在实例属性里，不新增 `ObjType`——这样与 JIT 完全解耦。
+  - **原生方法 lambda 不要捕获裸 `InstanceObj*`/`Value` 临时实例指针**：链式临时对象（如
+    `Builder().map_node(...)`、`g.get("x")`）在该调用前可能已被释放。把状态放进
+    `std::shared_ptr` 并让 lambda 只捕获状态（必要时通过 `FuncObj::data` 挂载），别名方法复用只捕获状态的辅助函数。
 - 新增包机制相关能力时注意三处联动：`pkg.h`（布局/清单结构）、`ir.cpp`（v4 段序列化）、
   `vm.cpp::builtinModule`（解析顺序：内嵌包 → 项目 → 全局）。
 - 内建类型方法：在 `obj.cpp` 对应类型的方法表中添加 `NativeMethod`。
+- JIT 属性/全局 IC 及引用计数内联代码位于 `jit_sljit.cpp`：改写值槽时必须**先给新值补引用、再释放旧对象**
+  （旧对象可能是该槽值的唯一持有者）；`g_sharedRefs` 非零时 IC 快路径必须退回慢路径。
+- 新增测试放 `tests/` 后，除直接跑通外要加入 `Makefile` 的功能测试列表与 JIT 一致性列表；
+  愿望清单相关测试：`closure_layer.x`、`syntax_wishes.x`、`pkgmodel/main.x`、`peg_parser.x`、`quote_codegen.x`、`dynamic_proxy.x`、`spi_loader.x`、`cordis.x`、`buildgraph.x`、`sourcemap.x`。
 
 ## 7. 扩展与平台适配
 

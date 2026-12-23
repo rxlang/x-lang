@@ -252,15 +252,18 @@ vm.builtins["int"]   = builtinTypeClass(ObjType::Int);
 // ... float/bool/list/tuple/set/dict/range
 ```
 
-这些对象可调用（执行转换）、可用于 `isinstance` 判断。
+这些对象可调用（执行转换）、可用于 `isinstance` 判断。`type(name, bases, dict)` 三参形式在运行时新建 `ClassObj`：校验参数类型后按 Python 语义把 `dict` 中函数值放入 `methods`、其余放入 `attrs`，并像 `class` 语句一样从 `__init__` 形参推导 `__match_args__`；`issubclass` 对非类参数抛 `TypeError` 并支持类元组。
 
 ## 9. 内置模块注册
 
-`createBuiltinModule(vm, name)` 按模块名创建 `ModuleObj` 并注册函数。基础模块
-（`sys` / `os` / `math` / `json` / `time` / `random` / `re` / `argparse` / `ast` /
-`tokenize`）在 `builtins.cpp`；满血版的其余 20 来个模块（`hashlib` / `base64` /
-`uuid` / `pathlib` / `collections` / `itertools` / `datetime` …）在
-`stdlib.cpp`，实现要点见 [标准库实现](STDLIB.md)。
+`createBuiltinModule(vm, name)` 按模块名创建 `ModuleObj` 并注册函数。当前共 40 个内置模块名：
+
+- 基础/内核模块（`sys` / `os` / `os.path` / `math` / `json` / `time` / `random` / `re` / `argparse` / `ast` / `tokenize`）在 `builtins.cpp`；
+- 满血模块（`hashlib` / `base64` / `binascii` / `uuid` / `urllib` / `urllib.parse` / `pathlib` / `collections` / `itertools` / `datetime` …）在 `stdlib.cpp`；
+- `sql` / `registry` 在 `sqlmod.cpp`；
+- 能力层 `peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph`（`incremental` 别名）/ `sourcemap` 分别在 `pegmod.cpp` / `quotemod.cpp` / `cordismod.cpp` / `utilmod.cpp` / `proxymod.cpp` / `buildgraphmod.cpp` / `sourcemapmod.cpp`。
+
+实现要点见 [标准库与能力层实现](STDLIB.md)。类式 API 统一采用 `InstanceObj` + `shared_ptr` 状态 + 闭包捕获，不新增 `ObjType`，与 JIT 解耦。
 
 模块由 `VM::builtinModule()` 惰性创建并缓存于 `builtinModules`。
 

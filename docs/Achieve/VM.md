@@ -165,7 +165,9 @@ Value VM::generatorNext(GeneratorObj* g);
   - `IRMOD_BUILTIN` → `builtinModule(name)`，惰性创建；
   - `IRMOD_FILE` → 执行对应模块函数得到 `ModuleObj`；
 - `builtinModule(name)`：调用 `createBuiltinModule()` 并缓存于 `builtinModules`；
-- 模块加载用 `modMutex` 保护，支持 goroutine 并发导入；
+- 模块加载用 `modMutex` 保护，支持 goroutine 并发导入；文件/包模块加载前先登记占位 `ModuleObj`（循环导入双方可看到模块对象），执行完成后填满导出绑定；
+- `OP_IMPORT_STAR`：读取模块 `__all__`（必须为字符串列表，否则 `ImportError`），缺省导出所有不以 `_` 开头的名字；通过 `ModuleObj::getGlobal` 加锁读取；
+- 模块运行时命名空间包含常量、函数、类、interface、concept 与类型别名（`dir`/`getattr` 直接读取模块全局表）；
 - **包模块回落**：`builtinModule(name)` 未命中内置模块时，依次尝试
   1. `prog->embeddedPkgs`（`xen build .` 焊入的依赖 `export.e` 字节）；
   2. 磁盘安装目录（`pkgFindInstalledExport`：项目 `.x/module/` → 全局 `$X_HOME/module/`）；
@@ -273,7 +275,7 @@ bool VM::dispatchException(Frame& frame, const Value& exc);
 
 - `XError`（含文件/行/列）用于编译期错误；`RuntimeError` 用于运行时；
 - `VM::callStack` 是 `thread_local vector<Frame*>`，每帧入栈/出栈；
-- `backtrace()` 从栈顶到栈底生成 `File "x", line N, in func` 格式文本；
+- `backtrace()` 从栈顶到栈底生成 `File "x", line N, in func` 格式文本；每帧位置取自 `fn->lineTable` 最后一条 `ip <= frame.ip` 的 `IRPos`，同时取出列 `col` 与范围跨度 `endCol-col`（同行为多字符 span），最内层帧的 `file/line/col/span` 供 CLI 打印 `^~~~` 插入符；
   - **文件名取帧所属模块的 `ModuleObj::path`**，不是主脚本名：子模块里的函数
     过去一律显示主脚本，导致「报错指向 `agent.x` 第 105 行，而那一行是空行」
     这类误导（行号来自子模块，文件名却来自主脚本）；
