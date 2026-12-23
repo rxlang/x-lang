@@ -351,8 +351,14 @@ extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitW
                         return fallback();
                     }
                     Obj* o = v.u.obj;
-                    if (o->type == ObjType::ExceptionObj || o->type == ObjType::Instance)
-                        return fallback();
+                    if (o->type == ObjType::ExceptionObj) return fallback();
+                    if (o->type == ObjType::Instance) {
+                        // 实例的 type() 就是它的类（无需进入通用 CallArgs 路径）
+                        ClassObj* c = static_cast<InstanceObj*>(o)->cls;
+                        if (!c) return commitCall(ctx, builtinTypeClass(ObjType::Instance));
+                        c->incref();   // shared object: Value(Obj*) takes ownership without incref
+                        return commitCall(ctx, Value(c));
+                    }
                     if (o->type == ObjType::ByteArray) {
                         Value cls;
                         const char* n = static_cast<ByteArrayObj*>(o)->frozen ? "bytes" : "bytearray";
@@ -360,6 +366,38 @@ extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitW
                         return commitCall(ctx, std::move(cls));
                     }
                     return commitCall(ctx, builtinTypeClass(o->type));
+                }
+                case JI_ISINSTANCE: {
+                    if (npos != 2) return fallback();
+                    bool r = isInstanceValue(*vm, st[posBase], st[posBase + 1]);
+                    return commitCall(ctx, Value(r));
+                }
+                case JI_HASATTR: {
+                    if (npos != 2) return fallback();
+                    const Value& nameV = st[posBase + 1];
+                    if (!nameV.isObj() || nameV.u.obj->type != ObjType::Str) return fallback();
+                    const std::string& nm = static_cast<StrObj*>(nameV.u.obj)->s;
+                    Value out;
+                    bool found = loadAttr(*vm, st[posBase], nm, out, nullptr, internUid(nm));
+                    return commitCall(ctx, Value(found));
+                }
+                case JI_GETATTR: {
+                    if (npos < 2 || npos > 3) return fallback();
+                    const Value& nameV = st[posBase + 1];
+                    if (!nameV.isObj() || nameV.u.obj->type != ObjType::Str) return fallback();
+                    const std::string& nm = static_cast<StrObj*>(nameV.u.obj)->s;
+                    Value out;
+                    if (loadAttr(*vm, st[posBase], nm, out, nullptr, internUid(nm)))
+                        return commitCall(ctx, std::move(out));
+                    if (npos == 3) {
+                        Value def = st[posBase + 2];
+                        return commitCall(ctx, std::move(def));
+                    }
+                    return fallback();   // 缺失且无默认：交回通用路径给统一 AttributeError
+                }
+                case JI_DIR: {
+                    if (npos != 1) return fallback();
+                    return commitCall(ctx, makeDirList(st[posBase]));
                 }
                 case JI_ITER: {
                     if (npos != 1) return fallback();

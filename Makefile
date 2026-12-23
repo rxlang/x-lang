@@ -180,7 +180,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -231,7 +231,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x; do \
 		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
 		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
 		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \

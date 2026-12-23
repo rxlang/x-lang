@@ -49,64 +49,75 @@ static void collectClassMethods(ClassObj* c, std::vector<std::string>& out,
     for (auto* b : c->bases) collectClassMethods(b, out, seen, depth + 1);
 }
 
-// 调用原方法：从 target 上取同名方法
+// 调用原方法：从 target 上取同名方法（methodUid 预计算，免每次 intern）
 static Value callTargetMethod(VM& vm, const Value& target, const std::string& method,
-                              const std::vector<Value>& args) {
+                              uint32_t methodUid, const std::vector<Value>& args) {
     if (!(target.isObj() && target.u.obj->type == ObjType::Instance))
         throw RuntimeError(strfmt("NotImplementedError: 动态代理方法 '", method,
                                   "' 没有可继续的原实现"));
     Value mv;
-    if (!loadAttr(vm, target, method, mv))
+    Value self;
+    if (!loadAttr(vm, target, method, mv, &self, methodUid))
         throw RuntimeError(strfmt("NotImplementedError: 原对象没有方法 '", method, "'"));
     CallArgs ca;
+    ca.pos.reserve(args.size() + (self.isNone() ? 0 : 1));
+    if (!self.isNone()) ca.pos.push_back(self);
     for (auto& a : args) ca.pos.push_back(a);
     return vm.callValue(mv, ca);
 }
 
-static Value makeProceedFunc(const Value& target, const std::string& method,
-                             const std::vector<Value>& originalArgs) {
+static Value makeProceedFunc(const Value& target, const Value& methodStr,
+                             uint32_t methodUid, const std::vector<Value>& originalArgs) {
     auto* fn = new FuncObj();
     fn->name = "proceed";
     struct St {
         Value target;
-        std::string method;
+        Value methodStr;
+        uint32_t methodUid;
         std::vector<Value> args;
     };
     auto st = std::make_shared<St>();
     st->target = target;
-    st->method = method;
+    st->methodStr = methodStr;
+    st->methodUid = methodUid;
     st->args = originalArgs;
     fn->native = [st](VM& vm, CallArgs& a) -> Value {
-        if (a.pos.empty()) return callTargetMethod(vm, st->target, st->method, st->args);
+        const std::string& method = st->methodStr.as<StrObj>()->s;
+        if (a.pos.empty())
+            return callTargetMethod(vm, st->target, method, st->methodUid, st->args);
         // proceed() 无参沿用原参数；proceed(a, b) 或 proceed([a, b]) 都接受
         if (a.pos.size() == 1 && a.pos[0].isObj() &&
             a.pos[0].u.obj->type == ObjType::List)
-            return callTargetMethod(vm, st->target, st->method, a.pos[0].as<ListObj>()->items);
-        return callTargetMethod(vm, st->target, st->method, a.pos);
+            return callTargetMethod(vm, st->target, method, st->methodUid,
+                                    a.pos[0].as<ListObj>()->items);
+        return callTargetMethod(vm, st->target, method, st->methodUid, a.pos);
     };
     return Value(fn);
 }
 
 static Value callHandler(VM& vm, const Value& handler, const Value& proxy,
-                         const std::string& method, const std::vector<Value>& args,
+                         const Value& methodStr, const std::vector<Value>& args,
                          const Value& proceed) {
     auto* argsList = new ListObj();
+    argsList->items.reserve(args.size());
     for (auto& a : args) argsList->items.push_back(a);
     // Java InvocationHandler 风格：对象带 invoke 方法 → invoke(proxy, method, args)
     if (handler.isObj() && handler.u.obj->type == ObjType::Instance) {
         Value invokeM;
-        if (loadAttr(vm, handler, "invoke", invokeM)) {
+        if (loadAttr(vm, handler, "invoke", invokeM, nullptr, LAX_UID("invoke"))) {
             CallArgs ca;
+            ca.pos.reserve(3);
             ca.pos.push_back(proxy);
-            ca.pos.push_back(Value(new StrObj(method)));
+            ca.pos.push_back(methodStr);
             ca.pos.push_back(Value(argsList));
             return vm.callValue(invokeM, ca);
         }
     }
     // 函数式 handler：fn(proxy, method, args, proceed)
     CallArgs ca;
+    ca.pos.reserve(4);
     ca.pos.push_back(proxy);
-    ca.pos.push_back(Value(new StrObj(method)));
+    ca.pos.push_back(methodStr);
     ca.pos.push_back(Value(argsList));
     ca.pos.push_back(proceed);
     return vm.callValue(handler, ca);
@@ -124,11 +135,14 @@ static void installProxyMethods(VM& vm, InstanceObj* inst, const Value& handler,
     for (auto& m : methods) {
         auto* fn = new FuncObj();
         fn->name = m;
-        fn->native = [selfV, handler, target, m](VM& vm2, CallArgs& a) -> Value {
-            Value proceed = makeProceedFunc(target, m, a.pos);
-            return callHandler(vm2, handler, selfV, m, a.pos, proceed);
+        uint32_t methodUid = internUid(m);
+        // 方法名字符串在代理方法上共享一份（只读；省每次调用的 StrObj 分配与拷贝）
+        Value methodStr = Value(new StrObj(m));
+        fn->native = [selfV, handler, target, methodUid, methodStr](VM& vm2, CallArgs& a) -> Value {
+            Value proceed = makeProceedFunc(target, methodStr, methodUid, a.pos);
+            return callHandler(vm2, handler, selfV, methodStr, a.pos, proceed);
         };
-        inst->setAttr(internUid(m), Value(fn));
+        inst->setAttr(methodUid, Value(fn));
     }
 }
 
@@ -169,12 +183,16 @@ static Value makeProxyImpl(VM& vm, const Value& target, const Value& handler,
         auto* ga = new FuncObj();
         ga->name = "__getattr__";
         ga->native = [selfV, handler, target](VM& vm2, CallArgs& a) -> Value {
-            std::string m = a.pos.empty() ? std::string() : argStr(a.pos[0]);
+            // BoundMethod 统一注入 self：pos = [self, name]（兼容极少数只传 name 的直调）
+            std::string m = a.pos.size() >= 2 ? argStr(a.pos[1])
+                          : (a.pos.empty() ? std::string() : argStr(a.pos[0]));
             auto* fn = new FuncObj();
             fn->name = m;
-            fn->native = [selfV, handler, target, m](VM& vm3, CallArgs& ca) -> Value {
-                Value proceed = makeProceedFunc(target, m, ca.pos);
-                return callHandler(vm3, handler, selfV, m, ca.pos, proceed);
+            uint32_t methodUid = internUid(m);
+            Value methodStr = Value(new StrObj(m));
+            fn->native = [selfV, handler, target, methodUid, methodStr](VM& vm3, CallArgs& ca) -> Value {
+                Value proceed = makeProceedFunc(target, methodStr, methodUid, ca.pos);
+                return callHandler(vm3, handler, selfV, methodStr, ca.pos, proceed);
             };
             return Value(fn);
         };
@@ -262,6 +280,8 @@ ModuleObj* createProxyModule(VM& vm) {
         h->native = [st](VM& vm3, CallArgs& ha) -> Value {
             if (ha.pos.size() < 4) return Value();
             std::string method = argStr(ha.pos[1]);
+            uint32_t methodUid = internUid(method);
+            Value methodStr = ha.pos[1];
             // ha.pos[2] 是 args 列表；转成 vector 交给子过程
             std::vector<Value> args;
             if (ha.pos[2].isObj() && ha.pos[2].u.obj->type == ObjType::List)
@@ -269,7 +289,7 @@ ModuleObj* createProxyModule(VM& vm) {
             std::function<Value(size_t, const std::vector<Value>&)> runChain;
             runChain = [&](size_t idx, const std::vector<Value>& curArgs) -> Value {
                 if (idx >= st->advices.size())
-                    return callTargetMethod(vm3, st->target, method, curArgs);
+                    return callTargetMethod(vm3, st->target, method, methodUid, curArgs);
                 // 构造 next 回调，交给当前 advice
                 auto* next = new FuncObj();
                 next->name = "next";
@@ -291,8 +311,10 @@ ModuleObj* createProxyModule(VM& vm) {
                     return ns->chain(ns->idx, na.pos);
                 };
                 CallArgs ca;
-                ca.pos.push_back(Value(new StrObj(method)));
+                ca.pos.reserve(3);
+                ca.pos.push_back(methodStr);
                 auto* argList = new ListObj();
+                argList->items.reserve(curArgs.size());
                 for (auto& x : curArgs) argList->items.push_back(x);
                 ca.pos.push_back(Value(argList));
                 ca.pos.push_back(Value(next));

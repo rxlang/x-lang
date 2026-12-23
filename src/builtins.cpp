@@ -257,173 +257,68 @@ void registerBuiltins(VM& vm) {
     vm.registerBuiltin("isinstance", [](VM& vm2, CallArgs& a) -> Value {
         Value obj = argAt(a, 0, "obj");
         Value clsV = argAt(a, 1, "class");
-        // 元组形式 isinstance(x, (a, b))
-        if (clsV.isObj() && clsV.u.obj->type == ObjType::Tuple) {
-            for (auto& c : clsV.as<TupleObj>()->items) {
-                CallArgs ca;
-                ca.pos.push_back(obj);
-                ca.pos.push_back(c);
-                Value isinst;
-                if (!vm2.builtins.get(LAX_UID("isinstance"), isinst)) return Value(false);
-                Value r = vm2.callValue(isinst, ca);
-                if (truthy(r)) return Value(true);
-            }
-            return Value(false);
-        }
-        // object 作为「根类」：内置 `object` 是函数（object() 造空实例），
-        // 但 isinstance(x, object) 按语义应对任何值成立——在类型检查前拦截。
-        if (clsV.isObj() && clsV.u.obj->type == ObjType::Func &&
-            clsV.as<FuncObj>()->name == "object") return Value(true);
-        if (!clsV.isObj() || clsV.u.obj->type != ObjType::Class)
-            vm2.runtimeError("isinstance() 的第二个参数必须是类型");
-        auto* target = clsV.as<ClassObj>();
-        // 内建异常对象按类型链匹配（ValueError 实例的 isinstance 走类链）
-        if (target->isException && obj.isObj() && obj.u.obj->type == ObjType::ExceptionObj)
-            return Value(excTypeMatch(obj, target->name));
-        // 概念（结构化类型）：对象具备 concept 声明的方法集即视为其实例
-        if (target->isConcept)
-            return Value(typeCheckDesc(vm2, target->name, obj));
-        if (target->isBuiltin) {
-            switch (target->builtinType) {
-                case (int)ObjType::Int:
-                    return Value((obj.isInt() && !obj.isBool()) ||
-                                 inheritsBuiltinScalar(obj, (int)ObjType::Int));
-                case (int)ObjType::Float:
-                    return Value(obj.isFloat() || inheritsBuiltinScalar(obj, (int)ObjType::Float));
-                case (int)ObjType::Bool:
-                    return Value(obj.isBool() || inheritsBuiltinScalar(obj, (int)ObjType::Bool));
-                case (int)ObjType::NoneType: return Value(obj.isNone());
-                case (int)ObjType::Str:
-                    return Value((obj.isObj() && obj.u.obj->type == ObjType::Str) ||
-                                 inheritsBuiltinScalar(obj, (int)ObjType::Str));
-                case (int)ObjType::List:
-                    return Value(obj.isObj() && obj.u.obj->type == ObjType::List);
-                case (int)ObjType::Tuple:
-                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Tuple);
-                case (int)ObjType::Dict:
-                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Dict);
-                case (int)ObjType::Set:
-                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Set);
-                case (int)ObjType::ByteArray: {
-                    if (!obj.isObj() || obj.u.obj->type != ObjType::ByteArray) return Value(false);
-                    // bytes 与 bytearray 互不 isinstance（Python 里 bytes 是 bytearray 的"子类"，
-                    // 但两者内容类型不同，这里按可变性严格区分更不容易踩坑）
-                    return Value(target->name == "bytes" ? obj.as<ByteArrayObj>()->frozen
-                                                          : !obj.as<ByteArrayObj>()->frozen);
-                }
-                case (int)ObjType::Func:
-                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Func);
-                case (int)ObjType::Module:
-                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Module);
-                default: return Value(false);
-            }
-        }
-        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
-            auto* inst = obj.as<InstanceObj>();
-            if (target->isInterface) {
-                // 接口：检查类的 interfaces / bases
-                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    for (auto& in : c->interfaces)
-                        if (in == target->name) return true;
-                    for (auto* b : c->bases)
-                        if (b == target || find(b)) return true;
-                    return false;
-                };
-                return Value(inst->cls && find(inst->cls));
-            }
-            std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                if (c == target) return true;
-                for (auto* b : c->bases)
-                    if (find(b)) return true;
-                return false;
-            };
-            return Value(inst->cls && find(inst->cls));
-        }
-        return Value(false);
+        return Value(isInstanceValue(vm2, obj, clsV));
     });
 
     vm.registerBuiltin("issubclass", [](VM& vm, CallArgs& a) -> Value {
         Value c = argAt(a, 0, "class");
         Value t = argAt(a, 1, "class");
-        // 宽松不静默：第一个参数必须是类（元组形式下也先校验）
-        if (!c.isObj() || c.u.obj->type != ObjType::Class)
-            vm.runtimeError("TypeError: issubclass() 的第一个参数必须是类");
-        // 元组形式 issubclass(C, (A, B))，与 isinstance(x, (A, B)) 对称
-        if (t.isObj() && t.u.obj->type == ObjType::Tuple) {
-            for (auto& e : t.as<TupleObj>()->items) {
-                // 元组元素也必须是类（或 object 根类）
-                bool elemOk = (e.isObj() && e.u.obj->type == ObjType::Class) ||
-                              (e.isObj() && e.u.obj->type == ObjType::Func &&
-                               e.as<FuncObj>()->name == "object");
-                if (!elemOk)
-                    vm.runtimeError("TypeError: issubclass() 的第二个参数必须是类或类的元组");
-                CallArgs ca;
-                ca.pos.push_back(c);
-                ca.pos.push_back(e);
-                Value fn;
-                if (!vm.builtins.get(LAX_UID("issubclass"), fn)) return Value(false);
-                if (truthy(vm.callValue(fn, ca))) return Value(true);
-            }
-            return Value(false);
-        }
-        // object 作为根类：issubclass(任意类, object) 成立（含内建类型与装箱类）
-        if (t.isObj() && t.u.obj->type == ObjType::Func &&
-            t.as<FuncObj>()->name == "object") return Value(true);
-        if (!t.isObj() || t.u.obj->type != ObjType::Class)
-            vm.runtimeError("TypeError: issubclass() 的第二个参数必须是类或类的元组");
-        auto* cls = c.as<ClassObj>();
-        auto* target = t.as<ClassObj>();
-        if (target->isBuiltin) {
-            // 先看是否同一内建类型；内建标量类（Integer/Double/...）再按其
-            // builtinType 沿 cls 的继承链匹配，使 class Box(Integer) 被识别。
-            if (cls == target) return Value(true);
-            if (target->builtinType >= 0) {
-                std::function<bool(ClassObj*)> walk = [&](ClassObj* x) -> bool {
-                    if (!x) return false;
-                    if (x->isBuiltin && x->builtinType == target->builtinType) return true;
-                    for (auto* b : x->bases) if (walk(b)) return true;
-                    return false;
-                };
-                return Value(walk(cls));
-            }
-            return Value(false);
-        }
-        if (cls->isBuiltin) return Value(false);
-        std::function<bool(ClassObj*)> find = [&](ClassObj* x) -> bool {
-            if (x == target) return true;
-            for (auto* b : x->bases) if (find(b)) return true;
-            return false;
-        };
-        return Value(find(cls));
+        return Value(isSubclassValue(vm, c, t));
     });
 
     vm.registerBuiltin("hasattr", [](VM& vm2, CallArgs& a) -> Value {
+        Value obj = argAt(a, 0, "obj");
+        Value nameV = argAt(a, 1, "name");
         Value out;
-        return Value(loadAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")), out));
+        // 名字是字符串时直接取 StrObj 内的 std::string，避免复制 + 再 intern
+        if (nameV.isObj() && nameV.u.obj->type == ObjType::Str) {
+            const std::string& nm = nameV.as<StrObj>()->s;
+            return Value(loadAttr(vm2, obj, nm, out, nullptr, internUid(nm)));
+        }
+        return Value(loadAttr(vm2, obj, strValue(nameV), out));
     });
     vm.registerBuiltin("getattr", [](VM& vm2, CallArgs& a) -> Value {
+        Value obj = argAt(a, 0, "obj");
+        Value nameV = argAt(a, 1, "name");
         Value out;
-        if (loadAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")), out))
-            return out;
+        bool found = false;
+        if (nameV.isObj() && nameV.u.obj->type == ObjType::Str) {
+            const std::string& nm = nameV.as<StrObj>()->s;
+            found = loadAttr(vm2, obj, nm, out, nullptr, internUid(nm));
+        } else {
+            found = loadAttr(vm2, obj, strValue(nameV), out);
+        }
+        if (found) return out;
         if (a.pos.size() >= 3)
             return a.pos[2];
         if (a.has("default")) return a.get("default", 2, Value());
-        vm2.runtimeError(strfmt("AttributeError: ", strValue(argAt(a, 1, "name"))));
+        vm2.runtimeError(strfmt("AttributeError: ", strValue(nameV)));
     });
     vm.registerBuiltin("setattr", [](VM& vm2, CallArgs& a) -> Value {
-        storeAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")), argAt(a, 2, "value"));
+        Value obj = argAt(a, 0, "obj");
+        Value nameV = argAt(a, 1, "name");
+        Value val = argAt(a, 2, "value");
+        if (nameV.isObj() && nameV.u.obj->type == ObjType::Str) {
+            const std::string& nm = nameV.as<StrObj>()->s;
+            storeAttr(vm2, obj, nm, val, internUid(nm));
+        } else {
+            storeAttr(vm2, obj, strValue(nameV), val);
+        }
         return Value();
     });
     vm.registerBuiltin("delattr", [](VM& vm2, CallArgs& a) -> Value {
-        // 与 del obj.attr 共用同一套语义（实例 / 模块 / 类）
-        delAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")));
+        Value obj = argAt(a, 0, "obj");
+        Value nameV = argAt(a, 1, "name");
+        if (nameV.isObj() && nameV.u.obj->type == ObjType::Str) {
+            const std::string& nm = nameV.as<StrObj>()->s;
+            delAttr(vm2, obj, nm, internUid(nm));
+        } else {
+            delAttr(vm2, obj, strValue(nameV));
+        }
         return Value();
     });
     vm.registerBuiltin("dir", [](VM&, CallArgs& a) -> Value {
-        auto names = dirOf(argAt(a, 0, "object"));
-        auto* r = new ListObj();
-        for (auto& n : names) r->items.push_back(Value(new StrObj(n)));
-        return Value(r);
+        return makeDirList(argAt(a, 0, "object"));
     });
     vm.registerBuiltin("callable", [](VM&, CallArgs& a) -> Value {
         Value v = argAt(a, 0, "obj");
@@ -1530,20 +1425,13 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             visitorCls->name = "NodeVisitor";
             visitorCls->isBuiltin = true;
             // 调用 loadAttr 得到的方法（可能是 BoundMethod 或裸 FuncObj）。
-            // 注意：VM 对 BoundMethod 包装的 native 方法不自动注入 self（假定
-            // native 已捕获 self），故此处显式拆开并按需补 self；字节码 BoundMethod
-            // 则会自动注入 self，不能再重复传。
+            // BoundMethod 现在统一注入 self（字节码与原生方法同一约定），
+            // 所以直接带上用户参数调用即可；裸 FuncObj（实例属性上的原生闭包）
+            // 仍按显式 self 传参。
             auto callVisitorMethod = [](VM& v, const Value& self, const Value& node,
                                         const Value& fn) -> Value {
                 CallArgs ca;
                 if (fn.isObj() && fn.u.obj->type == ObjType::BoundMethod) {
-                    auto* bm = fn.as<BoundMethodObj>();
-                    if (bm->func.isObj() && bm->func.u.obj->type == ObjType::Func &&
-                        bm->func.as<FuncObj>()->native) {
-                        ca.pos.push_back(bm->self);
-                        ca.pos.push_back(node);
-                        return v.callValue(bm->func, ca);
-                    }
                     ca.pos.push_back(node);
                     return v.callValue(fn, ca);
                 }

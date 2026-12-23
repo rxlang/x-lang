@@ -4,6 +4,16 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-23（高级特性专项性能优化：box / 反射 / PEG / quote / proxy / sourcemap / cordis / buildgraph）
+
+对高级特性模块做专项采样与性能优化（新增 `bench/run_adv.sh` 与 8 个基准），同时修复优化过程中暴露的语义缺陷：
+
+- **PEG**：新增轻量 ECMAScript 子集正则引擎 `src/fast_regex.h`（字节码 + 线程本地回溯栈零堆分配），`peg.regex` 热路径优先走 `FastRegex`，不支持的特性自动回退 `std::regex`；与 libstdc++ `std::regex` 差分 17750 次 0 差异（对齐 `.` 不匹配 `\r`、子区间 `\b`/`\B`、`\c` 回退等语义）。`ParseCtx` 惰性构建行列/码点前缀与 `arena`/源串；`seq`/`many` 预留容量并修正失败路径泄漏；`node` 捕获直写字段；深度守卫改 RAII；源码按引用传递。解释器/JIT 均 63/64ms → 13/13ms（约 4.9×）。
+- **box / 反射**：`ClassObj` 缓存拆箱标量类型、运算符重载位图与 `dir()` 结果（成员变更失效）；`unboxValue` 返回指针并防自引用；反射内建抽出共享核心与 uid 热路径，JIT 新增 `isinstance/hasattr/getattr/dir` 特化并让 `type` 支持 `Instance`；`DictObj` 增加 `setStr/getStr`、`CallArgs` 增加 `const char*` 重载。box 解释器/JIT 126/94ms → 79/46ms，反射 111/89ms → 73/36ms。
+- **quote / proxy / sourcemap / cordis / buildgraph**：`Fragment`、`SourceMap`、`Node`、`Graph` 等方法提升为类级共享；`quote` 减少字典复制并启用字符串视图重写；`proxy` 共享方法名/uid 并在转发原生目标时保留 `methodSelf`；`sourcemap` 映射索引化、共享只读字符串、VLQ 查表与有序快路径；`cordis` 增加内联监听器缓冲、单锁收集与叶节点快路径；`buildgraph` 增加 id 下标索引、缓存节点字符串 `Value`、下标数组 + 前向星 + 最小堆拓扑排序。各基准提升 1.15×–1.56×。
+- **修复**：`getIndex` 对实例属性上的 native `__getitem__` 误注入 self，导致 `collections.Counter` 下标取值错误；`BoundMethod` 统一注入 self 修复原生类方法取成值再调用；装箱自引用拆箱死循环。
+- **测试与文档**：新增 `tests/adv_opt.x`（39 条断言，接入功能测试与 JIT 三模式一致性列表）与 `bench/{box,refl,peg,quote,proxy,smap,cordis,bgraph}.x`、`bench/run_adv.sh`；`docs/PERF.md` 新增 §7 记录前后基准与实现细节。`make test` 全绿，ASan/UBSan 抽检无报告。
+
 ### 2026-12-23（静动混合代码审查：语义 / UB / 生命周期修复）
 
 对解释器、编译器与 JIT 全链路做静态逐文件审查 + 动态差分与 ASan/UBSan 验证，修复以下缺陷：

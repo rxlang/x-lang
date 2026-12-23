@@ -47,6 +47,10 @@ enum JitIntrinsic : uint8_t {
     JI_ALL,          // all(iterable)
     JI_ANY,          // any(iterable)
     JI_OBJECT,       // object()
+    JI_ISINSTANCE,   // isinstance(x, cls)
+    JI_HASATTR,      // hasattr(obj, name)
+    JI_GETATTR,      // getattr(obj, name[, default])
+    JI_DIR,          // dir(x)
     // ---- 内建类型构造器（ClassObj，builtinTypeClass）----
     JI_CLASS_INT,
     JI_CLASS_FLOAT,
@@ -160,6 +164,10 @@ inline JitIntrinsic jitIntrinsicForBuiltinName(const std::string& n) {
     if (n == "all") return JI_ALL;
     if (n == "any") return JI_ANY;
     if (n == "object") return JI_OBJECT;
+    if (n == "isinstance") return JI_ISINSTANCE;
+    if (n == "hasattr") return JI_HASATTR;
+    if (n == "getattr") return JI_GETATTR;
+    if (n == "dir") return JI_DIR;
     return JI_NONE;
 }
 

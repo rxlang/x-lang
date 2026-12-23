@@ -410,22 +410,18 @@ void VM::opLoadAttr(Frame& f, uint32_t nameIdx) {
         if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
             auto* inst = obj.as<InstanceObj>();
             if (inst->cls) {
-                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find(LAX_UID("__getattr__"));
-                    if (it != c->methods.end()) {
-                        BoundMethodObj* bm = new BoundMethodObj();
-                        bm->self = obj;
-                        bm->func = it->second;
-                        Value bmv(bm);
-                        CallArgs ca;
-                        ca.pos.push_back(Value(makeStr(name)));
-                        out = callValue(bmv, ca);
-                        return true;
-                    }
-                    for (auto* b : c->bases) if (find(b)) return true;
-                    return false;
-                };
-                if (inst->cls && find(inst->cls)) { opPush(f, out); return; }
+                Value ga;
+                if (findClassMethodUid(inst->cls, LAX_UID("__getattr__"), ga)) {
+                    BoundMethodObj* bm = new BoundMethodObj();
+                    bm->self = obj;
+                    bm->func = ga;
+                    Value bmv(bm);
+                    CallArgs ca;
+                    ca.pos.push_back(Value(makeStr(name)));
+                    out = callValue(bmv, ca);
+                    opPush(f, out);
+                    return;
+                }
             }
         }
         throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
@@ -450,26 +446,19 @@ void VM::opLoadMethod(Frame& f, uint32_t nameIdx) {
         if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
             auto* inst = obj.as<InstanceObj>();
             if (inst->cls) {
-                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find(LAX_UID("__getattr__"));
-                    if (it != c->methods.end()) {
-                        BoundMethodObj* bm = new BoundMethodObj();
-                        bm->self = obj;
-                        bm->func = it->second;
-                        Value bmv(bm);
-                        CallArgs ca;
-                        ca.pos.push_back(Value(makeStr(name)));
-                        out = callValue(bmv, ca);
-                        return true;
-                    }
-                    for (auto* b : c->bases) if (find(b)) return true;
-                    return false;
-                };
-                if (find(inst->cls)) {
+                Value ga;
+                if (findClassMethodUid(inst->cls, LAX_UID("__getattr__"), ga)) {
+                    BoundMethodObj* bm = new BoundMethodObj();
+                    bm->self = obj;
+                    bm->func = ga;
+                    Value bmv(bm);
+                    CallArgs ca;
+                    ca.pos.push_back(Value(makeStr(name)));
+                    out = callValue(bmv, ca);
                     if (out.isObj() && out.u.obj->type == ObjType::BoundMethod) {
-                        auto* bm = out.as<BoundMethodObj>();
-                        opPush(f, bm->func);
-                        opPush(f, bm->self);
+                        auto* bm2 = out.as<BoundMethodObj>();
+                        opPush(f, bm2->func);
+                        opPush(f, bm2->self);
                     } else {
                         opPush(f, out);
                         opPush(f, Value());
@@ -1529,15 +1518,15 @@ Value VM::callValueImpl(const Value& callable, CallArgs& args) {
             auto* bm = static_cast<BoundMethodObj*>(o);
             if (bm->func.isObj() && bm->func.u.obj->type == ObjType::Func) {
                 auto* f = bm->func.as<FuncObj>();
-                if (f->native) {
-                    // native 方法 self 已闭包捕获
-                    return f->native(*this, args);
-                }
-                // bytecode 方法：self 作为第一个参数
+                // 字节码与原生类方法统一约定：self 作为第 0 个位置参数。
+                // 原先 native 分支不注入 self，导致 `m = obj.method; m()` 这类
+                // 「取方法值再调用」丢失接收者（SQL/Random 等原生类方法直接报错）。
                 CallArgs a2;
+                a2.pos.reserve(args.pos.size() + 1);
                 a2.pos.push_back(bm->self);
                 for (auto& x : args.pos) a2.pos.push_back(x);
                 a2.kw = args.kw;
+                if (f->native) return f->native(*this, a2);
                 return callFunction(f, a2);
             }
             throw RuntimeError("无效的方法对象");
@@ -1729,23 +1718,19 @@ Value VM::callValueImpl(const Value& callable, CallArgs& args) {
                 inst->setClass(cls);
                 Value self(inst);
                 // 查找 __init__（用 callValueImpl：__init__ 里 raise 的异常要
-                // 以 excMark 的形式交回上一层帧，而不是在这里变成 C++ 异常）
-                bool initRaised = false;
-                std::function<bool(ClassObj*)> findInit = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find(LAX_UID("__init__"));
-                    if (it != c->methods.end()) {
-                        CallArgs a2;
-                        a2.pos.push_back(self);
-                        for (auto& x : args.pos) a2.pos.push_back(x);
-                        a2.kw = args.kw;
-                        if (isExcMark(callValueImpl(it->second, a2))) initRaised = true;
-                        return true;
-                    }
-                    for (auto* b : c->bases) if (findInit(b)) return true;
-                    return false;
-                };
-                if (cls->methods.count(LAX_UID("__init__")) || !cls->bases.empty()) findInit(cls);
-                if (initRaised) return excMark();
+                // 以 excMark 的形式交回上一层帧，而不是在这里变成 C++ 异常）。
+                // 用无分配的 findClassMethodUid 替代 std::function 递归：装箱类
+                // Box(i) 之类的高频构造每次省掉一次闭包构造/销毁。
+                static const uint32_t kInitUid = LAX_UID("__init__");
+                Value initFn;
+                if (findClassMethodUid(cls, kInitUid, initFn)) {
+                    CallArgs a2;
+                    a2.pos.reserve(args.pos.size() + 1);
+                    a2.pos.push_back(self);
+                    for (auto& x : args.pos) a2.pos.push_back(x);
+                    a2.kw = args.kw;
+                    if (isExcMark(callValueImpl(initFn, a2))) return excMark();
+                }
                 if (cls->isException) {
                     // 异常实例：暴露 message / args，方便 except ... as e 里读取
                     if (!inst->attr(LAX_UID("message"))) {
@@ -1764,22 +1749,14 @@ Value VM::callValueImpl(const Value& callable, CallArgs& args) {
         case ObjType::Instance: {
             auto* inst = static_cast<InstanceObj*>(o);
             // __call__
-            Value out;
-            if (inst->cls) {
-                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find(LAX_UID("__call__"));
-                    if (it != c->methods.end()) {
-                        BoundMethodObj* bm = new BoundMethodObj();
-                        bm->self = callable;
-                        bm->func = it->second;
-                        Value bmv(bm);
-                        out = callValueImpl(bmv, args);
-                        return true;
-                    }
-                    for (auto* b : c->bases) if (find(b)) return true;
-                    return false;
-                };
-                if (inst->cls && find(inst->cls)) return out;   // out 可能是 excMark()
+            Value callFn;
+            if (inst->cls && findClassMethodUid(inst->cls, LAX_UID("__call__"), callFn)) {
+                CallArgs a2;
+                a2.pos.reserve(args.pos.size() + 1);
+                a2.pos.push_back(callable);
+                for (auto& x : args.pos) a2.pos.push_back(x);
+                a2.kw = args.kw;
+                return callValueImpl(callFn, a2);   // 可能是 excMark()
             }
             throw RuntimeError(strfmt("TypeError: '", typeNameOf(callable), "' 实例不可调用"));
         }

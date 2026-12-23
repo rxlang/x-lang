@@ -99,6 +99,30 @@ ClassObj::~ClassObj() {
         if (b) b->decref();
 }
 
+// 拆箱标量类型缓存：-2 未计算 / -1 非装箱类 / 其余为 ObjType。
+// 装箱判定只看「内建 Integer/Double/Boolean/String 类及其子类」，与
+// unboxValue 的语义一一对应；递归只在首次调用发生，之后一次原子读。
+int ClassObj::boxedScalarType() const {
+    int cached = boxScalar.load(std::memory_order_relaxed);
+    if (cached != -2) return cached;
+    int r = -1;
+    if (isBuiltin) {
+        if (name == "Integer") r = (int)ObjType::Int;
+        else if (name == "Double") r = (int)ObjType::Float;
+        else if (name == "Boolean") r = (int)ObjType::Bool;
+        else if (name == "String") r = (int)ObjType::Str;
+    }
+    if (r < 0) {
+        for (auto* b : bases) {
+            if (!b) continue;
+            int br = b->boxedScalarType();
+            if (br >= 0) { r = br; break; }
+        }
+    }
+    boxScalar.store(r, std::memory_order_relaxed);
+    return r;
+}
+
 // ---------------------------------------------------------------- 相等比较
 //
 // 递归比较容器的辅助状态：检测自引用/互相引用造成的无限递归。
@@ -619,6 +643,44 @@ bool DictObj::get(const Value& k, Value& out) const {
     out = entries[hit].second;
     return true;
 }
+// 字符串键哈希：与 hashValue(StrObj) 的 FNV-1a 逐字节一致（空串也落到偏移基）。
+static inline uint64_t hashStringKey(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t* p = (const uint8_t*)s.data();
+    for (size_t i = 0; i < s.size(); i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void DictObj::setStr(const std::string& k, const Value& v) {
+    uint64_t h = hashStringKey(k);
+    size_t hit = index.find(h, [&](size_t i) {
+        const Value& key = entries[i].first;
+        return key.isObj() && key.u.obj->type == ObjType::Str &&
+               key.as<StrObj>()->s == k;
+    });
+    if (hit != HashIndex::kEmpty) {
+        entries[hit].second = v;
+        return;
+    }
+    entries.push_back({Value(new StrObj(k)), v});
+    index.insert(h, entries.size() - 1);
+}
+
+bool DictObj::getStr(const std::string& k, Value& out) const {
+    uint64_t h = hashStringKey(k);
+    size_t hit = index.find(h, [&](size_t i) {
+        const Value& key = entries[i].first;
+        return key.isObj() && key.u.obj->type == ObjType::Str &&
+               key.as<StrObj>()->s == k;
+    });
+    if (hit == HashIndex::kEmpty) return false;
+    out = entries[hit].second;
+    return true;
+}
+
 bool DictObj::remove(const Value& k) {
     uint64_t h = hashValue(k);
     size_t hit = index.find(h, [&](size_t i) { return equalValue(entries[i].first, k); });
@@ -953,25 +1015,32 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
 
         }
         // __getitem__ 方法（类方法或实例属性上注册的）
+        // 类方法需要注入 self；实例属性上挂的 native 方法已闭包捕获状态、只收 key。
         Value getter;
         bool hasGetter = false;
+        bool fromClass = false;
         if (inst->cls) {
             auto it = inst->cls->methods.find(LAX_UID("__getitem__"));
-            if (it != inst->cls->methods.end()) { getter = it->second; hasGetter = true; }
+            if (it != inst->cls->methods.end()) {
+                getter = it->second;
+                hasGetter = true;
+                fromClass = true;
+            }
         }
         if (!hasGetter) {
-            if (Value* fv = inst->attr(LAX_UID("__getitem__"))) { getter = *fv; hasGetter = true; }
-
+            if (Value* fv = inst->attr(LAX_UID("__getitem__"))) {
+                getter = *fv;
+                hasGetter = true;
+            }
         }
         if (hasGetter) {
             CallArgs a;
+            if (fromClass) {
+                a.pos.reserve(2);
+                a.pos.push_back(container);
+            }
             a.pos.push_back(idx);
-            Value self = container;
-            BoundMethodObj* bm = new BoundMethodObj();
-            bm->self = self;
-            bm->func = getter;
-            Value bmv(bm);
-            out = vm.callValue(bmv, a);
+            out = vm.callValue(getter, a);
             return true;
         }
         vm.runtimeError("TypeError: 对象不支持下标访问");
@@ -2617,7 +2686,18 @@ const std::string* g_uidArr[kMaxUid];      // 发布后的只读视图（读路�
 std::atomic<uint32_t> g_uidCount{0};
 }   // namespace
 
-uint32_t internUid(const std::string& s) {
+namespace {
+// 线程本地高速缓存：getattr/hasattr/setattr/delattr 等运行期按字符串查名字时，
+// 同一个名字会被反复 intern。原先每次都抢 g_uidMu -> 一次字符串哈希；这里按
+// std::hash 直接映射 64 槽，只做一次字符串比较（名字对应规范串永不释放）。
+struct UidCacheEntry {
+    const std::string* canon = nullptr;
+    uint32_t id = 0;
+};
+constexpr size_t kUidCacheSize = 64;
+thread_local UidCacheEntry g_uidTL[kUidCacheSize];
+
+uint32_t internUidSlow(const std::string& s) {
     std::lock_guard<std::mutex> lk(g_uidMu);
     auto it = g_uidMap.find(s);
     if (it != g_uidMap.end()) return it->second;
@@ -2631,12 +2711,50 @@ uint32_t internUid(const std::string& s) {
     g_uidCount.store(id + 1, std::memory_order_release);
     return id;
 }
+}  // namespace
+
+uint32_t internUid(const std::string& s) {
+    size_t h = std::hash<std::string>{}(s);
+    UidCacheEntry& e = g_uidTL[h & (kUidCacheSize - 1)];
+    if (e.canon && *e.canon == s) return e.id;
+    uint32_t id = internUidSlow(s);
+    // 只有已发布进 uid 表的串才适合作为规范指针（id==0 可能是失败哨兵）
+    if (id != 0 || !uidName(0).empty()) {
+        if (id < g_uidCount.load(std::memory_order_acquire) && g_uidArr[id]) {
+            e.canon = g_uidArr[id];
+            e.id = id;
+        }
+    }
+    return id;
+}
 
 const std::string& uidName(uint32_t id) {
     static const std::string kEmpty;
     if (id >= g_uidCount.load(std::memory_order_acquire)) return kEmpty;
     const std::string* p = g_uidArr[id];
     return p ? *p : kEmpty;
+}
+
+// 名字 uid → 进程级共享的不可变 StrObj（refcount 永驻的缓存 + 返回一份引用）。
+// x-lang 字符串不可变，dir() 之类的反射结果可安全复用同一 StrObj，省掉每次
+// 构造列表时的逐名字符串对象分配。
+static Value uidNameValue(uint32_t id) {
+    static std::mutex mu;
+    static std::vector<Value>* cache = new std::vector<Value>();  // 进程级缓存，不析构
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (id < cache->size()) {
+            const Value& v = (*cache)[id];
+            if (v.isObj()) return v;   // 拷贝增加引用
+        }
+    }
+    const std::string& name = uidName(id);
+    Value nv(new StrObj(name));
+    std::lock_guard<std::mutex> lk(mu);
+    if (id >= cache->size()) cache->resize((size_t)id + 1);
+    Value& slot = (*cache)[id];
+    if (!slot.isObj()) slot = nv;   // 缓存持有一份
+    return slot;
 }
 
 // ---------------------------------------------------------------- 内建方法的单例派发
@@ -3232,11 +3350,139 @@ static bool findClassMember(ClassObj* c, uint32_t uid, const Value& self,
 
 // 沿类层次查找某个方法（不做绑定）：找到返回 true 并把方法值写入 out。
 static bool findClassMethod(ClassObj* c, uint32_t uid, Value& out) {
+    if (!c) return false;
     auto mit = c->methods.find(uid);
     if (mit != c->methods.end()) { out = mit->second; return true; }
     for (auto* b : c->bases)
         if (findClassMethod(b, uid, out)) return true;
     return false;
+}
+
+bool findClassMethodUid(ClassObj* c, uint32_t uid, Value& out) {
+    return findClassMethod(c, uid, out);
+}
+
+// ---- isinstance / issubclass 核心（内建与 JIT 内建特化共用同一份实现）----
+// 原先 builtins.cpp 里用 std::function 递归 + 元组分支经 vm.callValue 回调自身，
+// 每次 isinstance 都要构造闭包；这里改成普通递归函数与直接递归，语义逐条保留。
+static bool classInheritsBuiltin(const ClassObj* c, int builtinType) {
+    if (!c) return false;
+    if (c->isBuiltin && c->builtinType == builtinType) return true;
+    for (const ClassObj* b : c->bases)
+        if (classInheritsBuiltin(b, builtinType)) return true;
+    return false;
+}
+
+static bool instanceInheritsBuiltin(const Value& obj, int builtinType) {
+    if (!obj.isObj() || obj.u.obj->type != ObjType::Instance) return false;
+    return classInheritsBuiltin(obj.as<InstanceObj>()->cls, builtinType);
+}
+
+static bool classIsOrInherits(const ClassObj* c, const ClassObj* target) {
+    if (!c) return false;
+    if (c == target) return true;
+    for (const ClassObj* b : c->bases)
+        if (classIsOrInherits(b, target)) return true;
+    return false;
+}
+
+static bool interfaceMatch(const ClassObj* c, const ClassObj* target) {
+    if (!c) return false;
+    for (const auto& in : c->interfaces)
+        if (in == target->name) return true;
+    for (const ClassObj* b : c->bases)
+        if (b == target || interfaceMatch(b, target)) return true;
+    return false;
+}
+
+bool isInstanceValue(VM& vm, const Value& obj, const Value& clsV) {
+    // 元组形式 isinstance(x, (a, b))
+    if (clsV.isObj() && clsV.u.obj->type == ObjType::Tuple) {
+        for (const auto& c : clsV.as<TupleObj>()->items)
+            if (isInstanceValue(vm, obj, c)) return true;
+        return false;
+    }
+    // object 作为根类
+    if (clsV.isObj() && clsV.u.obj->type == ObjType::Func &&
+        clsV.as<FuncObj>()->name == "object") return true;
+    if (!clsV.isObj() || clsV.u.obj->type != ObjType::Class)
+        throw RuntimeError("isinstance() 的第二个参数必须是类型");
+    auto* target = clsV.as<ClassObj>();
+    if (target->isException && obj.isObj() && obj.u.obj->type == ObjType::ExceptionObj)
+        return excTypeMatch(obj, target->name);
+    if (target->isConcept)
+        return typeCheckDesc(vm, target->name, obj);
+    if (target->isBuiltin) {
+        switch (target->builtinType) {
+            case (int)ObjType::Int:
+                return (obj.isInt() && !obj.isBool()) ||
+                       instanceInheritsBuiltin(obj, (int)ObjType::Int);
+            case (int)ObjType::Float:
+                return obj.isFloat() || instanceInheritsBuiltin(obj, (int)ObjType::Float);
+            case (int)ObjType::Bool:
+                return obj.isBool() || instanceInheritsBuiltin(obj, (int)ObjType::Bool);
+            case (int)ObjType::NoneType: return obj.isNone();
+            case (int)ObjType::Str:
+                return (obj.isObj() && obj.u.obj->type == ObjType::Str) ||
+                       instanceInheritsBuiltin(obj, (int)ObjType::Str);
+            case (int)ObjType::List:
+                return obj.isObj() && obj.u.obj->type == ObjType::List;
+            case (int)ObjType::Tuple:
+                return obj.isObj() && obj.u.obj->type == ObjType::Tuple;
+            case (int)ObjType::Dict:
+                return obj.isObj() && obj.u.obj->type == ObjType::Dict;
+            case (int)ObjType::Set:
+                return obj.isObj() && obj.u.obj->type == ObjType::Set;
+            case (int)ObjType::ByteArray: {
+                if (!obj.isObj() || obj.u.obj->type != ObjType::ByteArray) return false;
+                return target->name == "bytes" ? obj.as<ByteArrayObj>()->frozen
+                                               : !obj.as<ByteArrayObj>()->frozen;
+            }
+            case (int)ObjType::Func:
+                return obj.isObj() && obj.u.obj->type == ObjType::Func;
+            case (int)ObjType::Module:
+                return obj.isObj() && obj.u.obj->type == ObjType::Module;
+            default: return false;
+        }
+    }
+    if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+        auto* inst = obj.as<InstanceObj>();
+        if (!inst->cls) return false;
+        if (target->isInterface) return interfaceMatch(inst->cls, target);
+        return classIsOrInherits(inst->cls, target);
+    }
+    return false;
+}
+
+bool isSubclassValue(VM& vm, const Value& cV, const Value& tV) {
+    if (!cV.isObj() || cV.u.obj->type != ObjType::Class)
+        throw RuntimeError("TypeError: issubclass() 的第一个参数必须是类");
+    // 元组形式 issubclass(C, (A, B))
+    if (tV.isObj() && tV.u.obj->type == ObjType::Tuple) {
+        for (const auto& e : tV.as<TupleObj>()->items) {
+            bool elemOk = (e.isObj() && e.u.obj->type == ObjType::Class) ||
+                          (e.isObj() && e.u.obj->type == ObjType::Func &&
+                           e.as<FuncObj>()->name == "object");
+            if (!elemOk)
+                throw RuntimeError("TypeError: issubclass() 的第二个参数必须是类或类的元组");
+            if (isSubclassValue(vm, cV, e)) return true;
+        }
+        return false;
+    }
+    if (tV.isObj() && tV.u.obj->type == ObjType::Func &&
+        tV.as<FuncObj>()->name == "object") return true;
+    if (!tV.isObj() || tV.u.obj->type != ObjType::Class)
+        throw RuntimeError("TypeError: issubclass() 的第二个参数必须是类或类的元组");
+    auto* cls = cV.as<ClassObj>();
+    auto* target = tV.as<ClassObj>();
+    if (target->isBuiltin) {
+        if (cls == target) return true;
+        if (target->builtinType >= 0)
+            return classInheritsBuiltin(cls, target->builtinType);
+        return false;
+    }
+    if (cls->isBuiltin) return false;
+    return classIsOrInherits(cls, target);
 }
 
 // 一个名字是否为运算符重载魔术方法（用于 Class.__ops__ 自描述）。
@@ -3317,8 +3563,9 @@ static Value conceptMethodsValue(ClassObj* cls) {
     return Value(l);
 }
 
-// 装箱值拆箱（定义见下方）；loadAttr 的兜底回退需要引用它。
-static bool unboxValue(const Value& v, Value& out);
+// 装箱值拆箱（定义见下方）；返回实例 value 槽的只读指针（不拷贝、不增减引用）。
+// 自引用（b.value = b）视为不可拆箱，避免 loadAttr / 运算符递归无限循环。
+static bool unboxValue(const Value& v, const Value*& out);
 
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
               Value* methodSelf, uint32_t uid) {
@@ -3683,11 +3930,11 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     // 都没有该成员时，回退到拆箱后的标量再查一次，让 Integer(5).bit_length()
     // 这类标量原生方法对装箱实例可用。methodSelf 透传，保证方法调用时 self
     // 是拆箱后的标量（原生方法按标量 self 实现）。uid 已解析，直接透传避免重复 intern。
-    Value unboxed;
+    const Value* unboxed = nullptr;
     if (unboxValue(obj, unboxed)) {
         // 防止用户把 .value 改成自引用（b.value = b）导致无限递归
-        if (!unboxed.isObj() || unboxed.u.obj != obj.u.obj)
-            return loadAttr(vm, unboxed, name, out, methodSelf, uid);
+        if (!unboxed->isObj() || unboxed->u.obj != obj.u.obj)
+            return loadAttr(vm, *unboxed, name, out, methodSelf, uid);
     }
     return false;
 }
@@ -3727,8 +3974,8 @@ void delAttr(VM& vm, const Value& obj, const std::string& name, uint32_t uid) {
         if (obj.u.obj->type == ObjType::Class) {
             auto* cls = obj.as<ClassObj>();
             // 类属性 / 方法都可以删；基类上的不算（与 Python 一致）
-            if (cls->attrs.erase(internUid(name))) return;
-            if (cls->methods.erase(internUid(name))) return;
+            if (cls->attrs.erase(internUid(name))) { cls->invalidateMemberCaches(); return; }
+            if (cls->methods.erase(internUid(name))) { cls->invalidateMemberCaches(); return; }
             vm.runtimeError(strfmt("AttributeError: 类 '", cls->name,
                                    "' 没有属性 '", name, "'"));
         }
@@ -3737,78 +3984,193 @@ void delAttr(VM& vm, const Value& obj, const std::string& name, uint32_t uid) {
                                "' 的属性不可删除"));
 }
 
-std::vector<std::string> dirOf(const Value& v) {
-    std::vector<std::string> out;
+// dir(C)/dir(inst) 的类侧名字缓存：成员增删时由 ClassObj::invalidateMemberCaches 失效。
+// 名字按「方法→属性→基类」收集，排序去重后连同 "__ops__"/"__class__" 一起缓存；
+// 缓存值是共享不可变 StrObj 的 Value 列表，dir() 热路径只做一次 shared_ptr 读 +
+// 列表项拷贝（无需每次重新分配名字字符串对象）。
+static std::vector<Value> collectClassDirSorted(ClassObj* cls, bool forInstance) {
+    std::vector<Value> out;
+    if (forInstance) {
+        std::function<void(ClassObj*)> walk = [&](ClassObj* c) {
+            for (auto& [k, x] : c->methods) out.push_back(uidNameValue(k));
+            for (auto& [k, x] : c->attrs) out.push_back(uidNameValue(k));
+            for (auto* b : c->bases) walk(b);
+        };
+        walk(cls);
+        out.push_back(uidNameValue(internUid("__ops__")));
+        if (cls->isConcept) out.push_back(uidNameValue(internUid("__methods__")));
+    } else {
+        for (auto& [k, x] : cls->methods) out.push_back(uidNameValue(k));
+        for (auto& [k, x] : cls->attrs) out.push_back(uidNameValue(k));
+        for (auto* b : cls->bases)
+            for (auto& [k, x] : b->methods) out.push_back(uidNameValue(k));
+        out.push_back(uidNameValue(internUid("__ops__")));
+        if (cls->isConcept) out.push_back(uidNameValue(internUid("__methods__")));
+    }
+    out.push_back(uidNameValue(internUid("__class__")));
+    std::sort(out.begin(), out.end(), [](const Value& a, const Value& b) {
+        return a.as<StrObj>()->s < b.as<StrObj>()->s;
+    });
+    out.erase(std::unique(out.begin(), out.end(), [](const Value& a, const Value& b) {
+        return a.as<StrObj>()->s == b.as<StrObj>()->s;
+    }), out.end());
+    return out;
+}
+
+Value makeDirList(const Value& v) {
+    auto* l = new ListObj();
     if (!v.isObj()) {
-        if (v.isInt()) { out = {"bit_length", "to_bytes", "__class__"}; return out; }
-        if (v.isFloat()) { out = {"is_integer", "__class__"}; return out; }
-        return out;
+        if (v.isInt()) {
+            l->items = {Value(new StrObj("bit_length")), Value(new StrObj("to_bytes")),
+                        Value(new StrObj("__class__"))};
+        } else if (v.isFloat()) {
+            l->items = {Value(new StrObj("is_integer")), Value(new StrObj("__class__"))};
+        }
+        return Value(l);
     }
     Obj* o = v.u.obj;
-    switch (o->type) {
-        case ObjType::Instance: {
-            auto* inst = v.as<InstanceObj>();
-            for (uint32_t k : inst->shape->uids) out.push_back(uidName(k));
-            std::function<void(ClassObj*)> walk = [&](ClassObj* c) {
-                for (auto& [k, x] : c->methods) out.push_back(uidName(k));
-                for (auto& [k, x] : c->attrs) out.push_back(uidName(k));
-                for (auto* b : c->bases) walk(b);
-            };
-            if (inst->cls) {
-                walk(inst->cls);
-                out.push_back("__ops__");
-                if (inst->cls->isConcept) out.push_back("__methods__");
+    if (o->type == ObjType::Instance) {
+        auto* inst = v.as<InstanceObj>();
+        ClassObj* cls = inst->cls;
+        if (cls) {
+            auto cache = std::atomic_load(&cls->instDirCache);
+            if (!cache) {
+                cache = std::make_shared<const std::vector<Value>>(
+                    collectClassDirSorted(cls, true));
+                std::atomic_store(&cls->instDirCache, cache);
             }
-            break;
+            l->items = *cache;
         }
-        case ObjType::Class: {
-            auto* cls = v.as<ClassObj>();
-            for (auto& [k, x] : cls->methods) out.push_back(uidName(k));
-            for (auto& [k, x] : cls->attrs) out.push_back(uidName(k));
-            for (auto* b : cls->bases)
-                for (auto& [k, x] : b->methods) out.push_back(uidName(k));
-            out.push_back("__ops__");
-            if (cls->isConcept) out.push_back("__methods__");
-            break;
-        }
-        case ObjType::Module: {
-            v.as<ModuleObj>()->globals.forEach([&](uint32_t k, const Value&) {
-                out.push_back(uidName(k));
+        // 实例自身字段（通常 0~2 个）：追加后保序排序去重
+        if (inst->shape && !inst->shape->uids.empty()) {
+            for (uint32_t k : inst->shape->uids) l->items.push_back(uidNameValue(k));
+            std::sort(l->items.begin(), l->items.end(), [](const Value& a, const Value& b) {
+                return a.as<StrObj>()->s < b.as<StrObj>()->s;
             });
-            break;
+            l->items.erase(std::unique(l->items.begin(), l->items.end(),
+                                       [](const Value& a, const Value& b) {
+                                           return a.as<StrObj>()->s == b.as<StrObj>()->s;
+                                       }), l->items.end());
+        } else if (!cls) {
+            l->items.push_back(uidNameValue(internUid("__class__")));
         }
-        default: {
-            if (auto* table = methodsForType(o->type))
-                for (auto& [k, x] : *table) out.push_back(k);
-            break;
-        }
+        return Value(l);
     }
-    out.push_back("__class__");
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
+    if (o->type == ObjType::Class) {
+        auto* cls = v.as<ClassObj>();
+        auto cache = std::atomic_load(&cls->dirCache);
+        if (!cache) {
+            cache = std::make_shared<const std::vector<Value>>(
+                collectClassDirSorted(cls, false));
+            std::atomic_store(&cls->dirCache, cache);
+        }
+        l->items = *cache;
+        return Value(l);
+    }
+    if (o->type == ObjType::Module) {
+        v.as<ModuleObj>()->globals.forEach([&](uint32_t k, const Value&) {
+            l->items.push_back(uidNameValue(k));
+        });
+    } else if (auto* table = methodsForType(o->type)) {
+        l->items.reserve(table->size() + 1);
+        for (auto& [k, x] : *table) l->items.push_back(Value(new StrObj(k)));
+    }
+    l->items.push_back(Value(new StrObj("__class__")));
+    std::sort(l->items.begin(), l->items.end(), [](const Value& a, const Value& b) {
+        return a.as<StrObj>()->s < b.as<StrObj>()->s;
+    });
+    l->items.erase(std::unique(l->items.begin(), l->items.end(),
+                               [](const Value& a, const Value& b) {
+                                   return a.as<StrObj>()->s == b.as<StrObj>()->s;
+                               }), l->items.end());
+    return Value(l);
 }
 
 // ---------------------------------------------------------------- 二元运算
 static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm);
 
-// 装箱值拆箱（若为箱类实例或其子类实例）
-static bool unboxValue(const Value& v, Value& out) {
-    if (v.isObj() && v.u.obj->type == ObjType::Instance) {
-        auto* inst = v.as<InstanceObj>();
-        // 沿继承链查找：class Box(Integer) 的祖先是内建 Integer，也应参与拆箱运算
-        std::function<bool(ClassObj*)> isBoxClass = [&](ClassObj* c) -> bool {
-            if (!c) return false;
-            if (c->isBuiltin &&
-                (c->name == "Integer" || c->name == "Double" ||
-                 c->name == "Boolean" || c->name == "String"))
-                return true;
-            for (auto* base : c->bases)
-                if (isBoxClass(base)) return true;
-            return false;
+// 运算符重载位图：bit i 对应下表的第 i 个可重载运算符。
+// 类层次里没有任何自定义运算符的类（绝大多数，包括装箱类 Box(Integer)）
+// 位图为 0，二元/比较运算可直接跳过逐次 loadAttr 查找。
+struct OpUidTable {
+    uint32_t direct[13];
+    uint32_t rev[13];
+};
+static const OpUidTable& opUidTable() {
+    static const OpUidTable t = [] {
+        OpUidTable x{};
+        static const int ops[13] = {
+            OP_BINARY_ADD, OP_BINARY_SUB, OP_BINARY_MUL, OP_BINARY_DIV,
+            OP_BINARY_MOD, OP_BINARY_POW, OP_BINARY_FLOORDIV,
+            OP_COMPARE_EQ, OP_COMPARE_NE, OP_COMPARE_LT, OP_COMPARE_LE,
+            OP_COMPARE_GT, OP_COMPARE_GE,
         };
-        if (isBoxClass(inst->cls)) {
-            if (Value* fv = inst->attr(LAX_UID("value"))) { out = *fv; return true; }
+        for (int i = 0; i < 13; i++) {
+            const char* n = overloadingMethod(ops[i]);
+            x.direct[i] = internUid(n);
+            std::string rn = std::string("__r") + (n + 2);
+            x.rev[i] = internUid(rn);
+        }
+        return x;
+    }();
+    return t;
+}
+
+// 指令 -> 位图下标；不可重载返回 -1
+static inline int overloadOpIndex(int op) {
+    switch (op) {
+        case OP_BINARY_ADD: return 0;
+        case OP_BINARY_SUB: return 1;
+        case OP_BINARY_MUL: return 2;
+        case OP_BINARY_DIV: return 3;
+        case OP_BINARY_MOD: return 4;
+        case OP_BINARY_POW: return 5;
+        case OP_BINARY_FLOORDIV: return 6;
+        case OP_COMPARE_EQ: return 7;
+        case OP_COMPARE_NE: return 8;
+        case OP_COMPARE_LT: return 9;
+        case OP_COMPARE_LE: return 10;
+        case OP_COMPARE_GT: return 11;
+        case OP_COMPARE_GE: return 12;
+        default: return -1;
+    }
+}
+
+static uint32_t classOpsMask(ClassObj* c) {
+    if (!c) return 0;
+    uint32_t m = c->opsMask.load(std::memory_order_relaxed);
+    if (m != 0xFFFFFFFFu) return m;
+    m = 0;
+    const OpUidTable& t = opUidTable();
+    auto scan = [&](const std::unordered_map<uint32_t, Value>& mp) {
+        for (auto& [k, x] : mp) {
+            for (int i = 0; i < 13; i++)
+                if (k == t.direct[i] || k == t.rev[i]) { m |= (1u << i); break; }
+        }
+    };
+    scan(c->methods);
+    scan(c->attrs);
+    for (auto* b : c->bases) m |= classOpsMask(b);
+    c->opsMask.store(m, std::memory_order_relaxed);
+    return m;
+}
+
+// 装箱值拆箱（若为箱类实例或其子类实例）；返回指向 value 槽的指针。
+static bool unboxValue(const Value& v, const Value*& out) {
+    if (v.isObj() && v.u.obj->type == ObjType::Instance) {
+        auto* inst = static_cast<InstanceObj*>(v.u.obj);
+        // 沿继承链查找（结果缓存在 ClassObj::boxedScalarType）：
+        // class Box(Integer) 的祖先是内建 Integer，也应参与拆箱运算
+        if (inst->cls && inst->cls->boxedScalarType() >= 0) {
+            static const uint32_t kValueUid = internUid("value");
+            const int32_t slot = shapeSlotOf(inst->shape, kValueUid);
+            if (slot >= 0 && (size_t)slot < inst->slots.size()) {
+                const Value& sv = inst->slots[(size_t)slot];
+                // 自引用不可拆箱：否则 binaryOpValues 递归会无限循环
+                if (sv.isObj() && sv.u.obj == v.u.obj) return false;
+                out = &sv;
+                return true;
+            }
         }
     }
     return false;
@@ -3817,41 +4179,47 @@ static bool unboxValue(const Value& v, Value& out) {
 bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
     // 运算符重载优先：a.__op__(b)
     // 必须先于自动拆箱，否则继承内建标量类的子类（class Box(Integer)）自定义的
-    // __add__ 等会被拆箱静默绕过。普通装箱类没有自定义 dunder，loadAttr 查不到
-    // （标量方法表无运算符 dunder），会自然落到下方的拆箱路径，行为不变。
-    if (a.isObj() && a.u.obj->type == ObjType::Instance) {
-        const char* mm = overloadingMethod(op);
-        if (mm) {
-            Value m;
-            if (loadAttr(vm, a, mm, m, nullptr, overloadingMethodUid(op))) {
-                CallArgs ca;
-                ca.pos.push_back(b);
-                out = vm.callValue(m, ca);
-                return true;
+    // __add__ 等会被拆箱静默绕过。普通装箱类没有自定义 dunder：位图为 0 时
+    // 直接跳过查找（仍检查实例槽是否存在同名 dunder，保持原语义），
+    // 自然落到下方的拆箱路径，行为不变。
+    const int opIdx = overloadOpIndex(op);
+    if (opIdx >= 0) {
+        const OpUidTable& ot = opUidTable();
+        const uint32_t bit = 1u << opIdx;
+        if (a.isObj() && a.u.obj->type == ObjType::Instance) {
+            auto* inst = a.as<InstanceObj>();
+            if ((classOpsMask(inst->cls) & bit) ||
+                shapeSlotOf(inst->shape, ot.direct[opIdx]) >= 0) {
+                Value m;
+                if (loadAttr(vm, a, uidName(ot.direct[opIdx]), m, nullptr, ot.direct[opIdx])) {
+                    CallArgs ca;
+                    ca.pos.push_back(b);
+                    out = vm.callValue(m, ca);
+                    return true;
+                }
             }
         }
-    }
-    // 反向：b.__rop__(a)
-    if (b.isObj() && b.u.obj->type == ObjType::Instance) {
-        const char* mm = overloadingMethod(op);
-        if (mm) {
-            std::string rname = std::string("__r") + (mm + 2);   // __add__ → __radd__
-            Value m;
-            if (loadAttr(vm, b, rname, m)) {
-                CallArgs ca;
-                ca.pos.push_back(a);
-                out = vm.callValue(m, ca);
-                return true;
+        // 反向：b.__rop__(a)
+        if (b.isObj() && b.u.obj->type == ObjType::Instance) {
+            auto* inst = b.as<InstanceObj>();
+            if ((classOpsMask(inst->cls) & bit) ||
+                shapeSlotOf(inst->shape, ot.rev[opIdx]) >= 0) {
+                Value m;
+                if (loadAttr(vm, b, uidName(ot.rev[opIdx]), m, nullptr, ot.rev[opIdx])) {
+                    CallArgs ca;
+                    ca.pos.push_back(a);
+                    out = vm.callValue(m, ca);
+                    return true;
+                }
             }
         }
     }
     // 自动拆箱（装箱类型参与运算）——放在自定义运算符之后
-    Value ua, ub;
+    const Value* ua = nullptr;
+    const Value* ub = nullptr;
     bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
     if (aBox || bBox) {
-        const Value& aa = aBox ? ua : a;
-        const Value& bb = bBox ? ub : b;
-        return binaryOpValues(op, aa, bb, out, vm);
+        return binaryOpValues(op, aBox ? *ua : a, bBox ? *ub : b, out, vm);
     }
     // 字符串拼接/重复
     if (op == OP_BINARY_ADD) {
@@ -4094,39 +4462,44 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
 // ---------------------------------------------------------------- 比较
 bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
     // 比较运算符重载优先：a.__eq__(b) 等，必须先于自动拆箱（理由同 binaryOpValues）。
-    if (a.isObj() && a.u.obj->type == ObjType::Instance) {
-        const char* mm = overloadingMethod(op);
-        if (mm) {
-            Value m;
-            if (loadAttr(vm, a, mm, m, nullptr, overloadingMethodUid(op))) {
-                CallArgs ca;
-                ca.pos.push_back(b);
-                out = vm.callValue(m, ca);
-                return true;
+    const int opIdx = overloadOpIndex(op);
+    if (opIdx >= 0) {
+        const OpUidTable& ot = opUidTable();
+        const uint32_t bit = 1u << opIdx;
+        if (a.isObj() && a.u.obj->type == ObjType::Instance) {
+            auto* inst = a.as<InstanceObj>();
+            if ((classOpsMask(inst->cls) & bit) ||
+                shapeSlotOf(inst->shape, ot.direct[opIdx]) >= 0) {
+                Value m;
+                if (loadAttr(vm, a, uidName(ot.direct[opIdx]), m, nullptr, ot.direct[opIdx])) {
+                    CallArgs ca;
+                    ca.pos.push_back(b);
+                    out = vm.callValue(m, ca);
+                    return true;
+                }
             }
         }
-    }
-    if (b.isObj() && b.u.obj->type == ObjType::Instance) {
-        const char* mm = overloadingMethod(op);
-        if (mm && (op == OP_COMPARE_EQ || op == OP_COMPARE_NE)) {
-            // 反向相等
-            std::string rname = std::string("__r") + (mm + 2);
-            Value m;
-            if (loadAttr(vm, b, rname, m)) {
-                CallArgs ca;
-                ca.pos.push_back(a);
-                out = vm.callValue(m, ca);
-                return true;
+        if (b.isObj() && b.u.obj->type == ObjType::Instance &&
+            (op == OP_COMPARE_EQ || op == OP_COMPARE_NE)) {
+            auto* inst = b.as<InstanceObj>();
+            if ((classOpsMask(inst->cls) & bit) ||
+                shapeSlotOf(inst->shape, ot.rev[opIdx]) >= 0) {
+                Value m;
+                if (loadAttr(vm, b, uidName(ot.rev[opIdx]), m, nullptr, ot.rev[opIdx])) {
+                    CallArgs ca;
+                    ca.pos.push_back(a);
+                    out = vm.callValue(m, ca);
+                    return true;
+                }
             }
         }
     }
     // 自动拆箱（装箱类或其子类参与比较）——放在自定义运算符之后
-    Value ua, ub;
+    const Value* ua = nullptr;
+    const Value* ub = nullptr;
     bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
     if (aBox || bBox) {
-        const Value& aa = aBox ? ua : a;
-        const Value& bb = bBox ? ub : b;
-        return compareOpValues(op, aa, bb, out, vm);
+        return compareOpValues(op, aBox ? *ua : a, bBox ? *ub : b, out, vm);
     }
     switch (op) {
         case OP_COMPARE_EQ: out = Value(equalValue(a, b)); return true;

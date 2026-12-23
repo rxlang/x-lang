@@ -12,6 +12,7 @@
 #include "vm.h"
 #include "obj.h"
 #include "ast.h"
+#include "fast_regex.h"
 #include <regex>
 #include <algorithm>
 #include <memory>
@@ -37,6 +38,7 @@ struct Rule {
     int min = 0;
     int max = -1;
     std::shared_ptr<std::regex> rx;
+    std::shared_ptr<FastRegex> fastRx;   // 可空：nullptr 时回退 std::regex
     RulePtr cached;                   // Ref 解析后缓存
 };
 
@@ -106,7 +108,7 @@ static Value wrapRule(const RulePtr& r) {
     pfn->name = "parse";
     pfn->native = [r](VM& vm, CallArgs& a) -> Value {
         if (a.pos.empty()) throw RuntimeError("TypeError: parse() 需要源码文本");
-        std::string src = strArg(a.pos[0]);
+        const std::string& src = strArg(a.pos[0]);
         std::string fn = "<string>";
         if (a.pos.size() >= 2) fn = strArg(a.pos[1]);
         else if (a.has("filename")) fn = strArg(a.get("filename", 0));
@@ -126,21 +128,39 @@ static RulePtr ruleArg(const Value& v, const char* where) {
 struct ParseCtx {
     VM& vm;
     std::string filename;
-    std::shared_ptr<std::string> srcPtr;
+    std::shared_ptr<std::string> srcPtr;   // 仅在创建 AST 节点时按需生成
     const std::string& src;
     size_t pos = 0;
     size_t bestPos = 0;
     std::string bestExpected;
-    std::vector<size_t> lineStarts;
+    mutable std::vector<size_t> lineStarts;
+    mutable std::vector<uint32_t> charPrefix;  // 前缀码点数（仅首次需要行列时构建）
+    mutable bool linesBuilt = false;
     std::shared_ptr<std::vector<std::unique_ptr<ast::AST>>> arena;
     int depth = 0;
 
     ParseCtx(VM& v, const std::string& s, const std::string& fn)
-        : vm(v), filename(fn), srcPtr(std::make_shared<std::string>(s)), src(*srcPtr) {
+        : vm(v), filename(fn), src(s) {}
+
+    void ensureLines() const {
+        if (linesBuilt) return;
+        linesBuilt = true;
         lineStarts.push_back(0);
-        for (size_t i = 0; i < src.size(); i++)
-            if (src[i] == '\n') lineStarts.push_back(i + 1);
-        arena = std::make_shared<std::vector<std::unique_ptr<ast::AST>>>();
+        charPrefix.reserve(src.size() + 1);
+        charPrefix.push_back(0);
+        uint32_t cnt = 0;
+        for (size_t i = 0; i < src.size(); i++) {
+            unsigned char ch = (unsigned char)src[i];
+            if (ch == '\n') lineStarts.push_back(i + 1);
+            if ((ch & 0xC0) != 0x80) cnt++;
+            charPrefix.push_back(cnt);
+        }
+    }
+
+    uint32_t charIndex(size_t bytePos) const {
+        if (bytePos > src.size()) bytePos = src.size();
+        ensureLines();
+        return charPrefix[bytePos];
     }
 
     void fail(size_t at, const std::string& expected) {
@@ -158,12 +178,13 @@ struct ParseCtx {
 
     void lineCol(size_t bytePos, int& line, int& col) const {
         if (bytePos > src.size()) bytePos = src.size();
+        ensureLines();
         auto it = std::upper_bound(lineStarts.begin(), lineStarts.end(), bytePos);
         size_t li = (size_t)(it - lineStarts.begin());
         if (li == 0) li = 1;
         line = (int)li;
         size_t ls = lineStarts[li - 1];
-        col = (int)utf8CharIndex(src, bytePos - ls) + 1;
+        col = (int)(charPrefix[bytePos] - charPrefix[ls]) + 1;
     }
 };
 
@@ -267,6 +288,19 @@ static bool evalRuleInner(ParseCtx& c, const RulePtr& r, Value& out) {
             return false;
         }
         case Rule::Rx: {
+            if (r->fastRx) {
+                int64_t ep = r->fastRx->match(s.data(), s.size(), c.pos);
+                if (ep >= 0) {
+                    size_t np = (size_t)ep;
+                    // 不把位置停在 UTF-8 续字节中间
+                    while (np < s.size() && ((unsigned char)s[np] & 0xC0) == 0x80) np++;
+                    out = Value(new StrObj(s.substr(c.pos, np - c.pos)));
+                    c.pos = np;
+                    return true;
+                }
+                c.fail(c.pos, "/" + r->text + "/");
+                return false;
+            }
             const std::regex& re = *r->rx;
             std::match_results<std::string::const_iterator> m;
             auto begin = s.begin() + (std::ptrdiff_t)c.pos;
@@ -293,10 +327,15 @@ static bool evalRuleInner(ParseCtx& c, const RulePtr& r, Value& out) {
         case Rule::Seq: {
             size_t start = c.pos;
             auto* lst = new ListObj();
+            lst->items.reserve(r->subs.size());
             for (auto& sub : r->subs) {
                 Value v;
-                if (!evalRule(c, sub, v)) { c.pos = start; return false; }
-                lst->items.push_back(v);
+                if (!evalRule(c, sub, v)) {
+                    delete lst;
+                    c.pos = start;
+                    return false;
+                }
+                lst->items.push_back(std::move(v));
             }
             out = Value(lst);
             return true;
@@ -322,10 +361,11 @@ static bool evalRuleInner(ParseCtx& c, const RulePtr& r, Value& out) {
                 if (!evalRule(c, r->subs[0], v)) { c.pos = before; break; }
                 if (c.pos == before) break;   // 零宽成功：防止死循环
                 // 若本次成功但超过上限（max==count）会先在上面的条件拦住
-                lst->items.push_back(v);
+                lst->items.push_back(std::move(v));
                 count++;
             }
             if (count < r->min) {
+                delete lst;
                 c.pos = start;
                 c.fail(start, strfmt("至少 ", r->min, " 个重复项"));
                 return false;
@@ -383,25 +423,33 @@ static bool evalRuleInner(ParseCtx& c, const RulePtr& r, Value& out) {
             size_t start = c.pos;
             auto* gn = new ast::GenericNode();
             gn->tag = r->text;
-            gn->source = c.srcPtr;
             gn->filename = c.filename;
             for (size_t i = 0; i < r->subs.size(); i++) {
+                const RulePtr& sub = r->subs[i];
+                if (sub->kind == Rule::Cap) {
+                    // 命名捕获直接并入字段，省掉临时 Dict 与键字符串拷贝
+                    Value v;
+                    if (!evalRule(c, sub->subs[0], v)) {
+                        c.pos = start;
+                        delete gn;
+                        return false;
+                    }
+                    gn->addField(sub->rname, valueToField(v));
+                    continue;
+                }
                 Value v;
-                if (!evalRule(c, r->subs[i], v)) {
+                if (!evalRule(c, sub, v)) {
                     c.pos = start;
+                    delete gn;
                     // 回滚 arena 里本次已创建的节点无妨（保持短生命周期）
                     return false;
                 }
-                if (r->subs[i]->kind == Rule::Cap) {
-                    // 命名捕获：把 {name: value} 合并进节点字段
-                    if (v.isObj() && v.u.obj->type == ObjType::Dict) {
-                        for (auto& [k, val] : v.as<DictObj>()->entries)
-                            gn->addField(strValue(k), valueToField(val));
-                    }
-                } else if (i < r->fields.size() && !r->fields[i].empty()) {
+                if (i < r->fields.size() && !r->fields[i].empty()) {
                     gn->addField(r->fields[i], valueToField(v));
                 }
             }
+            if (!c.srcPtr) c.srcPtr = std::make_shared<std::string>(c.src);
+            gn->source = c.srcPtr;
             size_t end = c.pos;
             int l0 = 1, c0 = 1, l1 = 1, c1 = 1;
             c.lineCol(start, l0, c0);
@@ -410,8 +458,9 @@ static bool evalRuleInner(ParseCtx& c, const RulePtr& r, Value& out) {
             gn->col = c0;
             gn->endLine = l1;
             gn->endCol = c1;
-            gn->startOffset = (int64_t)utf8CharIndex(s, start);
-            gn->endOffset = (int64_t)utf8CharIndex(s, end);
+            gn->startOffset = (int64_t)c.charIndex(start);
+            gn->endOffset = (int64_t)c.charIndex(end);
+            if (!c.arena) c.arena = std::make_shared<std::vector<std::unique_ptr<ast::AST>>>();
             c.arena->emplace_back(gn);
             auto* o = new AstNodeObj();
             o->node = gn;
@@ -450,21 +499,18 @@ static bool evalRuleInner(ParseCtx& c, const RulePtr& r, Value& out) {
     return false;
 }
 
+struct ParseDepthGuard {
+    int& d;
+    explicit ParseDepthGuard(int& x) : d(x) { ++d; }
+    ~ParseDepthGuard() { --d; }
+};
+
 static bool evalRule(ParseCtx& c, const RulePtr& r, Value& out) {
     if (!r) return false;
-    if (++c.depth > 4000) {
-        --c.depth;
+    if (c.depth >= 4000)
         throw RuntimeError("RecursionError: 解析递归过深（可能存在左递归）");
-    }
-    bool ok = false;
-    try {
-        ok = evalRuleInner(c, r, out);
-    } catch (...) {
-        --c.depth;
-        throw;
-    }
-    --c.depth;
-    return ok;
+    ParseDepthGuard g(c.depth);
+    return evalRuleInner(c, r, out);
 }
 
 static Value doParse(VM& vm, const RulePtr& root, const std::string& src,
@@ -476,7 +522,7 @@ static Value doParse(VM& vm, const RulePtr& root, const std::string& src,
     }
     int line = 1, col = 1;
     c.lineCol(c.bestPos, line, col);
-    int64_t charPos = (int64_t)utf8CharIndex(src, c.bestPos);
+    int64_t charPos = (int64_t)c.charIndex(c.bestPos);
     std::string expected = c.bestExpected.empty() ? "有效输入" : c.bestExpected;
     throw RuntimeError(strfmt("SyntaxError: ", filename, ":", line, ":", col,
                               ": 期望 ", expected, "（行 ", line, " 列 ", col,
@@ -526,6 +572,7 @@ ModuleObj* createPegModule(VM& vm) {
         } catch (std::regex_error& e) {
             throw RuntimeError(strfmt("ValueError: 无效正则 '", r->text, "': ", e.what()));
         }
+        r->fastRx = FastRegex::compile(r->text);
         return wrapRule(r);
     });
 
@@ -688,7 +735,7 @@ ModuleObj* createPegModule(VM& vm) {
         RulePtr r = ruleArg(a.pos[0], "peg.parse()");
         if (!isStr(a.pos[1]))
             throw RuntimeError("TypeError: peg.parse() 的文本参数须为字符串");
-        std::string src = strArg(a.pos[1]);
+        const std::string& src = strArg(a.pos[1]);
         std::string fn = "<string>";
         if (a.pos.size() >= 3) fn = strArg(a.pos[2]);
         else if (a.has("filename")) fn = strArg(a.get("filename", 0));

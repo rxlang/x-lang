@@ -483,3 +483,58 @@ PY=/path/to/python3.12 bench/compare_py.sh # 换 Python 版本
 
 新增基准：`bench/fib.x`、`foriter.x`、`strcat.x`、`closure.x`、`exc.x`
 （前 6 项沿用 §1 的 `arith`/`attr`/`call`/`dict`/`method`/`str`）。
+
+## 7. 高级特性专项优化（box / 反射 / PEG / quote / proxy / sourcemap / cordis / buildgraph）
+
+前几轮优化集中在解释器主干（属性 IC、调用、字典、JIT 内建），这一轮对高级特性
+模块做专项采样与优化，同时修正优化过程中暴露的语义缺陷。基准驱动为新增的
+`bench/run_adv.sh`（8 个基准，各跑 3 次取最小墙钟，毫秒），源码在 `bench/`。
+
+### 7.1 前后对比
+
+同一台机器、同一时段背靠背测量的 best-of-3 墙钟（毫秒）：
+
+| 基准 | 测什么 | 解释器 前 → 后 | JIT 前 → 后 | 解释器提速 | JIT 提速 |
+| --- | --- | --- | --- | --- | --- |
+| box | `Box(i)` 构造 + 自动拆箱算术/比较 | 126 → **79** | 94 → **46** | 1.59× | 2.04× |
+| refl | `isinstance/type/hasattr/getattr/dir` | 111 → **73** | 89 → **36** | 1.52× | 2.47× |
+| peg | 组合子解析（正则/回溯/命名捕获/节点） | 63 → **13** | 64 → **13** | 4.85× | 4.92× |
+| quote | 模板渲染 + 标识符重写 | 65 → **45** | 59 → **39** | 1.44× | 1.51× |
+| proxy | 子类代理拦截 + `proceed()` | 102 → **75** | 71 → **53** | 1.36× | 1.34× |
+| smap | 映射收集 / VLQ 编码 / 解码往返 | 119 → **83** | 92 → **59** | 1.43× | 1.56× |
+| cordis | 事件派发 + 服务查询 | 111 → **87** | 73 → **58** | 1.28× | 1.26× |
+| bgraph | 图构建 + 拓扑排序 | 113 → **90** | 98 → **78** | 1.26× | 1.26× |
+
+基础基准（`bench/run.sh`）复测无回退：arith 386/42ms、attr 337/46ms、call 289/116ms、
+dict 189/78ms、method 299/69ms、str 99/41ms（解释器 / JIT）。
+
+### 7.2 各项优化
+
+- **boxing / 反射（`obj.{h,cpp}`、`builtins.cpp`、`vm.cpp`、`proxymod.cpp`、`cordismod.cpp`、`jit_intrinsics.{h,cpp}`）**：`ClassObj` 缓存拆箱标量类型、类层次运算符重载位图、`dir(C)`/`dir(inst)` 排序结果（成员变更时失效），装箱运算与 `dir()` 热路径不再每次重建 `std::function` 或反复查祖先；`unboxValue` 改为返回指针并带自引用防护；`isInstanceValue`/`isSubclassValue` 抽出共享核心，`findClassMethodUid` 去 `std::function`；`internUid` 加线程本地缓存；`DictObj` 新增按 `std::string` 查找/写入的 `setStr`/`getStr`（免临时 `StrObj`）；`CallArgs::get/has` 增加 `const char*` 重载；反射内建共用核心与 uid 热路径，JIT 新增 `JI_ISINSTANCE/JI_HASATTR/JI_GETATTR/JI_DIR` 特化，`JI_TYPE` 支持 `Instance`。`BoundMethod` 统一注入 self，修复原生类方法取成值再调用的参数错位。
+- **PEG（`pegmod.cpp` + 新增 `fast_regex.h`）**：新增轻量 ECMAScript 子集正则引擎 `FastRegex`（字节码 + 线程本地回溯栈零堆分配），`Rule::Rx` 同时保留 `std::regex` 回退；不支持的特性（反向引用、前后瞻、POSIX 类、`\c`、非 ASCII `\u`、超大计数等）编译时返回 `nullptr` 自动回退。与 libstdc++ `std::regex(ECMAScript)` 做了 17750 次差分测试，0 差异（对齐了 `.` 不匹配 `\r`、子区间 `\b`/`\B` 左边界、`\c` 行为）。`ParseCtx` 改为惰性构建行列/码点前缀数组，`srcPtr`/`arena` 按需创建；`seq`/`many` 预留容量并修正失败路径泄漏；`node` 捕获直写字段；递归深度守卫改 RAII；源码按引用传递。
+- **quote（`quotemod.cpp`）**：`Fragment` 的 7 个方法提升为类级共享 `FuncObj`，每次 `makeFrag` 只建实例与必要字符串，`kind` 用进程级共享只读值；模板参数解析在无额外 kwargs 时不复制字典；`getStr`/`string_view` 重写热路径，`renderTemplate` 仅在含换行时计算缩进，`rewriteWithMap` 小映射（≤8 项）走线性比较免临时字符串。
+- **proxy（`proxymod.cpp`）**：代理方法共享方法名字符串与 uid，`CallArgs`/参数列表预留容量；`callTargetMethod` 正确携带目标方法的 `methodSelf`（转发到原生目标方法时不丢 self），`aop` 链复用方法名字符串。
+- **sourcemap（`sourcemapmod.cpp`）**：`Mapping` 改存 `sourceIdx`/`nameIdx`，`SMState` 用哈希表去重并共享只读 `StrObj`；VLQ 编码改为 256 项查表，已有序映射不复制直接输出；解码器共享 6 个字典键并预留容器容量；`SourceMap`/`Builder` 全部方法提升为类级共享。
+- **cordis（`cordismod.cpp`）**：小容量内联监听器缓冲 `ListenerBuf`（8 槽内联）；`emitLocal` 在单次加锁内按 prepend 逆序/普通顺序收集并顺手失活 once 监听器，不再复制整份监听器数组；`dispatch` 复用一份 `CallArgs`，叶节点走无 `order/seen` 分配的父链快路径；字符串参数免拷贝。
+- **buildgraph（`buildgraphmod.cpp`）**：`GraphState` 增加 id→下标索引并预留容量；`Node.__repr__` 与 `Graph` 全部方法提升为类级共享；`NodeDef` 缓存 id/时间戳/输入输出依赖的字符串 `Value` 供 `makeNode` 复用；拓扑排序重写为下标数组 + 前向星 + 最小堆，去掉 `std::set<std::string>` 与字符串拷贝；环检测同样改用下标。
+
+### 7.3 顺手修复
+
+- `getIndex` 此前对实例属性上的 native `__getitem__` 也包 `BoundMethod` 并注入 self，导致 `collections.Counter` 下标取值错误；现仅对来自类方法表的 `__getitem__` 注入 self。
+- 装箱实例自引用（`b.value = b`）在拆箱路径中可能死循环，`unboxValue` 加自引用防护。
+- 代理原生方法闭包悬垂与 `BoundMethod` 原生方法 self 丢失（见前序审查修复，本轮补回归断言）。
+
+### 7.4 验证与复现
+
+```bash
+make -j                                   # 构建
+make test                                 # 单元 + 功能 + JIT 三模式一致性（含 tests/adv_opt.x）
+bench/run_adv.sh                          # 高级特性基准（best-of-3）
+bench/run_adv.sh --no-jit                 # 只测解释器
+```
+
+新增 `tests/adv_opt.x`（39 条断言）覆盖：BoundMethod 原生/用户方法值调用、装箱自引用、
+反射热循环与 JIT 一致性、FastRegex 锚点/懒惰量词/UTF-8 字符类/前后瞻回退/词边界、
+PEG 捕获与位置、quote 类级方法与模板、sourcemap 往返共享键、proxy 转发/proceed、
+cordis 事件/序列化/服务、buildgraph 拓扑与节点属性。三模式（默认 / `--jit-threshold 1` /
+`--no-jit`）全部通过；ASan/UBSan 抽检高级特性测试无内存与未定义行为报告。

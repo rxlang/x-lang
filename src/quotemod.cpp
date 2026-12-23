@@ -18,6 +18,7 @@
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <string_view>
 
 namespace lax {
 
@@ -29,15 +30,7 @@ struct Frag {
     std::string lang;
 };
 
-static ClassObj* fragClass() {
-    static ClassObj* cls = [] {
-        auto* c = new ClassObj();
-        c->name = "Fragment";
-        c->isBuiltin = false;   // 普通类对象：isinstance / match 走类链比较
-        return c;
-    }();
-    return cls;
-}
+static ClassObj* fragClass();
 
 static uint32_t fragMarkerUid() {
     static const uint32_t u = LAX_UID("__fragment__");
@@ -199,6 +192,7 @@ static std::string literalOf(const Value& v, const std::string& lang, int depth)
 template <class F>
 static std::string rewriteIdents(const std::string& code, F cb) {
     std::string out;
+    out.reserve(code.size() + 16);
     size_t i = 0, n = code.size();
     while (i < n) {
         unsigned char c = (unsigned char)code[i];
@@ -251,7 +245,6 @@ static std::string rewriteIdents(const std::string& code, F cb) {
         if (isIdentStart(c)) {
             size_t j = i;
             while (j < n && isIdentCont((unsigned char)code[j])) j++;
-            std::string id = code.substr(i, j - i);
             // 前一个非空白字符是 '.' 的属性访问，不重写
             bool prop = false;
             for (size_t k = out.size(); k > 0; k--) {
@@ -260,7 +253,7 @@ static std::string rewriteIdents(const std::string& code, F cb) {
                 if (p == '.') prop = true;
                 break;
             }
-            cb(id, prop, out);
+            cb(std::string_view(code.data() + i, j - i), prop, out);
             i = j;
             continue;
         }
@@ -286,13 +279,23 @@ static const std::set<std::string>& jsKeywords() {
 static std::string rewriteWithMap(const std::string& code, const std::string& lang,
                                   const std::map<std::string, std::string>& map) {
     if (map.empty()) return code;
-    std::string l = normLang(lang);
-    return rewriteIdents(code, [&](const std::string& id, bool prop, std::string& out) {
+    // 常见场景映射只有一两项：线性比对，避免每次标识符都构造 std::string 查树
+    const bool small = map.size() <= 8;
+    return rewriteIdents(code, [&](std::string_view id, bool prop, std::string& out) {
         if (!prop) {
-            auto it = map.find(id);
-            if (it != map.end()) { out += it->second; return; }
+            if (small) {
+                for (auto& [k, v] : map) {
+                    if (k.size() == id.size() && memcmp(k.data(), id.data(), id.size()) == 0) {
+                        out += v;
+                        return;
+                    }
+                }
+            } else {
+                auto it = map.find(std::string(id));
+                if (it != map.end()) { out += it->second; return; }
+            }
         }
-        out += id;
+        out.append(id.data(), id.size());
     });
 }
 
@@ -301,12 +304,13 @@ static std::string prefixWithIdents(const std::string& code, const std::string& 
                                     const std::map<std::string, bool>& skip) {
     std::string l = normLang(lang);
     bool jsLike = (l == "js" || l == "json");
-    return rewriteIdents(code, [&](const std::string& id, bool prop, std::string& out) {
-        if (prop) { out += id; return; }
-        if (jsLike && jsKeywords().count(id)) { out += id; return; }
-        if (skip.count(id) && skip.at(id)) { out += id; return; }
+    return rewriteIdents(code, [&](std::string_view id, bool prop, std::string& out) {
+        if (prop) { out.append(id.data(), id.size()); return; }
+        if (jsLike && jsKeywords().count(std::string(id))) { out.append(id.data(), id.size()); return; }
+        auto sit = skip.find(std::string(id));
+        if (sit != skip.end() && sit->second) { out.append(id.data(), id.size()); return; }
         out += prefix;
-        out += id;
+        out.append(id.data(), id.size());
     });
 }
 
@@ -332,6 +336,128 @@ static std::string applyMultilineIndent(const std::string& text, const std::stri
 }
 
 // ---------------------------------------------------------------- Fragment 构造
+// 方法挂在类上共享（每次 makeFrag 只需建实例与属性，不再重复创建 7 个 FuncObj）。
+static ClassObj* fragClass() {
+    static ClassObj* cls = [] {
+        auto* c = new ClassObj();
+        c->name = "Fragment";
+        c->isBuiltin = false;   // 普通类对象：isinstance / match 走类链比较
+        auto add = [&](const char* name, NativeFunction fn) {
+            auto* f = new FuncObj();
+            f->name = name;
+            f->native = std::move(fn);
+            c->methods[internUid(name)] = Value(f);
+        };
+        add("render", [](VM&, CallArgs& a) -> Value {
+            auto fr = a.pos.empty() ? nullptr : getFrag(a.pos[0]);
+            if (!fr) throw RuntimeError("TypeError: Fragment.render 需要 Fragment 实例");
+            std::string prefix;
+            if (a.pos.size() >= 2) {
+                if (a.pos[1].isInt()) {
+                    int n = (int)a.pos[1].u.i;
+                    prefix.assign((size_t)(n > 0 ? n : 0) * 4, ' ');
+                } else prefix = strValue(a.pos[1]);
+            } else if (a.has("indent")) {
+                Value iv = a.get("indent", 1);
+                if (iv.isInt()) prefix.assign((size_t)(iv.u.i > 0 ? iv.u.i : 0) * 4, ' ');
+                else prefix = strValue(iv);
+            }
+            if (prefix.empty()) return Value(new StrObj(fr->text));
+            std::string out;
+            bool lineStart = true;
+            for (char c : fr->text) {
+                if (lineStart && c != '\n') { out += prefix; lineStart = false; }
+                out += c;
+                if (c == '\n') lineStart = true;
+            }
+            return Value(new StrObj(out));
+        });
+        add("indent", [](VM&, CallArgs& a) -> Value {
+            auto fr = a.pos.empty() ? nullptr : getFrag(a.pos[0]);
+            if (!fr) throw RuntimeError("TypeError: Fragment.indent 需要 Fragment 实例");
+            std::string unit = "    ";
+            int n = 1;
+            if (a.pos.size() >= 2) {
+                if (a.pos[1].isInt()) n = (int)a.pos[1].u.i;
+                else unit = strValue(a.pos[1]);
+            }
+            if (a.has("unit")) unit = strValue(a.get("unit", 1));
+            if (a.has("n")) {
+                Value nv = a.get("n", 1);
+                if (nv.isInt()) n = (int)nv.u.i;
+            }
+            std::string prefix;
+            for (int i = 0; i < n; i++) prefix += unit;
+            auto nf = std::make_shared<Frag>(*fr);
+            nf->text.clear();
+            bool lineStart = true;
+            for (char c : fr->text) {
+                if (lineStart && c != '\n') { nf->text += prefix; lineStart = false; }
+                nf->text += c;
+                if (c == '\n') lineStart = true;
+            }
+            return makeFrag(nf);
+        });
+        add("lines", [](VM&, CallArgs& a) -> Value {
+            auto fr = a.pos.empty() ? nullptr : getFrag(a.pos[0]);
+            if (!fr) throw RuntimeError("TypeError: Fragment.lines 需要 Fragment 实例");
+            auto* l = new ListObj();
+            size_t start = 0;
+            while (start <= fr->text.size()) {
+                size_t nl = fr->text.find('\n', start);
+                if (nl == std::string::npos) {
+                    l->items.push_back(Value(new StrObj(fr->text.substr(start))));
+                    break;
+                }
+                l->items.push_back(Value(new StrObj(fr->text.substr(start, nl - start))));
+                start = nl + 1;
+            }
+            return Value(l);
+        });
+        add("__add__", [](VM&, CallArgs& a) -> Value {
+            auto fr = a.pos.empty() ? nullptr : getFrag(a.pos[0]);
+            if (!fr) throw RuntimeError("TypeError: Fragment.__add__ 需要 Fragment 实例");
+            if (a.pos.size() < 2) return makeFrag(fr);
+            std::shared_ptr<Frag> other = getFrag(a.pos[1]);
+            auto nf = std::make_shared<Frag>(*fr);
+            if (other) nf->text += other->text;
+            else if (a.pos[1].isObj() && a.pos[1].u.obj->type == ObjType::Str)
+                nf->text += a.pos[1].as<StrObj>()->s;   // 字符串拼接按代码片段原文
+            else nf->text += literalOf(a.pos[1], fr->lang);
+            return makeFrag(nf);
+        });
+        add("__len__", [](VM&, CallArgs& a) -> Value {
+            auto fr = a.pos.empty() ? nullptr : getFrag(a.pos[0]);
+            if (!fr) return Value((int64_t)0);
+            return Value((int64_t)fr->text.size());
+        });
+        add("__eq__", [](VM&, CallArgs& a) -> Value {
+            auto fr = a.pos.empty() ? nullptr : getFrag(a.pos[0]);
+            if (!fr || a.pos.size() < 2) return Value(false);
+            auto other = getFrag(a.pos[1]);
+            if (!other) return Value(false);
+            return Value(fr->text == other->text && fr->lang == other->lang);
+        });
+        add("rewrite", [](VM&, CallArgs& a) -> Value {
+            auto fr = a.pos.empty() ? nullptr : getFrag(a.pos[0]);
+            if (!fr) throw RuntimeError("TypeError: Fragment.rewrite 需要 Fragment 实例");
+            std::map<std::string, std::string> map;
+            if (a.pos.size() >= 2 && a.pos[1].isObj() && a.pos[1].u.obj->type == ObjType::Dict) {
+                for (auto& [k, v] : a.pos[1].as<DictObj>()->entries)
+                    map[strValue(k)] = strValue(v);
+            }
+            std::string lang = fr->lang;
+            if (a.pos.size() >= 3) lang = strValue(a.pos[2]);
+            else if (a.has("lang")) lang = strValue(a.get("lang", 1));
+            auto nf = std::make_shared<Frag>(*fr);
+            nf->text = rewriteWithMap(fr->text, lang, map);
+            return makeFrag(nf);
+        });
+        return c;
+    }();
+    return cls;
+}
+
 static Value makeFrag(const std::shared_ptr<Frag>& fr) {
     auto* inst = new InstanceObj();
     inst->setClass(fragClass());
@@ -343,103 +469,8 @@ static Value makeFrag(const std::shared_ptr<Frag>& fr) {
     // 反射/m总可读字段（match 类模式 / 属性访问）
     inst->setAttr(LAX_UID("text"), Value(new StrObj(fr->text)));
     inst->setAttr(LAX_UID("lang"), Value(new StrObj(fr->lang)));
-    inst->setAttr(LAX_UID("kind"), Value(new StrObj("fragment")));
-
-    auto add = [&](const char* name, NativeFunction fn) {
-        auto* f = new FuncObj();
-        f->name = name;
-        f->native = std::move(fn);
-        inst->setAttr(internUid(name), Value(f));
-    };
-    add("render", [fr](VM&, CallArgs& a) -> Value {
-        std::string prefix;
-        if (!a.pos.empty()) {
-            if (a.pos[0].isInt()) {
-                int n = (int)a.pos[0].u.i;
-                prefix.assign((size_t)(n > 0 ? n : 0) * 4, ' ');
-            } else prefix = strValue(a.pos[0]);
-        } else if (a.has("indent")) {
-            Value iv = a.get("indent", 0);
-            if (iv.isInt()) prefix.assign((size_t)(iv.u.i > 0 ? iv.u.i : 0) * 4, ' ');
-            else prefix = strValue(iv);
-        }
-        if (prefix.empty()) return Value(new StrObj(fr->text));
-        std::string out;
-        bool lineStart = true;
-        for (char c : fr->text) {
-            if (lineStart && c != '\n') { out += prefix; lineStart = false; }
-            out += c;
-            if (c == '\n') lineStart = true;
-        }
-        return Value(new StrObj(out));
-    });
-    add("indent", [fr](VM&, CallArgs& a) -> Value {
-        std::string unit = "    ";
-        int n = 1;
-        if (!a.pos.empty()) {
-            if (a.pos[0].isInt()) n = (int)a.pos[0].u.i;
-            else unit = strValue(a.pos[0]);
-        }
-        if (a.has("unit")) unit = strValue(a.get("unit", 0));
-        if (a.has("n")) { Value nv = a.get("n", 0); if (nv.isInt()) n = (int)nv.u.i; }
-        std::string prefix;
-        for (int i = 0; i < n; i++) prefix += unit;
-        auto nf = std::make_shared<Frag>(*fr);
-        nf->text.clear();
-        bool lineStart = true;
-        for (char c : fr->text) {
-            if (lineStart && c != '\n') { nf->text += prefix; lineStart = false; }
-            nf->text += c;
-            if (c == '\n') lineStart = true;
-        }
-        return makeFrag(nf);
-    });
-    add("lines", [fr](VM&, CallArgs&) -> Value {
-        auto* l = new ListObj();
-        size_t start = 0;
-        while (start <= fr->text.size()) {
-            size_t nl = fr->text.find('\n', start);
-            if (nl == std::string::npos) {
-                l->items.push_back(Value(new StrObj(fr->text.substr(start))));
-                break;
-            }
-            l->items.push_back(Value(new StrObj(fr->text.substr(start, nl - start))));
-            start = nl + 1;
-        }
-        return Value(l);
-    });
-    add("__add__", [fr](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) return makeFrag(fr);
-        std::shared_ptr<Frag> other = getFrag(a.pos[0]);
-        auto nf = std::make_shared<Frag>(*fr);
-        if (other) nf->text += other->text;
-        else if (a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Str)
-            nf->text += a.pos[0].as<StrObj>()->s;   // 字符串拼接按代码片段原文
-        else nf->text += literalOf(a.pos[0], fr->lang);
-        return makeFrag(nf);
-    });
-    add("__len__", [fr](VM&, CallArgs&) -> Value {
-        return Value((int64_t)fr->text.size());
-    });
-    add("__eq__", [fr](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) return Value(false);
-        auto other = getFrag(a.pos[0]);
-        if (!other) return Value(false);
-        return Value(fr->text == other->text && fr->lang == other->lang);
-    });
-    add("rewrite", [fr](VM&, CallArgs& a) -> Value {
-        std::map<std::string, std::string> map;
-        if (!a.pos.empty() && a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Dict) {
-            for (auto& [k, v] : a.pos[0].as<DictObj>()->entries)
-                map[strValue(k)] = strValue(v);
-        }
-        std::string lang = fr->lang;
-        if (a.pos.size() >= 2) lang = strValue(a.pos[1]);
-        else if (a.has("lang")) lang = strValue(a.get("lang", 0));
-        auto nf = std::make_shared<Frag>(*fr);
-        nf->text = rewriteWithMap(fr->text, lang, map);
-        return makeFrag(nf);
-    });
+    static Value* kindVal = new Value(new StrObj("fragment"));
+    inst->setAttr(LAX_UID("kind"), Value::acquire(kindVal->u.obj));
     return Value(inst);
 }
 
@@ -458,7 +489,7 @@ static std::string argStr(const Value& v) {
 static bool lookupValue(const Value& vals, const std::string& path, Value& out) {
     // 先整体作为键查（允许键里带点）
     if (vals.isObj() && vals.u.obj->type == ObjType::Dict) {
-        if (vals.as<DictObj>()->get(Value(new StrObj(path)), out)) return true;
+        if (vals.as<DictObj>()->getStr(path, out)) return true;
     }
     std::vector<std::string> segs;
     size_t start = 0;
@@ -473,7 +504,7 @@ static bool lookupValue(const Value& vals, const std::string& path, Value& out) 
     for (auto& seg : segs) {
         if (cur.isObj() && cur.u.obj->type == ObjType::Dict) {
             Value nx;
-            if (!cur.as<DictObj>()->get(Value(new StrObj(seg)), nx)) return false;
+            if (!cur.as<DictObj>()->getStr(seg, nx)) return false;
             // 首段可能是带点整体键失败后再分段；这里正常取
             cur = nx;
         } else if (cur.isObj() && cur.u.obj->type == ObjType::List && !seg.empty() &&
@@ -581,7 +612,8 @@ static std::string renderTemplate(const std::string& tpl, const Value& vals,
                     if (auto fr = getFrag(v)) piece = fr->text;
                     else piece = literalOf(v, lang);
                 }
-                piece = applyMultilineIndent(piece, currentLineIndent(out));
+                if (piece.find('\n') != std::string::npos)
+                    piece = applyMultilineIndent(piece, currentLineIndent(out));
                 out += piece;
                 i = j + 1;
                 continue;
@@ -622,17 +654,29 @@ static TplArgs parseTplArgs(CallArgs& a, const char* where) {
     if (a.has("langs")) t.lang = strValue(a.get("langs", 0));
     if (a.has("rename")) t.rename = a.get("rename", 0);
     if (a.has("scope")) t.scope = a.get("scope", 0);
-    // 其它 kwargs 作为变量合并进 values
-    auto* d = new DictObj();
-    if (t.hasVals && t.vals.isObj() && t.vals.u.obj->type == ObjType::Dict) {
-        for (auto& [k, v] : t.vals.as<DictObj>()->entries) d->set(k, v);
-    }
+    // 其它 kwargs 作为变量合并进 values（无额外 kwargs 时不复制原字典）
+    bool hasExtra = false;
     for (auto& [k, v] : a.kw) {
         if (k == "values" || k == "lang" || k == "rename" || k == "scope") continue;
-        d->set(Value(new StrObj(k)), v);
-        t.hasVals = true;
+        hasExtra = true;
+        break;
     }
-    if (d->size() > 0) t.vals = Value(d);
+    if (hasExtra) {
+        auto* d = new DictObj();
+        if (t.hasVals && t.vals.isObj() && t.vals.u.obj->type == ObjType::Dict) {
+            const auto& es = t.vals.as<DictObj>()->entries;
+            d->entries.reserve(es.size() + a.kw.size());
+            for (auto& [k, v] : es) d->set(k, v);
+        }
+        for (auto& [k, v] : a.kw) {
+            if (k == "values" || k == "lang" || k == "rename" || k == "scope") continue;
+            d->setStr(k, v);
+            t.hasVals = true;
+        }
+        t.vals = Value(d);
+    } else if (!t.hasVals) {
+        t.vals = Value();   // 没传 values 且无 kwargs：不必预先造空字典
+    }
     return t;
 }
 

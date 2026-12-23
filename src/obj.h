@@ -36,9 +36,22 @@ struct CallArgs {
         if (idx >= 0 && idx < (int)pos.size()) return pos[idx];
         return def;
     }
+    // 字面量参数名的轻量重载：不构造临时 std::string
+    Value get(const char* name, int idx, Value def = Value()) const {
+        if (!kw.empty())
+            for (auto& [k, v] : kw)
+                if (k == name) return v;
+        if (idx >= 0 && idx < (int)pos.size()) return pos[idx];
+        return def;
+    }
     int argc() const { return (int)(pos.size() + kw.size()); }
     bool has(const std::string& name) const {
         for (auto& [k, v] : kw) if (k == name) return true;
+        return false;
+    }
+    bool has(const char* name) const {
+        if (!kw.empty())
+            for (auto& [k, v] : kw) if (k == name) return true;
         return false;
     }
 };
@@ -216,6 +229,10 @@ struct DictObj : Obj {
     void set(const Value& k, const Value& v);
     bool get(const Value& k, Value& out) const;
     bool remove(const Value& k);
+    // 字符串键专用：直接按 std::string 哈希查找/写入，省掉临时 StrObj 分配。
+    // 哈希口径与 hashValue(StrObj) 完全一致（见 obj.cpp hashStringKey）。
+    void setStr(const std::string& k, const Value& v);
+    bool getStr(const std::string& k, Value& out) const;
     size_t size() const { return entries.size(); }
 };
 
@@ -401,11 +418,36 @@ struct ClassObj : Obj {
     std::string doc;
     std::vector<std::string> varAnnotsKeys;           // 类级注解（反射）
     std::vector<std::string> varAnnotsVals;
+    // ---- 反射/拆箱热路径缓存（惰性计算；成员增删时失效）----
+    // boxScalar：拆箱后的标量 ObjType；-2 = 尚未计算，-1 = 非装箱类。
+    // 装箱类运算（binaryOpValues / compareOpValues）每轮都要判断类是否装箱，
+    // 原先每次构造 std::function 递归找祖先，缓存后是一次原子读。
+    mutable std::atomic<int> boxScalar{-2};
+    // opsMask：类层次里显式定义的运算符重载位图（按 overloadingMethod 的
+    // 指令位）；0xFFFFFFFF = 尚未计算。没有自定义运算符的类（绝大多数，
+    // 包括 class Box(Integer)）可直接跳过逐次 loadAttr 的 dunder 查找。
+    mutable std::atomic<uint32_t> opsMask{0xFFFFFFFFu};
+    // dirCache：dir(C)/dir(inst) 的类成员名排序去重结果（不含实例自身字段）。
+    mutable std::shared_ptr<const std::vector<Value>> dirCache;      // dir(C)（共享不可变 StrObj）
+    mutable std::shared_ptr<const std::vector<Value>> instDirCache;  // dir(inst) 的类侧部分
     ClassObj() : Obj(ObjType::Class) {}
     ~ClassObj() override;
     void addBase(ClassObj* b) { if (b) b->incref(); bases.push_back(b); }
-    void setMethod(const std::string& n, const Value& v) { methods[internUid(n)] = v; }
-    void setClassAttr(const std::string& n, const Value& v) { attrs[internUid(n)] = v; }
+    void invalidateMemberCaches() {
+        opsMask.store(0xFFFFFFFFu, std::memory_order_relaxed);
+        std::atomic_store(&dirCache, std::shared_ptr<const std::vector<Value>>());
+        std::atomic_store(&instDirCache, std::shared_ptr<const std::vector<Value>>());
+    }
+    void setMethod(const std::string& n, const Value& v) {
+        methods[internUid(n)] = v;
+        invalidateMemberCaches();
+    }
+    void setClassAttr(const std::string& n, const Value& v) {
+        attrs[internUid(n)] = v;
+        invalidateMemberCaches();
+    }
+    // 拆箱标量类型（ObjType 值），非装箱类返回 -1。
+    int boxedScalarType() const;
 };
 
 // ---------------------------------------------------------------- 实例布局（隐藏类）
@@ -749,8 +791,8 @@ void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v
 // 属性删除（del obj.attr）
 void delAttr(VM& vm, const Value& obj, const std::string& name,
              uint32_t uid = 0xFFFFFFFFu);
-// dir() 支持
-std::vector<std::string> dirOf(const Value& v);
+// dir() 支持：返回新 ListObj（成员名字符串共享不可变的 StrObj 缓存）
+Value makeDirList(const Value& v);
 
 // 内建类型方法表
 const std::unordered_map<std::string, NativeMethod>& strMethods();
@@ -789,6 +831,14 @@ class ClassObj;
 Value builtinTypeClass(ObjType t);   // 内建类型类对象（单例，返回持有引用的 Value）
 // 类型描述检查（as/satisfies/instanceof 运行时）
 bool typeCheckDesc(VM& vm, const std::string& desc, const Value& v);
+// 沿类层次查方法（只查 methods，不绑定、不构造 BoundMethod）；找到返回 true。
+bool findClassMethodUid(ClassObj* c, uint32_t uid, Value& out);
+// isinstance 核心判定（支持元组、object 根类、概念、异常、装箱标量、接口）；
+// 非法第二参数抛 RuntimeError（与内建 isinstance 文案一致）。
+bool isInstanceValue(VM& vm, const Value& obj, const Value& clsV);
+// issubclass 核心判定（第一个参数必须是类；第二个参数支持类/元组/object）；
+// 非法参数抛与内建 issubclass 一致的 RuntimeError。
+bool isSubclassValue(VM& vm, const Value& cV, const Value& tV);
 // 运算符重载魔术方法名（OP_BINARY_ADD → "__add__" 等）
 const char* overloadingMethod(int op);
 uint32_t overloadingMethodUid(int op);   // 同上，但返回名字 id（热路径用）

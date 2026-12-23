@@ -211,11 +211,31 @@ static Value runPluginBody(VM& vm, const Value& plugin, const Value& ctxVal, con
     throw RuntimeError("TypeError: 不支持的 cordis 插件类型");
 }
 
+// 小容量监听器缓冲：常见事件只有一两个监听器，避免每次 emit 的 vector 分配
+struct ListenerBuf {
+    Listener small[8];
+    size_t n = 0;
+    std::vector<Listener> big;
+    void push_back(const Listener& l) {
+        if (big.empty() && n < 8) {
+            small[n++] = l;
+        } else {
+            if (big.empty()) {
+                big.reserve(16);
+                for (size_t i = 0; i < n; i++) big.push_back(small[i]);
+            }
+            big.push_back(l);
+        }
+    }
+    size_t size() const { return big.empty() ? n : big.size(); }
+    const Listener& operator[](size_t i) const { return big.empty() ? small[i] : big[i]; }
+};
+
 static void emitLocal(VM& vm, CordisState* st, const std::string& event,
-                      const std::vector<Value>& args, int mode,
+                      CallArgs& args, int mode,
                       std::vector<Value>& collected, Value* bailOut) {
     // mode: 0=emit(忽略返回) 1=serial/parallel(收集) 2=bail(首个非 None 返回即停)
-    std::vector<Listener> ordered;
+    ListenerBuf ordered;
     {
         auto& t = eventTable();
         std::lock_guard<std::mutex> lk(t.mu);
@@ -224,25 +244,22 @@ static void emitLocal(VM& vm, CordisState* st, const std::string& event,
         auto eit = it->second.find(event);
         if (eit == it->second.end()) return;
         auto& list = eit->second;
-        std::vector<Listener> prep, normal;
-        for (auto& l : list) {
-            if (!l.active) continue;
-            if (l.prepend) prep.push_back(l);
-            else normal.push_back(l);
+        // prepend 逆序在前，普通顺序在后；once 监听器顺手在表里标记失效
+        for (size_t i = list.size(); i-- > 0;) {
+            Listener& l = list[i];
+            if (!l.active || !l.prepend) continue;
+            ordered.push_back(l);
+            if (l.once) l.active = false;
         }
-        std::reverse(prep.begin(), prep.end());
-        ordered = prep;
-        ordered.insert(ordered.end(), normal.begin(), normal.end());
-        for (auto& l : ordered) {
-            if (!l.once) continue;
-            for (auto& orig : list)
-                if (orig.id == l.id) orig.active = false;
+        for (auto& l : list) {
+            if (!l.active || l.prepend) continue;
+            ordered.push_back(l);
+            if (l.once) l.active = false;
         }
     }
-    for (auto& l : ordered) {
-        CallArgs ca;
-        for (auto& a : args) ca.pos.push_back(a);
-        Value r = vm.callValue(l.fn, ca);
+    for (size_t i = 0; i < ordered.size(); i++) {
+        const Listener& l = ordered[i];
+        Value r = vm.callValue(l.fn, args);
         if (mode != 0) collected.push_back(r);
         if (mode == 2 && !r.isNone()) {
             if (bailOut) *bailOut = r;
@@ -293,7 +310,8 @@ static void disposeWithVM(VM& vm, const std::shared_ptr<CordisState>& st, int de
     {
         std::vector<Value> collected;
         Value dummy;
-        emitLocal(vm, st.get(), "dispose", {}, 0, collected, &dummy);
+        CallArgs noArgs;
+        emitLocal(vm, st.get(), "dispose", noArgs, 0, collected, &dummy);
     }
     // 2) effect 清理（逆序）
     for (size_t i = st->effectDisposers.size(); i-- > 0;) {
@@ -365,7 +383,10 @@ static Value makeContext(const std::shared_ptr<CordisState>& st) {
 
     add("get", [st](VM&, CallArgs& a) -> Value {
         if (a.pos.empty()) throw RuntimeError("TypeError: ctx.get(name, default=None)");
-        std::string name = argStr(a.pos[0]);
+        std::string tmp;
+        const std::string& name = (a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Str)
+                                      ? a.pos[0].as<StrObj>()->s
+                                      : (tmp = argStr(a.pos[0]));
         Value out;
         if (findService(st, name, &out)) return out;
         if (a.pos.size() >= 2) return a.pos[1];
@@ -374,7 +395,10 @@ static Value makeContext(const std::shared_ptr<CordisState>& st) {
     });
     add("require", [st](VM&, CallArgs& a) -> Value {
         if (a.pos.empty()) throw RuntimeError("TypeError: ctx.require(name)");
-        std::string name = argStr(a.pos[0]);
+        std::string tmp;
+        const std::string& name = (a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Str)
+                                      ? a.pos[0].as<StrObj>()->s
+                                      : (tmp = argStr(a.pos[0]));
         Value out;
         if (!findService(st, name, &out))
             throw RuntimeError(strfmt("LookupError: 服务 '", name, "' 不可用"));
@@ -382,7 +406,11 @@ static Value makeContext(const std::shared_ptr<CordisState>& st) {
     });
     add("has", [st](VM&, CallArgs& a) -> Value {
         if (a.pos.empty()) return Value(false);
-        return Value(findService(st, argStr(a.pos[0]), nullptr));
+        std::string tmp;
+        const std::string& name = (a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Str)
+                                      ? a.pos[0].as<StrObj>()->s
+                                      : (tmp = argStr(a.pos[0]));
+        return Value(findService(st, name, nullptr));
     });
     add("set", [st](VM& vm, CallArgs& a) -> Value {
         if (a.pos.size() < 2) throw RuntimeError("TypeError: ctx.set(name, value)");
@@ -468,9 +496,33 @@ static Value makeContext(const std::shared_ptr<CordisState>& st) {
     });
     auto dispatch = [st](VM& vm, CallArgs& a, int mode, Value* bailOut) -> Value {
         if (a.pos.empty()) throw RuntimeError("TypeError: 事件名不能为空");
-        std::string ev = argStr(a.pos[0]);
-        std::vector<Value> args(a.pos.begin() + 1, a.pos.end());
+        std::string evTmp;
+        const std::string* evPtr = nullptr;
+        if (a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Str)
+            evPtr = &a.pos[0].as<StrObj>()->s;
+        else { evTmp = argStr(a.pos[0]); evPtr = &evTmp; }
+        const std::string& ev = *evPtr;
+        // 事件参数只构造一次，所有监听器共享（回调只读参数）
+        CallArgs args;
+        if (a.pos.size() > 1) {
+            args.pos.assign(a.pos.begin() + 1, a.pos.end());
+        }
         std::vector<Value> collected;
+        if (st->children.empty()) {
+            // 常见情况：叶节点（无子上下文）直接沿父链派发，不分配 order/seen
+            auto cur = st;
+            while (cur) {
+                if (!cur->disposed)
+                    emitLocal(vm, cur.get(), ev, args, mode, collected, bailOut);
+                if (mode == 2 && bailOut && !bailOut->isNone()) return *bailOut;
+                cur = cur->parent.lock();
+            }
+            if (mode == 0) return Value();
+            if (mode == 2) return Value();
+            auto* l = new ListObj();
+            l->items = std::move(collected);
+            return Value(l);
+        }
         // 事件总线：先自身，再沿父链向上，再向下覆盖子树（父上下文发出的事件
         // 也能抵达子插件/子作用域注册的监听器）
         std::vector<CordisState*> order;
@@ -499,9 +551,10 @@ static Value makeContext(const std::shared_ptr<CordisState>& st) {
             emitLocal(vm, s, ev, args, mode, collected, bailOut);
             if (mode == 2 && bailOut && !bailOut->isNone()) return *bailOut;
         }
+        if (mode == 0) return Value();
         if (mode == 2) return Value();
         auto* l = new ListObj();
-        for (auto& v : collected) l->items.push_back(v);
+        l->items = std::move(collected);
         return Value(l);
     };
     add("emit", [dispatch](VM& vm, CallArgs& a) -> Value {
@@ -636,7 +689,9 @@ static Value makeFork(const std::shared_ptr<CordisState>& childState,
         auto* ga = new FuncObj();
         ga->name = "__getattr__";
         ga->native = [fs](VM&, CallArgs& a) -> Value {
-            std::string nm = a.pos.empty() ? std::string() : argStr(a.pos[0]);
+            // BoundMethod 统一注入 self：pos = [self, name]
+            std::string nm = a.pos.size() >= 2 ? argStr(a.pos[1])
+                            : (a.pos.empty() ? std::string() : argStr(a.pos[0]));
             if (nm != "ctx")
                 throw RuntimeError(strfmt("AttributeError: 'Fork' 没有属性 '", nm, "'"));
             if (!fs->child && fs->inj && fs->inj->child) fs->child = fs->inj->child;

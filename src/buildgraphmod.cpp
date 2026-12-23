@@ -35,23 +35,41 @@ static std::string argStr(const Value& v) {
     return v.isObj() && v.u.obj->type == ObjType::Str ? v.as<StrObj>()->s : strValue(v);
 }
 
-static std::vector<std::string> toStrList(const Value& v, const char* what) {
+static std::vector<std::string> toStrList(const Value& v, const char* what,
+                                          std::vector<Value>* vals = nullptr) {
     std::vector<std::string> out;
     if (v.isNone()) return out;
     if (v.isObj()) {
         ObjType t = v.u.obj->type;
         if (t == ObjType::Str) {
             out.push_back(v.as<StrObj>()->s);
+            if (vals) vals->push_back(v);
             return out;
         }
         if (t == ObjType::List || t == ObjType::Tuple) {
             const auto& items = t == ObjType::List ? v.as<ListObj>()->items
                                                    : v.as<TupleObj>()->items;
-            for (auto& it : items) out.push_back(argStr(it));
+            out.reserve(items.size());
+            if (vals) vals->reserve(items.size());
+            for (auto& it : items) {
+                if (it.isObj() && it.u.obj->type == ObjType::Str) {
+                    out.push_back(it.as<StrObj>()->s);
+                    if (vals) vals->push_back(it);
+                } else {
+                    std::string str = argStr(it);
+                    out.push_back(str);
+                    if (vals) vals->push_back(Value(new StrObj(std::move(str))));
+                }
+            }
             return out;
         }
     }
     throw RuntimeError(strfmt("TypeError: ", what, " 须为字符串或字符串列表"));
+}
+
+static Value sharedEmptyStr() {
+    static Value* v = new Value(new StrObj(""));
+    return *v;
 }
 
 static Value strListValue(const std::vector<std::string>& v) {
@@ -153,12 +171,23 @@ struct NodeDef {
     Value meta;
     Value action;
     int order = 0;
+    // 与上面平行、可直接暴露给 Node 包装的只读字符串值（复用调用方已创建的 StrObj）
+    Value idVal;
+    Value stampVal;
+    std::vector<Value> inputVals;
+    std::vector<Value> outputVals;
+    std::vector<Value> depVals;
 };
 
 struct GraphState {
     std::string name = "graph";
     std::vector<std::shared_ptr<NodeDef>> nodes;
     std::unordered_map<std::string, std::shared_ptr<NodeDef>> byId;
+    std::unordered_map<std::string, int> indexById;   // id → nodes 下标（拓扑排序避免字符串拷贝）
+    GraphState() {
+        byId.reserve(16);
+        indexById.reserve(16);
+    }
 };
 
 struct OutputRec {
@@ -244,12 +273,21 @@ static ClassObj* makeClass(const char* name) {
     c->isBuiltin = false;
     return c;
 }
-static ClassObj* graphClass() {
-    static ClassObj* c = makeClass("Graph");
-    return c;
-}
+static ClassObj* graphClass();
 static ClassObj* nodeClass() {
-    static ClassObj* c = makeClass("Node");
+    static ClassObj* c = [] {
+        auto* x = makeClass("Node");
+        auto* f = new FuncObj();
+        f->name = "__repr__";
+        f->native = [](VM&, CallArgs& a) -> Value {
+            auto nd = a.pos.empty() ? nullptr
+                                    : getData<NodeDef>(a.pos[0], nodeMarkerUid());
+            if (!nd) return Value(new StrObj("<Node ?>"));
+            return Value(new StrObj(strfmt("<Node ", nd->id, ">")));
+        };
+        x->methods[LAX_UID("__repr__")] = Value(f);
+        return x;
+    }();
     return c;
 }
 static ClassObj* planClass() {
@@ -277,25 +315,25 @@ static Value makeNode(const std::shared_ptr<NodeDef>& nd) {
     auto* inst = new InstanceObj();
     inst->setClass(nodeClass());
     attachData(inst, "__bgnode__", nodeMarkerUid(), nd);
-    inst->setAttr(LAX_UID("id"), Value(new StrObj(nd->id)));
+    inst->setAttr(LAX_UID("id"), nd->idVal.isNone() ? Value(new StrObj(nd->id)) : nd->idVal);
     auto* ins = new ListObj();
-    for (auto& s : nd->inputs) ins->items.push_back(Value(new StrObj(s)));
+    if (!nd->inputVals.empty()) ins->items = nd->inputVals;
+    else if (!nd->inputs.empty()) { for (auto& s : nd->inputs) ins->items.push_back(Value(new StrObj(s))); }
     inst->setAttr(LAX_UID("inputs"), Value(ins));
     auto* outs = new ListObj();
-    for (auto& s : nd->outputs) outs->items.push_back(Value(new StrObj(s)));
+    if (!nd->outputVals.empty()) outs->items = nd->outputVals;
+    else if (!nd->outputs.empty()) { for (auto& s : nd->outputs) outs->items.push_back(Value(new StrObj(s))); }
     inst->setAttr(LAX_UID("outputs"), Value(outs));
     auto* deps = new ListObj();
-    for (auto& s : nd->deps) deps->items.push_back(Value(new StrObj(s)));
+    if (!nd->depVals.empty()) deps->items = nd->depVals;
+    else if (!nd->deps.empty()) { for (auto& s : nd->deps) deps->items.push_back(Value(new StrObj(s))); }
     inst->setAttr(LAX_UID("deps"), Value(deps));
-    inst->setAttr(LAX_UID("stamp"), Value(new StrObj(nd->stamp)));
+    inst->setAttr(LAX_UID("stamp"),
+                  nd->stampVal.isNone() ? (nd->stamp.empty() ? sharedEmptyStr()
+                                                             : Value(new StrObj(nd->stamp)))
+                                        : nd->stampVal);
     inst->setAttr(LAX_UID("meta"), nd->meta);
     inst->setAttr(LAX_UID("action"), nd->action);
-    auto* m = new FuncObj();
-    m->name = "__repr__";
-    m->native = [nd](VM&, CallArgs&) -> Value {
-        return Value(new StrObj(strfmt("<Node ", nd->id, ">")));
-    };
-    inst->setAttr(LAX_UID("__repr__"), Value(m));
     return Value(inst);
 }
 
@@ -552,87 +590,103 @@ static Value makeLedgerValue(const std::shared_ptr<LedgerState>& ls) {
 // ---------------------------------------------------------------- 拓扑与指纹
 static std::vector<std::string> topoSort(const std::shared_ptr<GraphState>& g,
                                          const std::vector<std::string>& targets) {
-    std::set<std::string> scope;
+    const size_t n = g->nodes.size();
+    std::vector<char> inScope(n, 0);
     if (targets.empty()) {
-        for (auto& nd : g->nodes) scope.insert(nd->id);
+        for (size_t i = 0; i < n; i++) inScope[i] = 1;
     } else {
-        std::vector<std::string> stack;
+        std::vector<int> stack;
+        stack.reserve(targets.size());
         for (auto& t : targets) {
-            if (!g->byId.count(t))
+            auto it = g->indexById.find(t);
+            if (it == g->indexById.end())
                 throw RuntimeError(strfmt("ValueError: 目标节点不存在: '", t, "'"));
-            stack.push_back(t);
+            stack.push_back(it->second);
         }
         while (!stack.empty()) {
-            std::string id = stack.back();
+            int i = stack.back();
             stack.pop_back();
-            if (!scope.insert(id).second) continue;
-            auto& nd = *g->byId[id];
+            if (inScope[i]) continue;
+            inScope[i] = 1;
+            const NodeDef& nd = *g->nodes[i];
             for (auto& d : nd.deps) {
-                if (!g->byId.count(d))
-                    throw RuntimeError(strfmt("ValueError: 节点 '", id,
+                auto dit = g->indexById.find(d);
+                if (dit == g->indexById.end())
+                    throw RuntimeError(strfmt("ValueError: 节点 '", nd.id,
                                               "' 依赖未知节点 '", d, "'"));
-                stack.push_back(d);
+                stack.push_back(dit->second);
             }
         }
     }
-    std::vector<std::string> ids;
-    for (auto& nd : g->nodes)
-        if (scope.count(nd->id)) ids.push_back(nd->id);
-    for (auto& id : ids) {
-        for (auto& d : g->byId[id]->deps) {
-            if (!g->byId.count(d))
-                throw RuntimeError(strfmt("ValueError: 节点 '", id,
+    std::vector<int> ids;
+    ids.reserve(n);
+    for (size_t i = 0; i < n; i++) {
+        if (!inScope[i]) continue;
+        ids.push_back((int)i);
+        for (auto& d : g->nodes[i]->deps) {
+            if (g->indexById.find(d) == g->indexById.end())
+                throw RuntimeError(strfmt("ValueError: 节点 '", g->nodes[i]->id,
                                           "' 依赖未知节点 '", d, "'"));
         }
     }
-    std::unordered_map<std::string, int> idxOf;
-    for (size_t i = 0; i < g->nodes.size(); i++) idxOf[g->nodes[i]->id] = (int)i;
-    std::unordered_map<std::string, int> indeg;
-    std::unordered_map<std::string, std::vector<std::string>> adj;  // dep -> dependents
-    for (auto& id : ids) indeg[id] = 0;
-    for (auto& id : ids) {
-        for (auto& d : g->byId[id]->deps) {
-            if (!scope.count(d)) continue;
-            adj[d].push_back(id);
+    std::vector<int> indeg(n, 0);
+    std::vector<int> head(n, -1);
+    std::vector<int> to;
+    std::vector<int> nxt;
+    to.reserve(n);
+    nxt.reserve(n);
+    for (int id : ids) {
+        const NodeDef& nd = *g->nodes[id];
+        for (auto& d : nd.deps) {
+            auto dit = g->indexById.find(d);
+            if (dit == g->indexById.end()) continue;
+            int dep = dit->second;
+            if (!inScope[dep]) continue;
+            int ei = (int)to.size();
+            to.push_back(id);
+            nxt.push_back(head[dep]);
+            head[dep] = ei;
             indeg[id]++;
         }
     }
-    auto cmp = [&](const std::string& a, const std::string& b) {
-        return idxOf[a] > idxOf[b];
-    };
-    std::priority_queue<std::string, std::vector<std::string>, decltype(cmp)> pq(cmp);
-    for (auto& id : ids)
+    std::priority_queue<int, std::vector<int>, std::greater<int>> pq;
+    for (int id : ids)
         if (indeg[id] == 0) pq.push(id);
-    std::vector<std::string> out;
+    std::vector<int> outIdx;
+    outIdx.reserve(ids.size());
     while (!pq.empty()) {
-        std::string id = pq.top();
+        int id = pq.top();
         pq.pop();
-        out.push_back(id);
-        for (auto& nxt : adj[id]) {
-            if (--indeg[nxt] == 0) pq.push(nxt);
+        outIdx.push_back(id);
+        for (int e = head[id]; e != -1; e = nxt[e]) {
+            int nxtNode = to[e];
+            if (--indeg[nxtNode] == 0) pq.push(nxtNode);
         }
     }
-    if (out.size() != ids.size()) {
-        std::vector<std::string> rem;
-        for (auto& id : ids)
+    if (outIdx.size() != ids.size()) {
+        std::vector<int> rem;
+        for (int id : ids)
             if (indeg[id] > 0) rem.push_back(id);
         std::string cycle;
-        std::unordered_map<std::string, int> color;
-        std::vector<std::string> path;
-        std::function<bool(const std::string&)> dfs = [&](const std::string& id) -> bool {
+        std::vector<int> color(n, 0);
+        std::vector<int> path;
+        std::function<bool(int)> dfs = [&](int id) -> bool {
             color[id] = 1;
             path.push_back(id);
-            for (auto& d : g->byId[id]->deps) {
-                if (!scope.count(d)) continue;
-                if (color[d] == 0) {
-                    if (dfs(d)) return true;
-                } else if (color[d] == 1) {
-                    auto it = std::find(path.begin(), path.end(), d);
-                    std::vector<std::string> cyc(it, path.end());
-                    cyc.push_back(d);
+            for (auto& d : g->nodes[id]->deps) {
+                auto dit = g->indexById.find(d);
+                if (dit == g->indexById.end()) continue;
+                int dep = dit->second;
+                if (!inScope[dep]) continue;
+                if (color[dep] == 0) {
+                    if (dfs(dep)) return true;
+                } else if (color[dep] == 1) {
+                    auto it = std::find(path.begin(), path.end(), dep);
+                    std::vector<int> cyc(it, path.end());
+                    cyc.push_back(dep);
                     for (size_t i = 0; i < cyc.size(); i++) {
                         if (i) cycle += " -> ";
-                        cycle += cyc[i];
+                        cycle += g->nodes[cyc[i]]->id;
                     }
                     return true;
                 }
@@ -641,17 +695,20 @@ static std::vector<std::string> topoSort(const std::shared_ptr<GraphState>& g,
             color[id] = 2;
             return false;
         };
-        for (auto& id : rem) {
+        for (int id : rem) {
             if (color[id] == 0 && dfs(id)) break;
         }
         if (cycle.empty()) {
             for (size_t i = 0; i < rem.size(); i++) {
                 if (i) cycle += ", ";
-                cycle += rem[i];
+                cycle += g->nodes[rem[i]]->id;
             }
         }
         throw RuntimeError(strfmt("ValueError: 检测到循环依赖: ", cycle));
     }
+    std::vector<std::string> out;
+    out.reserve(outIdx.size());
+    for (int i : outIdx) out.push_back(g->nodes[i]->id);
     return out;
 }
 
@@ -914,129 +971,189 @@ static Value doClean(const std::shared_ptr<GraphState>& gs, CallArgs& a, int led
 
 // ---------------------------------------------------------------- Graph 包装
 static Value graphAddNode(const std::shared_ptr<GraphState>& gs, CallArgs& a) {
-        Value idv = a.get("id", 0, Value());
+        Value idv = a.get("id", 1, Value());
         if (!(idv.isObj() && idv.u.obj->type == ObjType::Str))
             throw RuntimeError("TypeError: Graph.add(id, inputs=..., outputs=..., deps=...) 需要字符串 id");
         std::string id = idv.as<StrObj>()->s;
         if (id.empty()) throw RuntimeError("ValueError: 节点 id 不能为空");
-        if (gs->byId.count(id))
+        if (gs->byId.find(id) != gs->byId.end())
             throw RuntimeError(strfmt("ValueError: 节点重复定义: '", id, "'"));
         auto nd = std::make_shared<NodeDef>();
         nd->id = id;
-        nd->inputs = toStrList(a.get("inputs", 1, Value()), "inputs");
-        nd->outputs = toStrList(a.get("outputs", 2, Value()), "outputs");
+        nd->idVal = idv;
+        nd->inputs = toStrList(a.get("inputs", 2, Value()), "inputs", &nd->inputVals);
+        nd->outputs = toStrList(a.get("outputs", 3, Value()), "outputs", &nd->outputVals);
         Value depsV = a.get("deps", -1, Value());
         if (depsV.isNone() && a.has("depends")) depsV = a.get("depends", -1, Value());
-        if (depsV.isNone() && !a.has("deps") && !a.has("depends") && a.pos.size() > 3)
-            depsV = a.pos[3];
-        nd->deps = toStrList(depsV, "deps");
-        if (a.has("stamp")) nd->stamp = argStr(a.get("stamp", -1, Value()));
+        if (depsV.isNone() && !a.has("deps") && !a.has("depends") && a.pos.size() > 4)
+            depsV = a.pos[4];
+        nd->deps = toStrList(depsV, "deps", &nd->depVals);
+        if (a.has("stamp")) {
+            Value sv = a.get("stamp", -1, Value());
+            if (sv.isObj() && sv.u.obj->type == ObjType::Str) {
+                nd->stamp = sv.as<StrObj>()->s;
+                nd->stampVal = sv;
+            } else {
+                nd->stamp = argStr(sv);
+                nd->stampVal = Value(new StrObj(nd->stamp));
+            }
+        }
         if (a.has("meta")) nd->meta = a.get("meta", -1, Value());
         if (a.has("action")) nd->action = a.get("action", -1, Value());
-        nd->order = (int)gs->nodes.size();
+        int idx = (int)gs->nodes.size();
+        nd->order = idx;
         gs->nodes.push_back(nd);
-        gs->byId[id] = nd;
+        gs->byId.emplace(id, nd);
+        gs->indexById.emplace(id, idx);
         return makeNode(nd);
     }
+
+static ClassObj* graphClass() {
+    static ClassObj* c = [] {
+        auto* x = makeClass("Graph");
+        auto add = [&](const char* name, NativeFunction fn) {
+            auto* f = new FuncObj();
+            f->name = name;
+            f->native = std::move(fn);
+            x->methods[internUid(name)] = Value(f);
+        };
+        auto stateOf = [](CallArgs& a) -> std::shared_ptr<GraphState> {
+            return a.pos.empty() ? nullptr : getData<GraphState>(a.pos[0], graphMarkerUid());
+        };
+        auto require = [](CallArgs& a) -> std::shared_ptr<GraphState> {
+            if (a.pos.empty()) throw RuntimeError("TypeError: Graph 方法需要 Graph 实例");
+            auto gs = getData<GraphState>(a.pos[0], graphMarkerUid());
+            if (!gs) throw RuntimeError("TypeError: Graph 方法需要 Graph 实例");
+            return gs;
+        };
+        add("add", [stateOf](VM&, CallArgs& a) -> Value {
+            auto gs = stateOf(a);
+            if (!gs) throw RuntimeError("TypeError: Graph.add 需要 Graph 实例");
+            return graphAddNode(gs, a);
+        });
+        add("node", [stateOf](VM&, CallArgs& a) -> Value {
+            // node() 与 add() 完全同义（不捕获实例裸指针，临时 Graph 也可链式调用）
+            auto gs = stateOf(a);
+            if (!gs) throw RuntimeError("TypeError: Graph.node 需要 Graph 实例");
+            return graphAddNode(gs, a);
+        });
+        add("get", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            if (a.pos.size() < 2) return Value();
+            auto it = gs->byId.find(argStr(a.pos[1]));
+            if (it == gs->byId.end()) return Value();
+            return makeNode(it->second);
+        });
+        add("has", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            if (a.pos.size() < 2) return Value(false);
+            return Value(gs->byId.count(argStr(a.pos[1])) > 0);
+        });
+        add("remove", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            if (a.pos.size() < 2) return Value(false);
+            std::string id = argStr(a.pos[1]);
+            auto it = gs->byId.find(id);
+            if (it == gs->byId.end()) return Value(false);
+            gs->byId.erase(it);
+            gs->indexById.erase(id);
+            for (size_t i = 0; i < gs->nodes.size(); i++)
+                if (gs->nodes[i]->id == id) {
+                    gs->nodes.erase(gs->nodes.begin() + i);
+                    break;
+                }
+            for (size_t i = 0; i < gs->nodes.size(); i++) {
+                gs->nodes[i]->order = (int)i;
+                gs->indexById[gs->nodes[i]->id] = (int)i;
+            }
+            return Value(true);
+        });
+        add("ids", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            std::vector<std::string> ids;
+            ids.reserve(gs->nodes.size());
+            for (auto& nd : gs->nodes) ids.push_back(nd->id);
+            return strListValue(ids);
+        });
+        add("nodes", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            auto* l = new ListObj();
+            l->items.reserve(gs->nodes.size());
+            for (auto& nd : gs->nodes) l->items.push_back(makeNode(nd));
+            return Value(l);
+        });
+        add("edges", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            auto* l = new ListObj();
+            for (auto& nd : gs->nodes) {
+                for (auto& d : nd->deps) {
+                    auto* t = new TupleObj();
+                    t->items.push_back(Value(new StrObj(d)));
+                    t->items.push_back(Value(new StrObj(nd->id)));
+                    l->items.push_back(Value(t));
+                }
+            }
+            return Value(l);
+        });
+        add("dependencies", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            if (a.pos.size() < 2) return strListValue({});
+            auto it = gs->byId.find(argStr(a.pos[1]));
+            if (it == gs->byId.end()) return strListValue({});
+            return strListValue(it->second->deps);
+        });
+        add("dependents", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            if (a.pos.size() < 2) return strListValue({});
+            std::string id = argStr(a.pos[1]);
+            std::vector<std::string> out;
+            for (auto& nd : gs->nodes)
+                for (auto& d : nd->deps)
+                    if (d == id) {
+                        out.push_back(nd->id);
+                        break;
+                    }
+            return strListValue(out);
+        });
+        add("topo", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            auto targets = toStrList(a.get("targets", 1, Value()), "targets");
+            return strListValue(topoSort(gs, targets));
+        });
+        add("fingerprint", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            if (a.pos.size() < 2) throw RuntimeError("TypeError: Graph.fingerprint(id)");
+            std::string id = argStr(a.pos[1]);
+            if (!gs->byId.count(id))
+                throw RuntimeError(strfmt("ValueError: 未知节点 '", id, "'"));
+            return Value(new StrObj(nodeFpFresh(gs, id)));
+        });
+        add("plan", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            return doPlan(gs, a, 1, 2, 3);
+        });
+        add("build", [require](VM& vm, CallArgs& a) -> Value {
+            auto gs = require(a);
+            return doBuild(vm, gs, a, 1, 2, 3, 4, 5);
+        });
+        add("prune", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            return doPrune(gs, a, 1);
+        });
+        add("clean", [require](VM&, CallArgs& a) -> Value {
+            auto gs = require(a);
+            return doClean(gs, a, 1);
+        });
+        return x;
+    }();
+    return c;
+}
 
 static Value makeGraph(const std::shared_ptr<GraphState>& gs) {
     auto* inst = new InstanceObj();
     inst->setClass(graphClass());
     attachData(inst, "__bggraph__", graphMarkerUid(), gs);
     inst->setAttr(LAX_UID("name"), Value(new StrObj(gs->name)));
-    addMethod(inst, "add", [gs](VM&, CallArgs& a) -> Value {
-        return graphAddNode(gs, a);
-    });
-    addMethod(inst, "node", [gs](VM&, CallArgs& a) -> Value {
-        // node() 与 add() 完全同义（不捕获实例裸指针，临时 Graph 也可链式调用）
-        return graphAddNode(gs, a);
-    });
-    addMethod(inst, "get", [gs](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) return Value();
-        auto it = gs->byId.find(argStr(a.pos[0]));
-        if (it == gs->byId.end()) return Value();
-        return makeNode(it->second);
-    });
-    addMethod(inst, "has", [gs](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) return Value(false);
-        return Value(gs->byId.count(argStr(a.pos[0])) > 0);
-    });
-    addMethod(inst, "remove", [gs](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) return Value(false);
-        std::string id = argStr(a.pos[0]);
-        auto it = gs->byId.find(id);
-        if (it == gs->byId.end()) return Value(false);
-        gs->byId.erase(it);
-        for (size_t i = 0; i < gs->nodes.size(); i++)
-            if (gs->nodes[i]->id == id) {
-                gs->nodes.erase(gs->nodes.begin() + i);
-                break;
-            }
-        return Value(true);
-    });
-    addMethod(inst, "ids", [gs](VM&, CallArgs&) -> Value {
-        std::vector<std::string> ids;
-        for (auto& nd : gs->nodes) ids.push_back(nd->id);
-        return strListValue(ids);
-    });
-    addMethod(inst, "nodes", [gs](VM&, CallArgs&) -> Value {
-        auto* l = new ListObj();
-        for (auto& nd : gs->nodes) l->items.push_back(makeNode(nd));
-        return Value(l);
-    });
-    addMethod(inst, "edges", [gs](VM&, CallArgs&) -> Value {
-        auto* l = new ListObj();
-        for (auto& nd : gs->nodes) {
-            for (auto& d : nd->deps) {
-                auto* t = new TupleObj();
-                t->items.push_back(Value(new StrObj(d)));
-                t->items.push_back(Value(new StrObj(nd->id)));
-                l->items.push_back(Value(t));
-            }
-        }
-        return Value(l);
-    });
-    addMethod(inst, "dependencies", [gs](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) return strListValue({});
-        auto it = gs->byId.find(argStr(a.pos[0]));
-        if (it == gs->byId.end()) return strListValue({});
-        return strListValue(it->second->deps);
-    });
-    addMethod(inst, "dependents", [gs](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) return strListValue({});
-        std::string id = argStr(a.pos[0]);
-        std::vector<std::string> out;
-        for (auto& nd : gs->nodes)
-            for (auto& d : nd->deps)
-                if (d == id) {
-                    out.push_back(nd->id);
-                    break;
-                }
-        return strListValue(out);
-    });
-    addMethod(inst, "topo", [gs](VM&, CallArgs& a) -> Value {
-        auto targets = toStrList(a.get("targets", 0, Value()), "targets");
-        return strListValue(topoSort(gs, targets));
-    });
-    addMethod(inst, "fingerprint", [gs](VM&, CallArgs& a) -> Value {
-        if (a.pos.empty()) throw RuntimeError("TypeError: Graph.fingerprint(id)");
-        std::string id = argStr(a.pos[0]);
-        if (!gs->byId.count(id))
-            throw RuntimeError(strfmt("ValueError: 未知节点 '", id, "'"));
-        return Value(new StrObj(nodeFpFresh(gs, id)));
-    });
-    addMethod(inst, "plan", [gs](VM&, CallArgs& a) -> Value {
-        return doPlan(gs, a, 0, 1, 2);
-    });
-    addMethod(inst, "build", [gs](VM& vm, CallArgs& a) -> Value {
-        return doBuild(vm, gs, a, 0, 1, 2, 3, 4);
-    });
-    addMethod(inst, "prune", [gs](VM&, CallArgs& a) -> Value {
-        return doPrune(gs, a, 0);
-    });
-    addMethod(inst, "clean", [gs](VM&, CallArgs& a) -> Value {
-        return doClean(gs, a, 0);
-    });
     return Value(inst);
 }
 
