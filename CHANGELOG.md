@@ -4,6 +4,24 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-23（五基准继续专项优化：fib / exc / bgraph / cordis / box）
+
+与基线提交 `3e707d6` 做同机交替对比（11 轮取最小、扣除约 1ms 启动开销）：
+
+- **前后净耗时（解释器 / JIT）**：
+  - `box`：74/42ms → **56/21ms**（解释器 1.32×，JIT **2.00×**）。
+  - `bgraph`：87/78ms → **61/46ms**（1.43× / **1.70×**）。
+  - `cordis`：86/51ms → **65/34ms**（1.32× / **1.50×**）。
+  - `fib`：78/32ms → **58/23ms**（1.34× / **1.39×**），与 CPython（约 20ms）的差距缩小到 0.87×。
+  - `exc`：23/23ms → **17/17ms**（均 **1.35×**），同机 CPython 约 19ms，`exc` 反超 CPython。
+  - 其余基准无功能性回退：`call`/`str`/`proxy`/`refl` JIT 快 1.3–1.45×，解释器侧 `arith`/`dict`/`attr` 快 1.4–1.8×；全 19 个基准输出与基线逐字节一致。
+- **box 与拆箱运算**：`Shape` 缓存 `valueSlot`/`opsMask` 并加 `shapeAddField` 线程局部转移缓存；`ClassObj` 缓存装箱 `__init__`（`boxInit`/`resolveBoxCtor`），`tryBoxConstruct` 直接建实例写 `value` 槽；`lax_jit_binary`/`lax_jit_compare` 内联按 `boxScalar`/`valueSlot` 拆箱并直接计算数值运算/比较；`binaryOpValues`/`compareOpValues` 自动拆箱改迭代循环且拆出标量后不再二次递归查 dunder。
+- **JIT 内联 IC 与常量**：`JitMethodIC` 新增实例原生属性缓存（`ctx.emit`/`ctx.get` 等 `self` 为 None 的原生闭包在生成码内核对 shape/slot/对象后直接内联返回 `[func, None]`）；`JitGlobalIC` 新增内建缓存 `builtinVal`（模块全局未定义时内联返回 `str` 等内建，模块后定义同名变量经页位图自动失效）；字符串常量加载改直连 `lax_jit_push_str_const` 写 JIT 栈槽。
+- **调用路径与 `CallArgs` 池**：新增线程局部 `CallArgsPool` 与 `PooledCallArgs`（借出不同对象、复用 `pos/kw` capacity、重入安全）。`nkw==0` 调用改直连 `lax_jit_call_pos`/`lax_jit_call_method`（原生 `FuncObj` 直连 `f->native`，用户函数优先走新增 `VM::callJitEntry` 极简 JIT 帧入口）；`callValueImpl` 原生函数直连、无 kw 用户函数先试 `callJitEntry`。将 `lax_jit_call_pos`/`lax_jit_call_method` 由含 `flatten` 的 6.6/7.4KB 巨型函数拆为模板化紧凑核心 + `noinline` 冷回退（回落到约 600–800B），`callJitEntry` 拆出 `noinline` 冷尾并消除热路径非内联 `resize`/`Value::operator=`/`__tls_init` 调用；`FramePool::put` 保留 `locals` size 只清槽值。
+- **解释器快路径**：`OP_CALL`/`OP_CALL_METHOD`/`OP_CALL_EXPAND` 去掉每次调用的 `kwIdx` vector 堆分配（改记字节码偏移按需读 4 字节名字下标），通用调用改 `PooledCallArgs` 与原生 `f->native` 直连；两整数槽 `OP_BINARY_ADD/SUB/MUL` 与 `OP_COMPARE_LT..GE` 内联原地计算；`OP_EXC_MATCH` 内建异常直接 `excTypeMatch`；`OP_RAISE` 命中无类型过滤的同帧 handler 时内联回滚栈并跳转。
+- **cordis / buildgraph**：`InstanceObj` 新增 `nativeData`（`std::shared_ptr<void>`）直接持有原生侧状态（cordis `CordisState`、buildgraph `NodeDef`/`GraphState`），省去 dummy `FuncObj` marker 分配与属性写入；`cordis` 父链查找减少多余 `shared_ptr` 拷贝、事件派发 `CallArgs` 池化；`buildgraph` 删除 `indexById` 哈希表，`topoSort` 预解析下标并一次 `reserve` 构建前向星，`NodeDef` 缓存共享只读列表 `ListObj` 供 `makeNode` 直接复用。
+- **验证**：`make test` 全绿（含全部 JIT 三模式一致性）；`make test-asan` 门禁通过；另在 ASan+UBSan（`UBSAN_OPTIONS=halt_on_error=1`）下对 12 个专项测试文件与 5 个基准在默认 JIT / `--no-jit` / `--jit-threshold 1` / `--jit-threshold 0` 共 68 次运行，0 失败。详见 `docs/PERF.md` §9。
+
 ### 2026-12-23（五基准专项性能优化：dict / fib / foriter / closure / exc）
 
 针对与 CPython 差距最大的五个基准做采样与专项优化（净耗时，解释器/JIT）：

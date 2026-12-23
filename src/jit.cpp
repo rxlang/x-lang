@@ -24,6 +24,13 @@ static int64_t jitAdoptPending() {
     return -1;
 }
 
+void jitStoreRaisedError(const Value& exc, const std::string& text) {
+    g_jitRaised = exc;
+    g_jitError = text;
+}
+int64_t jitAdoptPendingExc() { return jitAdoptPending(); }
+void jitStorePlainError(const std::string& msg) { g_jitError = msg; }
+
 
 // ---------------------------------------------------------------------------
 // 帮助函数
@@ -35,13 +42,54 @@ static int64_t jitAdoptPending() {
 // ---------------------------------------------------------------------------
 
 // 二元运算：结果写入 *a；*a/*b 的旧引用被释放，*b 被清空
+// JIT 二元/比较助手的装箱数值直连：拆箱槽指针直接内联取出并计算，
+// 不经过 binaryOpValues/compareOpValues 的多层分派（Box(i)+1 等每轮命中）。
+static inline const Value* jitUnboxScalarFast(const Value& v) {
+    if (v.tag != TAG_OBJ || v.u.obj->type != ObjType::Instance) return &v;
+    auto* inst = v.as<InstanceObj>();
+    if (!inst->cls) return nullptr;
+    const int bt = inst->cls->boxScalar.load(std::memory_order_relaxed);
+    if (bt < 0) return nullptr;   // 非装箱或尚未解析缓存：走通用入口（顺便回填缓存）
+    if (inst->cls->opsMask.load(std::memory_order_relaxed) != 0) return nullptr; // 0xFFFFFFFF 未算/有位 -> 通用
+    if (inst->shape->opsMask != 0) return nullptr;
+    const int32_t slot = inst->shape->valueSlot;
+    if (slot < 0 || (size_t)slot >= inst->slots.size()) return nullptr;
+    const Value& sv = inst->slots[(size_t)slot];
+    if (sv.tag == TAG_OBJ && sv.u.obj == v.u.obj) return nullptr;
+    return &sv;
+}
+
 extern "C" int lax_jit_binary(VM* vm, int op, Value* a, Value* b) {
     try {
         Value out;
-        binaryOpValues(op, *a, *b, out, *vm);
-        *a = Value();      // 释放 a 的旧引用（Value::operator= 会 decref）
-        *b = Value();      // 释放 b 的旧引用
-        *a = std::move(out);
+        const Value* x = jitUnboxScalarFast(*a);
+        const Value* y = x ? jitUnboxScalarFast(*b) : nullptr;
+        bool ok = false;
+        if (y && (x->tag == TAG_INT || x->tag == TAG_FLOAT) &&
+            (y->tag == TAG_INT || y->tag == TAG_FLOAT)) {
+            if (x->tag == TAG_INT && y->tag == TAG_INT &&
+                (op == OP_BINARY_ADD || op == OP_BINARY_SUB || op == OP_BINARY_MUL)) {
+                const int64_t xi = x->u.i, yi = y->u.i;
+                out = Value(op == OP_BINARY_ADD ? (int64_t)((uint64_t)xi + (uint64_t)yi)
+                           : op == OP_BINARY_SUB ? (int64_t)((uint64_t)xi - (uint64_t)yi)
+                                                 : (int64_t)((uint64_t)xi * (uint64_t)yi));
+                ok = true;
+            } else if (op == OP_BINARY_ADD || op == OP_BINARY_SUB ||
+                       op == OP_BINARY_MUL || op == OP_BINARY_DIV) {
+                const double xd = x->tag == TAG_INT ? (double)x->u.i : x->u.d;
+                const double yd = y->tag == TAG_INT ? (double)y->u.i : y->u.d;
+                if (op != OP_BINARY_DIV || yd != 0.0) {
+                    double r = op == OP_BINARY_ADD ? xd + yd
+                             : op == OP_BINARY_SUB ? xd - yd
+                             : op == OP_BINARY_MUL ? xd * yd : xd / yd;
+                    out = Value(r);
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) binaryOpValues(op, *a, *b, out, *vm);
+        *a = std::move(out);   // move 赋值内部一次释放原 a 对象引用
+        *b = Value();
         return 0;
     } catch (RaisedException& e) {
         jitCatchRaised(e);
@@ -54,14 +102,27 @@ extern "C" int lax_jit_binary(VM* vm, int op, Value* a, Value* b) {
     }
 }
 
-// 比较：结果写入 *a
 extern "C" int lax_jit_compare(VM* vm, int op, Value* a, Value* b) {
     try {
         Value out;
-        compareOpValues(op, *a, *b, out, *vm);
-        *a = Value();
-        *b = Value();
+        bool ok = false;
+        const Value* x = jitUnboxScalarFast(*a);
+        const Value* y = x ? jitUnboxScalarFast(*b) : nullptr;
+        if (y && (x->tag == TAG_INT || x->tag == TAG_FLOAT) &&
+            (y->tag == TAG_INT || y->tag == TAG_FLOAT) &&
+            (op == OP_COMPARE_LT || op == OP_COMPARE_LE ||
+             op == OP_COMPARE_GT || op == OP_COMPARE_GE)) {
+            // 与 compareOpValues 一致：大小比较统一转 double 比较
+            const double xd = x->tag == TAG_INT ? (double)x->u.i : x->u.d;
+            const double yd = y->tag == TAG_INT ? (double)y->u.i : y->u.d;
+            out = Value(op == OP_COMPARE_LT ? xd < yd
+                       : op == OP_COMPARE_LE ? xd <= yd
+                       : op == OP_COMPARE_GT ? xd > yd : xd >= yd);
+            ok = true;
+        }
+        if (!ok) compareOpValues(op, *a, *b, out, *vm);
         *a = std::move(out);
+        *b = Value();
         return 0;
     } catch (RaisedException& e) {
         jitCatchRaised(e);
@@ -162,6 +223,53 @@ extern "C" void lax_jit_release2(Obj* a, Obj* b) {
 // 关键：不改动 frame->stack 的 size()（只就地搬运/赋值）。
 // JIT 把 stack.data() 缓存在 saved 寄存器里，一次 realloc 就会让指针失效；
 // 容量由 VM 在进入 JIT 前一次性 resize 到上界，足够本次与后续调用使用。
+extern "C" JitWord lax_jit_push_str_const(VM* vm, Frame* f, JitWord spBytes, JitWord idx) {
+    (void)vm;
+    // 与 opPushStrConst 相同的缓存逻辑，但直接写 JIT 定长栈槽，不动 spHint，
+    // 也不经过 lax_jit_op 的 opcode switch。
+    try {
+        const size_t n = (size_t)(spBytes / 16);
+        if (n >= f->stack.size()) {
+            g_jitError = "内部错误：值栈未预分配";
+            return -1;
+        }
+        const IRProgram* p = VM::prog;
+        const uint32_t ci = (uint32_t)idx;
+        if (!p || ci >= p->consts.size() || p->consts[ci].type != KC_STR) {
+            g_jitError = "内部错误：字符串常量下标越界";
+            return -1;
+        }
+        StrObj* s = nullptr;
+        if (ci < p->strCache.size()) {
+            void*& slot = p->strCache[ci];
+            s = (StrObj*)__atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+            if (!s) {
+                StrObj* nw = new StrObj(p->consts[ci].s);
+                nw->incref();                  // 缓存常驻引用
+                void* expected = nullptr;
+                if (__atomic_compare_exchange_n(&slot, &expected, (void*)nw, false,
+                                                __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                    s = nw;
+                } else {
+                    nw->decref();
+                    s = (StrObj*)expected;
+                }
+            }
+        }
+        if (s) {
+            s->incref();                       // 本次入栈的一份引用
+            Value v(s);                        // 接管刚 incref 的那一份
+            f->stack[n] = std::move(v);
+        } else {
+            f->stack[n] = Value(new StrObj(p->consts[ci].s));
+        }
+        return (JitWord)((n + 1) * 16);
+    } catch (XError& e) {
+        g_jitError = e.what();
+        return -1;
+    }
+}
+
 extern "C" JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord packed) {
     const uint8_t op = (uint8_t)(packed & 0xFF);
     const uint32_t ipOff = (uint32_t)((uint64_t)packed >> 8);
@@ -203,7 +311,20 @@ extern "C" JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord p
             }
         }
 
-        CallArgs args;
+        // 装箱类构造快路径：Box(i) 每轮都走这里，直接建实例而不构造 CallArgs。
+        if (op == OP_CALL && nkw == 0 && callable.isObj() &&
+            callable.u.obj->type == ObjType::Class) {
+            Value boxed;
+            if (vm->tryBoxConstruct(callable.as<ClassObj>(), st.data() + posBase, npos,
+                                    false, boxed)) {
+                for (uint16_t i = 0; i < npos; i++) st[posBase + i] = Value();
+                st[funcIdx] = std::move(boxed);
+                return (int64_t)((funcIdx + 1) * 16);
+            }
+        }
+
+        PooledCallArgs ap;
+        CallArgs& args = *ap;
         args.pos.reserve((size_t)npos + 1);
         for (uint16_t i = 0; i < npos; i++) args.pos.push_back(std::move(st[posBase + i]));
         if (op == OP_CALL_EXPAND) {
@@ -225,7 +346,16 @@ extern "C" JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord p
         if (op == OP_CALL_METHOD && !selfMarker.isNone())
             args.pos.insert(args.pos.begin(), selfMarker);
 
-        Value result = vm->callValue(callable, args);
+        // 原生函数直接调用（callValueImpl 的 Func/native 分支就是这一行），
+        // 省掉 callValue -> callValueImpl 的 switch 层。
+        Value result;
+        if (callable.isObj() && callable.u.obj->type == ObjType::Func &&
+            callable.as<FuncObj>()->native) {
+            result = callable.as<FuncObj>()->native(*vm, args);
+            if (isExcMark(result)) return jitAdoptPending();
+        } else {
+            result = vm->callValue(callable, args);
+        }
         st[funcIdx] = std::move(result);      // 结果落在原 callable 的位置
         return (int64_t)((funcIdx + 1) * 16);
     } catch (RaisedException& e) {
@@ -450,8 +580,47 @@ extern "C" JitWord lax_jit_load_method_ic(VM* vm, Frame* f, JitWord sp, JitWord 
             return -1;
         }
         Value recv = f->stack[n - 1];   // 借用拷贝（incref），回调后仍可用
+        if (ic->instFunc && ic->instShape &&
+            !g_sharedRefs.load(std::memory_order_relaxed) &&
+            recv.isObj() && recv.u.obj->type == ObjType::Instance &&
+            n + 1 <= f->stack.size()) {
+            auto* inst = recv.as<InstanceObj>();
+            if (inst->shape == ic->instShape && ic->instSlot >= 0 &&
+                (size_t)ic->instSlot < inst->slots.size()) {
+                const Value& sv = inst->slots[(size_t)ic->instSlot];
+                if (sv.isObj() && sv.u.obj == ic->instFunc) {
+                    // [recv] -> [func, None]（原生属性闭包 self 为 None）
+                    ic->instFunc->incref();
+                    f->stack[n - 1] = Value(ic->instFunc);
+                    f->stack[n] = Value();
+                    return (JitWord)((n + 1) * 16);
+                }
+            }
+        }
         JitWord r = jitAux<OP_LOAD_METHOD>(vm, f, sp, ic->nameIdx);
         if (r < 0) return r;
+        if (!g_sharedRefs.load(std::memory_order_relaxed) && recv.isObj() &&
+            recv.u.obj->type == ObjType::Instance && (size_t)(r / 16) >= n + 1) {
+            auto* inst = recv.as<InstanceObj>();
+            Value& fv = f->stack[n - 1];
+            if (f->stack[n].isNone() && fv.isObj() &&
+                fv.u.obj->type == ObjType::Func) {
+                auto* fo = fv.as<FuncObj>();
+                const int32_t slot = inst->shape->find((uint32_t)vm->nameIdOf(ic->nameIdx));
+                if (fo->fn == nullptr && fo->native && slot >= 0 &&
+                    (size_t)slot < inst->slots.size() &&
+                    inst->slots[(size_t)slot].isObj() &&
+                    inst->slots[(size_t)slot].u.obj == fo) {
+                    if (ic->instFunc != fo) {
+                        if (ic->instFunc) ic->instFunc->decref();
+                        fo->incref();
+                        ic->instFunc = fo;
+                    }
+                    ic->instShape = inst->shape;
+                    ic->instSlot = slot;
+                }
+            }
+        }
         if (ic->func == nullptr &&
             !g_sharedRefs.load(std::memory_order_relaxed) &&
             recv.isObj()) {
@@ -583,6 +752,7 @@ extern "C" JitWord lax_jit_load_global_ic(VM* vm, Frame* f, JitWord sp, JitWord 
             if (f->module->getGlobalUid(uid, out)) {
                 // 只有单线程才回填：多线程下页表会被并发扩容，无锁读不安全
                 if (!g_sharedRefs.load(std::memory_order_relaxed)) {
+                    if (ic->builtinVal.isObj()) ic->builtinVal = Value();
                     if (GlobalPage* p = f->module->globals.pageOf(uid)) {
                         const uint32_t off = uid & GlobalPage::kMask;
                         ic->module = f->module;
@@ -602,6 +772,25 @@ extern "C" JitWord lax_jit_load_global_ic(VM* vm, Frame* f, JitWord sp, JitWord 
     } catch (XError& e) {
         g_jitError = e.what();
         return -1;
+    }
+    // 内建名回退的单态缓存：模块页位图仍为空时生成码内联压入，模块后来定义同名
+    // 全局变量时位图置位 -> 生成码判定不命中自动回慢路径，语义与逐次查找一致。
+    if (!g_sharedRefs.load(std::memory_order_relaxed)) {
+        const uint32_t uid = vm->nameIdOf(ic->nameIdx);
+        Value bOut;
+        if (vm->findBuiltinUid(uid, bOut) && bOut.isObj()) {
+            const size_t n = (size_t)(sp / 16);
+            if (n < f->stack.size()) {
+                ic->builtinVal = bOut;
+                ic->module = nullptr;
+                ic->page = nullptr;
+                ic->slot = nullptr;
+                ic->pageIdx = uid >> GlobalPage::kShift;
+                ic->mask = (uint64_t)1 << (uid & GlobalPage::kMask);
+                f->stack[n] = std::move(bOut);
+                return (int64_t)((n + 1) * 16);
+            }
+        }
     }
     // 慢路径：内建名查找 / NameError 的完整语义
     return lax_jit_load_global(vm, f, sp, (int64_t)ic->nameIdx);
@@ -1082,7 +1271,11 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_PUSH_CONST: {
                 if (!consts) { ok = false; break; }
                 const auto& c = (*consts)[d.u32a];
-                if (c.type == KC_STR) a->auxOp(OP_PUSH_CONST, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                if (c.type == KC_STR) {
+                    a->setIp((uint32_t)(ip + 1));
+                    a->auxCall((void*)&lax_jit_push_str_const, d.u32a,
+                               (uint32_t)(ip + 1), a->errLabel);
+                }
                 else if (c.type == KC_INT) a->pushConstInt(c.i);
                 else if (c.type == KC_FLOAT) a->pushConstFloat(c.d);
                 else if (c.type == KC_BOOL) a->pushConstBool(c.b);
@@ -1561,8 +1754,10 @@ JitEngine::~JitEngine() {
         gicBlocks.clear();
         // 方法 IC 块：先把缓存的 stub 引用还回去，再释放块本身
         for (auto& e : micBlocks) {
-            for (size_t i = 0; i < e.second; i++)
+            for (size_t i = 0; i < e.second; i++) {
                 if (e.first[i].func) e.first[i].func->decref();
+                if (e.first[i].instFunc) e.first[i].instFunc->decref();
+            }
             delete[] e.first;
         }
         micBlocks.clear();

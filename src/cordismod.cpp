@@ -113,7 +113,9 @@ static std::string argStr(const Value& v) {
 
 static std::shared_ptr<CordisState> getCtxState(const Value& v) {
     if (!v.isObj() || v.u.obj->type != ObjType::Instance) return nullptr;
-    Value* a = v.as<InstanceObj>()->attr(ctxMarkerUid());
+    auto* inst = v.as<InstanceObj>();
+    if (inst->nativeData) return std::static_pointer_cast<CordisState>(inst->nativeData);
+    Value* a = inst->attr(ctxMarkerUid());
     if (!a || !a->isObj() || a->u.obj->type != ObjType::Func) return nullptr;
     auto* f = a->as<FuncObj>();
     if (!f->data) return nullptr;
@@ -143,8 +145,10 @@ static Value makeDisposable(std::function<void()> fn) {
 
 static bool findService(const std::shared_ptr<CordisState>& st, const std::string& name,
                         Value* out) {
-    auto cur = st;
-    while (cur) {
+    // 根节点（无父）是最常见情形：直接在当前节点查一次即可，避免复制 shared_ptr。
+    std::shared_ptr<CordisState> up;
+    const CordisState* cur = st.get();
+    while (true) {
         auto it = cur->services.find(name);
         if (it != cur->services.end()) {
             if (out) *out = it->second;
@@ -154,9 +158,10 @@ static bool findService(const std::shared_ptr<CordisState>& st, const std::strin
             if (out) *out = Value();
             return true;
         }
-        cur = cur->parent.lock();
+        up = cur->parent.lock();
+        if (!up) return false;
+        cur = up.get();
     }
-    return false;
 }
 
 static bool allDepsAvailable(const std::shared_ptr<CordisState>& st,
@@ -368,11 +373,8 @@ static std::vector<std::string> normDeps(const Value& v, bool& ok) {
 static Value makeContext(const std::shared_ptr<CordisState>& st) {
     auto* inst = new InstanceObj();
     inst->setClass(contextClass());
-    auto* marker = new FuncObj();
-    marker->name = "__cordis_ctx__";
-    marker->native = [](VM&, CallArgs&) -> Value { return Value(); };
-    marker->data = st;
-    inst->setAttr(ctxMarkerUid(), Value(marker));
+    inst->nativeData = st;
+    inst->slots.reserve(16);   // Context 方法较多，减少逐个 setAttr 的槽扩容
 
     auto add = [&](const char* name, NativeFunction fn) {
         auto* f = new FuncObj();
@@ -502,20 +504,24 @@ static Value makeContext(const std::shared_ptr<CordisState>& st) {
             evPtr = &a.pos[0].as<StrObj>()->s;
         else { evTmp = argStr(a.pos[0]); evPtr = &evTmp; }
         const std::string& ev = *evPtr;
-        // 事件参数只构造一次，所有监听器共享（回调只读参数）
-        CallArgs args;
+        // 事件参数只构造一次，所有监听器共享（回调只读参数）；池化复用避免每次 emit 分配 vector
+        PooledCallArgs pooledArgs;
+        CallArgs& args = *pooledArgs;
         if (a.pos.size() > 1) {
             args.pos.assign(a.pos.begin() + 1, a.pos.end());
         }
         std::vector<Value> collected;
         if (st->children.empty()) {
             // 常见情况：叶节点（无子上下文）直接沿父链派发，不分配 order/seen
-            auto cur = st;
-            while (cur) {
+            std::shared_ptr<CordisState> up = st;
+            const CordisState* cur = st.get();
+            while (true) {
                 if (!cur->disposed)
-                    emitLocal(vm, cur.get(), ev, args, mode, collected, bailOut);
+                    emitLocal(vm, const_cast<CordisState*>(cur), ev, args, mode, collected, bailOut);
                 if (mode == 2 && bailOut && !bailOut->isNone()) return *bailOut;
-                cur = cur->parent.lock();
+                up = cur->parent.lock();
+                if (!up) break;
+                cur = up.get();
             }
             if (mode == 0) return Value();
             if (mode == 2) return Value();

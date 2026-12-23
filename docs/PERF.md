@@ -411,7 +411,8 @@ JIT，现在也不经过 C++ 栈展开。与 CPython 的比值从 0.09× 变成 
 （该版本已带自适应特化解释器），无 PyPy 可比。
 
 下表是第五轮优化（dict / fib / foriter / closure / exc 专项，见 §8）之后的快照。
-净耗时（毫秒，已扣启动），`py/jit` > 1 表示 xen 更快：
+净耗时（毫秒，已扣启动），`py/jit` > 1 表示 xen 更快（最新第六轮 `fib`/`exc`
+已进一步降到净 23ms / 17ms，见 §9）：
 
 | 基准      | 测什么                        | xen JIT | xen 解释器 | CPython | py/jit | py/nojit |
 | ------- | ------------------------- | ------: | -----: | ------: | -----: | -------: |
@@ -608,3 +609,124 @@ ROUNDS=5 bench/compare_py.sh                # 与 CPython 的 11 项对照
 
 `make test` 全绿（全部功能测试 + 41 个文件的 JIT 三模式逐字节一致，含
 `tests/exceptions.x` 对多子句/自定义异常/tuple/裸 except 的覆盖）。
+
+## 9. 五基准继续专项优化（fib / exc / bgraph / cordis / box）
+
+第六轮在前两轮基础上对 `fib` / `exc` / `bgraph` / `cordis` / `box` 做第二轮深挖。
+对比方式为**同机交替**跑基线提交 `3e707d6` 的独立二进制与新版二进制（11 轮取最小，
+各自扣除约 1ms 启动开销）；机器存在 ±2–3ms 的宿主负载与代码对齐波动，表中数据经
+多轮复测稳定复现。
+
+### 9.1 前后对比
+
+| 基准 | 解释器 前 → 后 | 解释器提速 | JIT 前 → 后 | JIT 提速 |
+| --- | --- | --- | --- | --- |
+| fib | 78 → **58** | 1.34× | 32 → **23** | 1.39× |
+| exc | 23 → **17** | 1.35× | 23 → **17** | 1.35× |
+| bgraph | 87 → **61** | 1.43× | 78 → **46** | 1.70× |
+| cordis | 86 → **65** | 1.32× | 51 → **34** | 1.50× |
+| box | 74 → **56** | 1.32× | 42 → **21** | 2.00× |
+
+注：`exc` 含 `try/except`，`excTable` 非空使 `work` 不进入 JIT，因此 JIT 与解释器
+时间基本一致；本轮通过解释器 `OP_RAISE` / `OP_EXC_MATCH` / `OP_CALL` 快路径把它从
+23ms 降到 17ms。同机交替测得 CPython 3.11 在 `exc` 上净耗时约 19ms、`fib` 约 20ms，
+即 `exc` 已超过 CPython（17ms vs 19ms），`fib` JIT 追到 CPython 的约 0.87×（23ms vs 20ms）。
+
+其余基准：全 19 个基准（`bench/*.x`）新版输出与基线逐字节一致；`call`（JIT 102→77ms，
+1.32×）、`str`（39→30ms，1.30×）、`proxy`（42→29ms，1.45×）、`refl`（34→26ms，1.31×）、
+`smap`（53→47ms，1.13×）、`quote`（37→33ms，1.12×）等同步受益，解释器侧 `arith`
+379→211ms、`dict` 124→87ms、`attr` 342→236ms。`arith`/`dict`/`foriter` 的 JIT 时间
+与基线持平（纯容器/循环内联代码路径未变），`attr`/`method` 的 JIT 有 ±3ms 的对齐波动
+（热路径生成码指令序列与基线一致）。
+
+### 9.2 各项优化
+
+- **box：装箱构造直连 + JIT 拆箱运算重写（`obj.{h,cpp}`、`builtins.cpp`、`vm.{h,cpp}`、`jit.cpp`、`jit_sljit.cpp`）**
+  - `Shape` 新增 `valueSlot` 与 `opsMask`（字段名对应的运算符位图），`Shape::shapeAddField`
+    增加 256 槽线程局部转移缓存（键 `(base, uid)`，命中免锁直接返回下一 shape 和槽号）。
+  - `ClassObj` 缓存 `__init__` 解析结果（`resolveBoxCtor()`，`boxInit` 标记内建装箱类的
+    `__init__`），`tryBoxConstruct` 直接建实例并写 `value` 槽，跳过 `CallArgs` 与一次
+    native `__init__` 调用；接入解释器 `OP_CALL`、JIT `callNoKwSlow` 与 `callValueImpl`。
+  - `unboxValue` 直接走 `boxScalar`/`valueSlot`；`fastClassOpsMask` 免去有效缓存时重复调
+    `classOpsMask`；`binaryOpValues` / `compareOpValues` 自动拆箱改为最多 8 层的迭代循环，
+    拆出标量后直接进入标量路径而不二次递归查 dunder（自定义 dunder 优先级保持不变）。
+  - `lax_jit_binary` / `lax_jit_compare` 自带内联拆箱：按 `boxScalar` / `opsMask` /
+    `valueSlot` 取出内层标量后直接算整数加减乘（补码环绕）、double 四则与 `LT/LE/GT/GE`
+    比较，结果写回 `*a = move(out)` 并清空 `*b`；不支持的形态交回 `binaryOpValues`。
+- **JIT 内联 IC 扩展（`jit.{h,cpp}`、`jit_sljit.cpp`）**
+  - 实例原生属性方法 IC：`ctx.emit` / `ctx.get` 这类存放在实例 `slots` 里的原生闭包
+    （`self` 为 `None`）原先每轮都要经 C 助手查找并压入；现在 `lax_jit_load_method_ic`
+    首次回填 `instFunc`/`instShape`/`instSlot`，生成码 `instL` 分支核对实例类型、`shape`、
+    槽下标边界与槽对象指针，命中后内联 release 旧 `recv`、写 `[func, None]` 并 incref `func`。
+  - 内建全局 IC：`str` 等内建名在模块全局表查不到时缓存进 `JitGlobalIC::builtinVal`
+    （`Value` 成员随 IC 数组析构自动释放），并记下 `pageIdx`/`mask`；生成码核对当前模块
+    该页为空或页位图 `present & mask == 0` 才直接内联压入并 incref —— 模块后来定义同名
+    全局变量时自动 miss 回退，不会遮蔽新定义。
+  - `lax_jit_push_str_const`：JIT 字符串常量直接查/填 `IRProgram::strCache` 并写
+    `f->stack[n]`，替代 `auxOp(OP_PUSH_CONST)`（经 `lax_jit_op` switch + `spHint` 往返）。
+- **JIT 调用胶水精简与代码体积治理（`vm.{h,cpp}`、`obj.h`、`jit.cpp`、`jit_sljit.cpp`）**
+  - 新增线程局部 `CallArgsPool` 与 RAII `PooledCallArgs`：池里借出的是**不同**的
+    `CallArgs*` 并保留 `pos`/`kw` capacity，原生函数回调脚本再调原生函数的重入安全，
+    常规原生调用零 vector 堆分配。
+  - `nkw == 0` 的 `OP_CALL` / `OP_CALL_METHOD` 改调直连 C 助手 `lax_jit_call_pos` /
+    `lax_jit_call_method`：原生 `FuncObj` 用池化 `CallArgs` 直接调 `f->native`；用户字节码
+    函数先试新的 `VM::callJitEntry`（满足无 cell/无异常表/定参等条件时直接取池化帧、
+    绑定参数并调用 `fn->jitEntry`，跳过 `bindArgs`/`callFast`/`tryExecJit` 多层包装），
+    未命中再回退 `callFast`。`OP_CALL_METHOD` 且 `self` 非 `None` 时实参在 JIT 栈槽中
+    物理相邻，直接以 `st.data() + selfIdx` 连续切片传给被调方。
+  - **教训：慎用 `__attribute__((flatten))`**：第一版 `lax_jit_call_pos` 标了 `flatten`
+    且把原生/装箱/通用 `callValue` 写在一起，`callValueImpl` 与 `callFast` 被内联进去，
+    两个助手分别膨胀到 6.6KB 和 7.4KB（反汇编实测），I-cache 压力显著。随后把原生慢回退、
+    通用 `callValue`、装箱、`callFast` 回退拆成 `noinline` 小函数，按模板参数
+    `IsMethod` 实例化紧凑核心（`callNoKwCore<false/true>`），体积回落到约 600–800B；
+    普通函数调用的原生分支单独放小型 `noinline` 助手，避免 `PooledCallArgs` 栈帧与
+    TLS 池守卫污染 `fib` 递归热代码（而方法调用中原生方法占比高，保留内联）。
+  - `callJitEntry` 本身也按冷尾拆分：`backtrace()` / `jitHasRaised` / `throw` 全部移到
+    `noinline` 的 `callJitEntryColdExit`；热路径只在 `locals.size() != n_locals` 时
+    `resize`（`FramePool::put` 改为把 `locals` 槽值清空但保留 size，配合所有取帧点的
+    `resize(n_locals)` 使热路径 `resize` 成为空操作）；参数写入因目标槽已全为 `TAG_NONE`
+    直接写 tag/payload + 内联 incref，省掉非内联 `Value::operator=` 调用；返回值的
+    `jret` 原始字段转移，TLS `callStack`/`g_framePool` 地址只计算一次。反汇编确认热路径
+    原先每次调用多达 7 次辅助函数调用（含 3 次 `__tls_init` 守卫调用）降至仅必要项。
+  - `callNoKwCore` 借用 `st[funcIdx]` 引用（直到 `finish` 才覆盖该槽）省去每次调用一次
+    多余的 `callable` incref/decref；`finishJitCall` 只对 `TAG_OBJ` 槽做 decref 并清 tag。
+  - `VM::callValueImpl` 对 `FuncObj::native` 直连 `f->native`，无关键字参数的用户函数先试
+    `callJitEntry` 再回退 `callFast`，让 cordis 派发监听器 `h1`/`h2` 这类「原生 → 脚本」
+    回调也走极简 JIT 帧入口。
+- **解释器主循环与异常路径（`vm.cpp`）**
+  - `OP_CALL` / `OP_CALL_METHOD` / `OP_CALL_EXPAND` 去掉每次调用的 `vector<uint32_t> kwIdx`
+    堆分配：只记录关键字名字下标在字节码中的起始偏移 `kwIp`，通用分支直接从
+    `frame.fn->code` 读 4 字节小端索引；通用 `CallArgs` 改 `PooledCallArgs`，原生 `FuncObj`
+    直接调 `f->native(*this, args)`。这对带关键字参数的原生调用（`g.add(inputs=..., ...)`
+    在解释器模式下）消除了一次每次必做的堆分配。
+  - 新增内联快路径：两槽均为 `TAG_INT` 的 `OP_BINARY_ADD/SUB/MUL` 与 `OP_COMPARE_LT..GE`；
+    内建异常 `ExceptionObj` 对异常 `Class` 的 `OP_EXC_MATCH` 直接 `excTypeMatch`；`OP_RAISE`
+    在栈顶 try handler 满足无类型过滤且覆盖当前指令时直接回滚值栈、弹 `tryStack`、跳转到
+    `e.target`（不经过 `dispatchException`/`propagateExc` 与 `lastBacktrace` 拼接）。
+- **cordis（`cordismod.cpp`、`obj.h`）**
+  - `InstanceObj` 新增 `std::shared_ptr<void> nativeData` 存放原生侧共享状态，替代原先
+    挂在实例属性上的 dummy `FuncObj` marker（`Context` 构造不再多分配一个 `FuncObj` 和
+    一次 `setAttr`）；`getCtxState` 优先读 `nativeData`，保留旧 marker 回退兼容。
+  - `findService` 与 `dispatch` 叶节点沿父链上溯时，只有真正走向父节点才拷贝 `shared_ptr`，
+    原实现每轮循环与每跳都复制 `shared_ptr`（两次原子加减）；`dispatch` 的 `CallArgs`
+    改用 `PooledCallArgs` 复用缓冲。
+- **buildgraph（`buildgraphmod.cpp`）**
+  - `topoSort` 预先把所有节点依赖字符串一次性解析成节点下标 `depIdx`（下标即
+    `NodeDef::order`，删掉了冗余的 `indexById` 哈希表及其增删重建），前向星
+    `indeg/head/to/nxt` 一次性 `reserve` 边数后按下标构建，最小堆顺序与错误消息保持原样。
+  - `NodeDef` 的输入/输出/依赖列表改为缓存 `Value inputsList/outputsList/depsList`：
+    入参已是纯字符串 `List` 时直接共享该 `ListObj`（这些字段只读），否则只建一次列表；
+    `makeNode` 直接铺共享的 7 字段 `nodeWrapperShape()`、写 `nativeData` 并顺序压入 7 个槽位，
+    不再为每个包装节点新建 3 个 `ListObj` 并复制 3 份 vector（基准中 `g.add` 的返回值
+    随即丢弃，原来这些列表分配纯属浪费）。
+
+### 9.3 验证与复现
+
+- `make test`：全绿（单元 + 功能 + 包机制 + 41 个文件的 JIT 三模式逐字节一致）。
+- `make test-asan`：官方门禁通过（无内存错误/UB，仅有门禁说明中预期的退出残留泄漏）。
+- 补充 ASan+UBSan 覆盖（`UBSAN_OPTIONS=halt_on_error=1`、`detect_leaks=0`）：对
+  `buildgraph.x`、`cordis.x`、`adv_opt.x`、`exceptions.x`、`jit_semantics.x`、
+  `jit_builtins.x`、`advanced_features.x`、`oop_types.x`、`closure_layer.x`、
+  `strings_exceptions.x`、`concurrency_api.x`、`peg_parser.x` 以及 5 个专项基准，
+  在默认 JIT、`--no-jit`、`--jit-threshold 1`、`--jit-threshold 0` 四种模式下共运行
+  68 次，0 失败。

@@ -396,30 +396,33 @@ public:
         if (!c) return;
         if (!native64 || !ic) { jump(missL); return; }
         const GlobalLayout& G = globalLayout();
+        JitGlobalIC probe;
+        const sljit_sw offBuiltinVal = (sljit_sw)((const char*)&probe.builtinVal -
+                                                (const char*)&probe);
+        size_t bLtL = newLabel(), hitBuiltinL = newLabel();
+        op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM0(), G.sharedRefs);
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, 0, missL);
         op1(SLJIT_MOV, T0, 0, R_FRAME, 0);
         load64(T0, T0, G.frameModule);                // frame->module
         op1(SLJIT_MOV, T1, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic);
         load64(T2, T1, G.icModule);
-        jumpIf(SLJIT_NOT_EQUAL, T0, 0, T2, 0, missL);
-        // 多线程时不走快路径（一张字节读，命中时预测良好）
-        op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM0(), G.sharedRefs);
-        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, 0, missL);
+        jumpIf(SLJIT_NOT_EQUAL, T0, 0, T2, 0, bLtL);
         // pages 字节长度
         load64(T3, T0, G.pagesBegin);
         load64(T4, T0, G.pagesFinish);
         op2(SLJIT_SUB, T4, 0, T4, 0, T3, 0);
         op1(SLJIT_MOV_U32, T5, 0, SLJIT_MEM1(T1), G.icPageIdx);
         op2(SLJIT_SHL, T5, 0, T5, 0, SLJIT_IMM, 3);   // 下标 × sizeof(ptr)
-        jumpIf(SLJIT_GREATER_EQUAL, T5, 0, T4, 0, missL);
+        jumpIf(SLJIT_GREATER_EQUAL, T5, 0, T4, 0, bLtL);
         op2(SLJIT_ADD, T3, 0, T3, 0, T5, 0);
         load64(T3, T3, 0);                            // pages[pageIdx]
         load64(T2, T1, G.icPage);
-        jumpIf(SLJIT_NOT_EQUAL, T3, 0, T2, 0, missL);
+        jumpIf(SLJIT_NOT_EQUAL, T3, 0, T2, 0, bLtL);
         load64(T4, T3, G.pagePresent);                // 页内位图
         load64(T6, T1, G.icMask);
         op2(SLJIT_AND, T4, 0, T4, 0, T6, 0);
-        jumpIfImm(SLJIT_EQUAL, T4, 0, 0, missL);
-        // 取值：新栈顶槽沿用 LOAD_GLOBAL 的 push 约定（sp 以上的槽必须为空）
+        jumpIfImm(SLJIT_EQUAL, T4, 0, 0, bLtL);
+        // 模块全局命中
         load64(T5, T1, G.icSlot);                     // &page->v[off]
         pushSlot();
         topAddr(T0);
@@ -431,6 +434,36 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
         emitIncrefInline();
         bind(skipInc);
+        jump(doneL);
+
+        // ---- 内建名回退快路径：ic->builtinVal 非空，且当前模块页位图仍未定义该名 ----
+        bind(bLtL);
+        load64(T2, T1, offBuiltinVal);                // builtinVal.tag
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, missL);
+        op1(SLJIT_MOV, T0, 0, R_FRAME, 0);
+        load64(T0, T0, G.frameModule);                // frame->module（可为 null）
+        jumpIfImm(SLJIT_EQUAL, T0, 0, 0, missL);
+        load64(T3, T0, G.pagesBegin);
+        load64(T4, T0, G.pagesFinish);
+        op2(SLJIT_SUB, T4, 0, T4, 0, T3, 0);
+        op1(SLJIT_MOV_U32, T5, 0, SLJIT_MEM1(T1), G.icPageIdx);
+        op2(SLJIT_SHL, T5, 0, T5, 0, SLJIT_IMM, 3);
+        jumpIf(SLJIT_GREATER_EQUAL, T5, 0, T4, 0, missL);
+        op2(SLJIT_ADD, T3, 0, T3, 0, T5, 0);
+        load64(T3, T3, 0);                            // pages[pageIdx]
+        jumpIfImm(SLJIT_EQUAL, T3, 0, 0, hitBuiltinL); // 页尚未分配 -> 该全局名肯定未定义
+        load64(T4, T3, G.pagePresent);
+        load64(T6, T1, G.icMask);
+        op2(SLJIT_AND, T4, 0, T4, 0, T6, 0);
+        jumpIfImm(SLJIT_NOT_EQUAL, T4, 0, 0, missL);  // 模块已定义同名变量 -> 回慢路径
+        bind(hitBuiltinL);
+        op1(SLJIT_MOV, T2, 0, SLJIT_MEM1(T1), offBuiltinVal + 8); // 再取一次（防寄存器复用歧义）
+        pushSlot();
+        topAddr(T0);
+        storeImm(T0, 0, JIT_TAG_OBJ);
+        store64(T0, 8, T2);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
+        emitIncrefInline();
         jump(doneL);
     }
 
@@ -517,28 +550,80 @@ public:
         if (!native64 || !ic) { jump(missL); return; }
         const GlobalLayout& G = globalLayout();
         const InstLayout& L = instLayout();
+        // 实例原生属性缓存的字段偏移（按地址差计算，布局改动自动跟随）
+        JitMethodIC probe;
+        const sljit_sw offInstFunc = (sljit_sw)((const char*)&probe.instFunc - (const char*)&probe);
+        const sljit_sw offInstShape = (sljit_sw)((const char*)&probe.instShape - (const char*)&probe);
+        const sljit_sw offInstSlot = (sljit_sw)((const char*)&probe.instSlot - (const char*)&probe);
+        const sljit_sw icAddr = (sljit_sw)(uintptr_t)ic;
+
+        size_t instL = newLabel();
         op1(SLJIT_MOV_U8, T0, 0, SLJIT_MEM0(), G.sharedRefs);
         jumpIfImm(SLJIT_NOT_EQUAL, T0, 0, 0, missL);
         topAddr(T0);                                  // 接收者槽
         load64(T1, T0, 0);
-        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, missL);
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, instL);
         loadObjPtr(T1, T0, 8);                        // recv
-        op1(SLJIT_MOV, T2, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic);
-        load64(T3, T2, G.micFunc);                    // ic->func
-        jumpIfImm(SLJIT_EQUAL, T3, 0, 0, missL);      // 未回填
+        op1(SLJIT_MOV, T2, 0, SLJIT_IMM, icAddr);
+        load64(T3, T2, G.micFunc);                    // ic->func（内建 stub 缓存）
+        jumpIfImm(SLJIT_EQUAL, T3, 0, 0, instL);      // 未回填 -> 试实例缓存
         op1(SLJIT_MOV_U32, T4, 0, SLJIT_MEM1(T2), G.micType);
         op1(SLJIT_MOV_U8, T5, 0, SLJIT_MEM1(T1), L.type);
-        jumpIf(SLJIT_NOT_EQUAL, T4, 0, T5, 0, missL);
-        // 命中：[recv] → [func, self]
+        jumpIf(SLJIT_NOT_EQUAL, T4, 0, T5, 0, instL);
+        // 内建容器方法命中：[recv] → [func, self=recv]
         pushSlot();
-        topAddr(T5);                                  // &self（新槽）
+        topAddr(T5);
         storeImm(T5, 0, JIT_TAG_OBJ);
-        store64(T5, 8, T1);                           // self = recv（所有权转移）
-        op2(SLJIT_SUB, T0, 0, T5, 0, SLJIT_IMM, 16);  // &func（旧槽）
+        store64(T5, 8, T1);
+        op2(SLJIT_SUB, T0, 0, T5, 0, SLJIT_IMM, 16);
         storeImm(T0, 0, JIT_TAG_OBJ);
-        store64(T0, 8, T3);                           // func = stub
+        store64(T0, 8, T3);
         op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
-        emitIncrefInline();                           // 栈多持有一份 func 引用
+        emitIncrefInline();
+        jump(doneL);
+
+        // ---- 实例原生属性方法缓存（self 为 None 的原生闭包，如 ctx.emit）----
+        // 命中条件：实例类型、shape 与缓存一致、slot 下标在界内、槽内对象指针 == ic->instFunc。
+        // 结果 [func, None]：旧 recv 槽里的那份引用先 release 掉（常见路径内联减计数，
+        // 不触发 icall），再把槽改写为 func（incref 一份）与新槽 None。
+        bind(instL);
+        topAddr(T0);
+        load64(T1, T0, 0);
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, missL);
+        loadObjPtr(T1, T0, 8);                        // recv Obj*
+        op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM1(T1), L.type);
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, L.instanceTag, missL);
+        op1(SLJIT_MOV, T4, 0, SLJIT_IMM, icAddr);     // T4 = ic
+        load64(T3, T4, offInstFunc);                  // T3 = ic->instFunc
+        jumpIfImm(SLJIT_EQUAL, T3, 0, 0, missL);
+        load64(T5, T1, L.shape);
+        load64(T6, T4, offInstShape);
+        jumpIf(SLJIT_NOT_EQUAL, T5, 0, T6, 0, missL);
+        op1(SLJIT_MOV_U32, T5, 0, SLJIT_MEM1(T4), offInstSlot);   // slot（只缓存 >=0）
+        op2(SLJIT_SHL, T5, 0, T5, 0, SLJIT_IMM, 4);               // 字节偏移 slot*16
+        load64(T6, T1, L.slotsBegin);
+        load64(T2, T1, L.slotsFinish);
+        op2(SLJIT_SUB, T2, 0, T2, 0, T6, 0);                           // slots 字节长度
+        jumpIf(SLJIT_GREATER_EQUAL, T5, 0, T2, 0, missL);            // 越界 -> miss
+        op2(SLJIT_ADD, T6, 0, T6, 0, T5, 0);                           // &slots[slot]
+        load64(T5, T6, 0);
+        jumpIfImm(SLJIT_NOT_EQUAL, T5, 0, JIT_TAG_OBJ, missL);
+        load64(T5, T6, 8);
+        jumpIf(SLJIT_NOT_EQUAL, T5, 0, T3, 0, missL);                // 槽值对象 != 缓存方法 -> miss
+        // HIT：T1 = recv Obj*（全程未改）
+        op1(SLJIT_MOV, SLJIT_R0, 0, T1, 0);
+        emitReleaseInline();   // 消耗栈上原 recv 的一份引用（内联减计数，极少进 icall）
+        // icall 可能破坏 scratch：全部按 R_STACK/R_SP/ic 立即数重取
+        topAddr(T0);
+        storeImm(T0, 0, JIT_TAG_OBJ);
+        op1(SLJIT_MOV, T2, 0, SLJIT_IMM, icAddr);
+        load64(T3, T2, offInstFunc);
+        store64(T0, 8, T3);                              // slot0 = func
+        storeImm(T0, 16, JIT_TAG_NONE);
+        storeImm(T0, 24, 0);                             // slot1 = None
+        pushSlot();                                      // sp += 16
+        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
+        emitIncrefInline();                              // func 持有一份新引用
         jump(doneL);
     }
 
@@ -694,9 +779,16 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
         op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+        if (native64 && nkw == 0 && (op == OP_CALL || op == OP_CALL_METHOD)) {
+            op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)npos);
+            callC((const void*)(op == OP_CALL ? (const void*)&lax_jit_call_pos
+                                              : (const void*)&lax_jit_call_method),
+                  SLJIT_ARGS4(W, W, W, W, W));
+        } else {
         op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM,
             (sljit_sw)(((int64_t)ipOff << 8) | (int64_t)(op & 0xFF)));
         callC((const void*)&lax_jit_call, SLJIT_ARGS4(W, W, W, W, W));
+        }
         jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);   // -1 → 错误出口
         op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
         if (specialize) bind(doneL);

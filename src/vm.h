@@ -119,6 +119,13 @@ public:
     Value callFunction(FuncObj* fn, CallArgs& args);
     // 快速调用：实参为父帧值栈上的连续切片，跳过 CallArgs 直接绑定（见 vm.cpp）
     Value callFast(FuncObj* fn, const Value* argv, size_t npos);
+    // 已知参数恰好等于形参数（无关键字/默认值/cell/生成器）且已有 JIT 入口时的
+    // 极简调用路径：跳过 bindArgs、ProgScope、默认值/cell 分支与多层转发。
+    // 返回 false 表示不满足条件（调用方回退 callFast / callValue）。
+    bool callJitEntry(FuncObj* fn, const Value* argv, size_t npos, Value& out);
+    // 装箱类构造快路径（Box(i) 等）：__init__ 解析为内建装箱 __init__ 时直接
+    // 建实例并写 value 槽，省掉 CallArgs 与一次 native 调用。返回 false 交回通用路径。
+    bool tryBoxConstruct(ClassObj* cls, const Value* argv, size_t npos, bool hasKw, Value& out);
     // 已绑定参数的帧尝试用 JIT 执行；返回 true 时 out 有效（可能是 excMark）。
     // false 表示未/不能编译（或 JIT 要求回退解释器），调用方转 execute()。
     bool tryExecJit(FuncObj* fn, Frame& frame, Value& out);

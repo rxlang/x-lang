@@ -59,7 +59,9 @@ struct FramePool {
     }
     void put(Frame* f) noexcept {
         f->fn = nullptr;
-        f->locals.clear();      // clear 不动 capacity —— 这正是复用的意义
+        // 槽值清空但保留 size：调用方接帧后第一件事就是 resize(n_locals)，
+        // size 已相等时 resize 是空操作，不再触发 _M_default_append 构造循环。
+        for (auto& v : f->locals) v = Value();
         f->cells.clear();
         f->derefs.clear();
         // 值栈保留 size 并把槽重置为空：JIT 帧把 stack 当定长槽区用，
@@ -870,8 +872,10 @@ Value VM::execute(Frame& frame) {
                 case OP_CALL: case OP_CALL_METHOD: case OP_CALL_EXPAND: {
                     uint16_t npos = frame.rdU16();
                     uint16_t nkw = frame.rdU16();
-                    std::vector<uint32_t> kwIdx(nkw);
-                    for (uint16_t i = 0; i < nkw; i++) kwIdx[i] = frame.rdU32();
+                    // 关键字名字下标留在字节码里按需读取，避免每次调用
+                    // 都分配一个临时 vector<uint32_t>（nkw>0 时一次堆分配）。
+                    const size_t kwIp = frame.ip;
+                    frame.ip += (size_t)nkw * 4;
 
                     // CALL:        [func, pos..., kw...]
                     // CALL_METHOD: [func, self, pos..., kw...]
@@ -929,10 +933,21 @@ Value VM::execute(Frame& frame) {
                             break;
                         }
                     }
-                    CallArgs args;
-                    // 实参个数已知：一次 reserve 掉，避免 vector 反复扩容。
-                    // 方法调用还要在头部插 self，预留 +1 —— 否则下面的
-                    // insert(begin) 必然触发重新分配并整体搬移所有实参。
+                    // 装箱类构造快路径（Box(i)）：直接建实例写 value 槽。
+                    if (op == OP_CALL && nkw == 0 && callable.isObj() &&
+                        callable.u.obj->type == ObjType::Class) {
+                        Value boxed;
+                        if (tryBoxConstruct(callable.as<ClassObj>(), stack.data() + posBase,
+                                            npos, false, boxed)) {
+                            stack.resize(funcIdx);
+                            push(boxed);
+                            break;
+                        }
+                    }
+                    PooledCallArgs pooledArgs;
+                    CallArgs& args = *pooledArgs;
+                    // 池化 CallArgs 已保留 pos/kw capacity，常规调用零堆分配；
+                    // 若 expand 展开后变多，vector 自身仍会自动扩容。
                     args.pos.reserve(npos + (op == OP_CALL_METHOD ? 1 : 0));
                     if (nkw) args.kw.reserve(nkw);
                     for (uint16_t i = 0; i < npos; i++)
@@ -945,12 +960,22 @@ Value VM::execute(Frame& frame) {
                         bool has = false;
                         while (iterNext(*this, it, item, has)) args.pos.push_back(item);
                     }
-                    for (uint16_t i = 0; i < nkw; i++)
-                        args.kw.emplace_back(names[kwIdx[i]], std::move(stack[n - nkw + i]));
+                    for (uint16_t i = 0; i < nkw; i++) {
+                        const uint8_t* q = frame.fn->code.data() + kwIp + (size_t)i * 4;
+                        uint32_t ni = (uint32_t)q[0] | ((uint32_t)q[1] << 8) |
+                                      ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+                        args.kw.emplace_back(names[ni], std::move(stack[n - nkw + i]));
+                    }
                     stack.resize(funcIdx);
                     if (op == OP_CALL_METHOD && !selfMarker.isNone())
                         args.pos.insert(args.pos.begin(), selfMarker);
-                    Value result = callValueImpl(callable, args);
+                    Value result;
+                    if (callable.isObj() && callable.u.obj->type == ObjType::Func &&
+                        callable.as<FuncObj>()->native) {
+                        result = callable.as<FuncObj>()->native(*this, args);
+                    } else {
+                        result = callValueImpl(callable, args);
+                    }
                     if (isExcMark(result)) {
                         if (!adoptPending()) return excMark();
                         break;
@@ -1116,6 +1141,19 @@ Value VM::execute(Frame& frame) {
                 case OP_BINARY_DIV: case OP_BINARY_MOD: case OP_BINARY_POW:
                 case OP_BINARY_FLOORDIV: case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
                 case OP_BINARY_BAND: case OP_BINARY_BOR: case OP_BINARY_BXOR: {
+                    const size_t sz = stack.size();
+                    if (op <= OP_BINARY_MUL && sz >= 2 &&
+                        stack[sz - 2].tag == TAG_INT && stack[sz - 1].tag == TAG_INT) {
+                        // 原地在栈槽上完成整数加减乘（补码环绕，与 binaryOpValues 一致），
+                        // 省掉两次 pop + 一次函数调用 + 一次 push。
+                        const int64_t x = stack[sz - 2].u.i, y = stack[sz - 1].u.i;
+                        const int64_t r = op == OP_BINARY_ADD ? (int64_t)((uint64_t)x + (uint64_t)y)
+                                         : op == OP_BINARY_SUB ? (int64_t)((uint64_t)x - (uint64_t)y)
+                                         : (int64_t)((uint64_t)x * (uint64_t)y);
+                        stack[sz - 2] = Value(r);
+                        stack.pop_back();
+                        break;
+                    }
                     Value b = pop(), a = pop(), out;
                     binaryOpValues(op, a, b, out, *this);
                     push(out);
@@ -1144,6 +1182,17 @@ Value VM::execute(Frame& frame) {
                 case OP_COMPARE_LE: case OP_COMPARE_GT: case OP_COMPARE_GE:
                 case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
                 case OP_COMPARE_IN: case OP_COMPARE_NOT_IN: {
+                    const size_t sz = stack.size();
+                    if (op >= OP_COMPARE_LT && op <= OP_COMPARE_GE && sz >= 2 &&
+                        stack[sz - 2].tag == TAG_INT && stack[sz - 1].tag == TAG_INT) {
+                        const int64_t x = stack[sz - 2].u.i, y = stack[sz - 1].u.i;
+                        bool r = op == OP_COMPARE_LT ? x < y
+                               : op == OP_COMPARE_LE ? x <= y
+                               : op == OP_COMPARE_GT ? x > y : x >= y;
+                        stack[sz - 2] = Value(r);
+                        stack.pop_back();
+                        break;
+                    }
                     Value b = pop(), a = pop(), out;
                     compareOpValues(op, a, b, out, *this);
                     push(out);
@@ -1469,8 +1518,25 @@ Value VM::execute(Frame& frame) {
                     break;
                 }
                 case OP_EXC_MATCH: {
-                    // except 子句类型检查专用：等价于 isinstance(exc, cls)，
-                    // 但省掉全局名字查找与一次内建调用（CallArgs 堆分配）。
+                    // except 子句类型检查专用：等价于 isinstance(exc, cls)。
+                    // 内建异常类的 ExceptionObj 直接走 excTypeMatch（沿静态父链比较），
+                    // 并在原槽位改写结果，省掉两次 pop 和一次 push。
+                    const size_t sz = stack.size();
+                    if (sz >= 2) {
+                        const Value& cv = stack[sz - 1];
+                        const Value& ev = stack[sz - 2];
+                        bool m;
+                        if (cv.isObj() && cv.u.obj->type == ObjType::Class &&
+                            cv.as<ClassObj>()->isException &&
+                            ev.isObj() && ev.u.obj->type == ObjType::ExceptionObj) {
+                            m = excTypeMatch(ev, cv.as<ClassObj>()->name);
+                        } else {
+                            m = isInstanceValue(*this, ev, cv);
+                        }
+                        stack[sz - 2] = Value(m);
+                        stack.pop_back();
+                        break;
+                    }
                     Value clsV = pop();
                     Value exc = pop();
                     push(Value(isInstanceValue(*this, exc, clsV)));
@@ -1480,7 +1546,31 @@ Value VM::execute(Frame& frame) {
                     // 不再 throw：先在本帧的异常表里找 handler（绝大多数
                     // try/except 都在同一帧内），命中就就地跳转；接不住才
                     // 走 propagateExc 交给上一层。
-                    Value exc = normalizeExceptionValue(pop());
+                    Value exc = std::move(stack.back());
+                    stack.pop_back();
+                    if (!exc.isObj() || exc.u.obj->type != ObjType::ExceptionObj)
+                        exc = normalizeExceptionValue(exc);
+                    // 内联最常见的单 handler 且不做类型过滤（type=*）的同帧分发，
+                    // 省掉一次 dispatchException 函数调用与循环查找。
+                    if (!frame.tryStack.empty() && frame.fn &&
+                        !frame.fn->excTable.empty()) {
+                        const auto& ti = frame.tryStack.back();
+                        if (ti.first < frame.fn->excTable.size()) {
+                            const ExcHandlerEntry& e = frame.fn->excTable[ti.first];
+                            if (e.typeIdx == UINT32_MAX && frame.insnIp >= e.start &&
+                                frame.insnIp < e.end && e.target != frame.insnIp) {
+                                const uint32_t base = ti.second;
+                                if (base <= stack.size()) stack.resize(base);
+                                frame.tryStack.pop_back();
+                                frame.curExc = exc;
+                                frame.ip = e.target;
+                                frame.insnIp = e.target;
+                                frame.stack.push_back(exc);
+                                lastBacktrace.clear();
+                                break;
+                            }
+                        }
+                    }
                     if (dispatchException(frame, exc)) { lastBacktrace.clear(); break; }
                     return propagateExc(std::move(exc));
                 }
@@ -1548,6 +1638,11 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
     return r;
 }
 
+static inline uint32_t valueFieldUidCached() {
+    static const uint32_t u = LAX_UID("value");
+    return u;
+}
+
 Value VM::callValueImpl(const Value& callable, CallArgs& args) {
     if (!callable.isObj())
         throw RuntimeError(strfmt("TypeError: '", typeNameOf(callable), "' 不可调用"));
@@ -1556,6 +1651,14 @@ Value VM::callValueImpl(const Value& callable, CallArgs& args) {
         case ObjType::Func: {
             auto* f = static_cast<FuncObj*>(o);
             if (f->native) return f->native(*this, args);
+            // 无关键字参数的字节码函数走 callFast：省掉 bindArgs 的位掩码/名字比对，
+            // 以及 callFunction 里的通用帧准备。异常仍按 callValueImpl 约定以
+            // excMark + pendingExc 交回（callFast 内部就是 execFrame）。
+            if (args.kw.empty()) {
+                Value jres;
+                if (callJitEntry(f, args.pos.data(), args.pos.size(), jres)) return jres;
+                return callFast(f, args.pos.data(), args.pos.size());
+            }
             return callFunction(f, args);
         }
         case ObjType::BoundMethod: {
@@ -1761,13 +1864,14 @@ Value VM::callValueImpl(const Value& callable, CallArgs& args) {
                 auto* inst = new InstanceObj();
                 inst->setClass(cls);
                 Value self(inst);
-                // 查找 __init__（用 callValueImpl：__init__ 里 raise 的异常要
-                // 以 excMark 的形式交回上一层帧，而不是在这里变成 C++ 异常）。
-                // 用无分配的 findClassMethodUid 替代 std::function 递归：装箱类
-                // Box(i) 之类的高频构造每次省掉一次闭包构造/销毁。
-                static const uint32_t kInitUid = LAX_UID("__init__");
-                Value initFn;
-                if (findClassMethodUid(cls, kInitUid, initFn)) {
+                // __init__ 解析结果缓存在类上（含基类链查找）；内建装箱 __init__
+                // 只写一个 value 属性，直接内联掉 CallArgs 与 native 调用。
+                const bool boxInit = cls->resolveBoxCtor();
+                const Value& initFn = cls->ctorInit;
+                if (boxInit && args.kw.empty()) {
+                    if (!args.pos.empty())
+                        inst->setAttr(valueFieldUidCached(), args.pos[0]);
+                } else if (initFn.isObj() && initFn.u.obj->type == ObjType::Func) {
                     CallArgs a2;
                     a2.pos.reserve(args.pos.size() + 1);
                     a2.pos.push_back(self);
@@ -1999,6 +2103,81 @@ Value VM::execFrame(FuncObj* fn, Frame& frame) {
 // 只覆盖最常见形态：普通用户函数 + 纯位置参数。其余情况（内建函数、
 // *args/**kwargs、生成器、泛型约束、缺参数需要报错文案）一律回退通用路径，
 // 保证语义只有一份实现。
+bool VM::tryBoxConstruct(ClassObj* cls, const Value* argv, size_t npos, bool hasKw,
+                         Value& out) {
+    if (hasKw || !cls || !cls->resolveBoxCtor()) return false;
+    auto* inst = new InstanceObj();
+    inst->setClass(cls);
+    if (npos > 0) inst->setAttr(valueFieldUidCached(), argv[0]);
+    out = Value(inst);
+    return true;
+}
+
+// callJitEntry 冷尾：仅在生成码返回非 0（异常/报错/回退）时进入。
+// 单独 noinline 是为了不把 backtrace() 的 std::string 临时对象、JIT 异常槽
+// 处理等冷代码塞进热函数栈帧（实测能让 callJitEntry 减少 2 次 TLS init 调用
+// 和栈保护 canary，热路径栈帧缩小一半以上）。
+static __attribute__((noinline)) bool callJitEntryColdExit(VM* vm, int r, Value& out) {
+    if (r != 0 && VM::lastBacktrace.empty()) VM::lastBacktrace = vm->backtrace();
+    if (jitHasRaised()) {
+        Value ex;
+        jitTakeRaised(&ex);
+        vm->setPendingExc(std::move(ex));
+        out = excMark();
+        return true;
+    }
+    if (r == 1) throw RuntimeError(jitLastError());
+    return false;   // r == 2：回退通用调用路径
+}
+
+bool VM::callJitEntry(FuncObj* fn, const Value* argv, size_t npos, Value& out) {
+    if (!fn->jitEntry || !jit || !jit->enabled || inGoroutine || !fn->fn)
+        return false;
+    const IRFunc& irf = *fn->fn;
+    if (npos != (size_t)irf.n_params || fn->ownerProg != prog ||
+        irf.n_cells != 0 || !fn->cells.empty() || !irf.type_params.empty() ||
+        !irf.excTable.empty() ||
+        (irf.flags & (FF_VARARG | FF_KWARGS | FF_KWONLY | FF_GENERATOR)))
+        return false;
+    if (callDepth >= MAX_CALL_DEPTH)
+        throw RuntimeError(strfmt("RecursionError: 超过最大递归深度 ", MAX_CALL_DEPTH));
+    // 提前取一次 TLS 地址供下面复用，避免 GCC 在多次调用后反复重算 TLS 偏移与 __tls_init。
+    auto& pool = g_framePool;
+    auto& cs = callStack;
+    ++callDepth;
+    Frame* fp = pool.get();
+    fp->fn = &irf;
+    fp->module = fn->module;
+    const size_t nLocals = (size_t)irf.n_locals;
+    if (fp->locals.size() != nLocals) fp->locals.resize(nLocals);
+    // 池化帧（及新 resize 的槽）所有 locals 槽均为 TAG_NONE，直接接管写入 +
+    // incref，省掉每个参数一次非内联 Value::operator= 与旧值检查。
+    Value* locs = fp->locals.data();
+    for (size_t i = 0; i < npos; i++) {
+        locs[i].tag = argv[i].tag;
+        locs[i].u = argv[i].u;
+        if (locs[i].tag == TAG_OBJ) locs[i].u.obj->incref();
+    }
+    const size_t need = fn->jitSlots;
+    if (need > fp->stack.size()) fp->stack.resize(need);
+    // 注意：fp 若抛异常路径需归还，这里严格对齐 tryExecJit 的无 C++ 抛出约定。
+    cs.push_back(fp);
+    Value jret;
+    int r = ((JitFn)fn->jitEntry)(this, fp, &jret);
+    cs.pop_back();
+    --callDepth;
+    pool.put(fp);
+    if (__builtin_expect(r == 0, 1)) {
+        if (out.tag == TAG_OBJ) out.u.obj->decref();
+        out.tag = jret.tag;
+        out.u = jret.u;
+        jret.tag = TAG_NONE;
+        jret.u.i = 0;
+        return true;
+    }
+    return callJitEntryColdExit(this, r, out);
+}
+
 Value VM::callFast(FuncObj* fn, const Value* argv, size_t npos) {
     const IRFunc& irf0 = *fn->fn;
     bool simple = !fn->native && !(irf0.flags & (FF_VARARG | FF_KWARGS | FF_KWONLY | FF_GENERATOR)) &&
@@ -2389,6 +2568,186 @@ void VM::run(const IRProgram& program) {
     // 最外层：propagateExc 判定「无人接手」时已直接抛 UncaughtException，
     // 走到这里只剩 goroutine 线程体（inGoroutine）交回 join() 的情况。
     if (isExcMark(r)) throw RaisedException(takePendingExc());
+}
+
+
+// nkw == 0 的 OP_CALL / OP_CALL_METHOD 共享实现。
+// 相比通用 lax_jit_call：操作数直接由生成码传参（不读字节码）、原生函数
+// 不经 CallArgs 堆分配与 callValue 二次分派直接调用 f->native、用户函数优先
+// 走 callJitEntry 极简 JIT 调用；其余情况与通用路径逐语义对齐。
+// 栈槽直接收尾：不动 vector size，只释放 TAG_OBJ 并置空 tag。
+static inline void clearJitStackRange(std::vector<Value>& st, size_t from, size_t to) {
+    Value* p = st.data();
+    for (size_t k = from; k < to; k++) {
+        if (p[k].tag == TAG_OBJ) {
+            p[k].u.obj->decref();
+            p[k].tag = TAG_NONE;
+        }
+    }
+}
+
+static inline JitWord finishJitCall(std::vector<Value>& st, size_t funcIdx, size_t n,
+                                    Value& result) {
+    clearJitStackRange(st, funcIdx + 1, n);
+    Value& dst = st[funcIdx];
+    if (dst.tag == TAG_OBJ) dst.u.obj->decref();
+    dst.tag = result.tag;
+    dst.u = result.u;
+    result.tag = TAG_NONE;
+    result.u.i = 0;
+    return (JitWord)((funcIdx + 1) * 16);
+}
+
+// 冷回退（noinline）：把原生函数、callFast、装箱、通用 callValue 和 PooledCallArgs
+// 全部隔离到独立小函数里。此前 flatten 让 lax_jit_call_pos 膨胀到 6.6KB、
+// lax_jit_call_method 膨胀到 7.4KB，I-cache 与分支目标缓存压力极大；
+// 拆开后 fib 这类纯用户函数递归路径只剩几百字节生成码外的紧凑胶水。
+static __attribute__((noinline)) JitWord callNoKwSlow(VM* vm, Frame* frame, size_t n,
+                                                      uint16_t npos, bool isMethod) {
+    auto& st = frame->stack;
+    const size_t extra = isMethod ? 2 : 1;
+    const size_t funcIdx = n - ((size_t)npos + extra);
+    const size_t selfIdx = funcIdx + 1;
+    const size_t posBase = funcIdx + extra;
+    const Value callable = st[funcIdx];   // 慢路径持有引用，重入安全
+    const bool selfNone = !isMethod || st[selfIdx].isNone();
+
+    if (callable.isObj() && callable.u.obj->type == ObjType::Func) {
+        auto* f = callable.as<FuncObj>();
+        if (f->native) {
+            PooledCallArgs ap;
+            auto& pos = ap->pos;
+            pos.reserve((size_t)npos + (selfNone ? 0 : 1));
+            if (!selfNone) pos.push_back(st[selfIdx]);
+            for (uint16_t i = 0; i < npos; i++) pos.push_back(st[posBase + i]);
+            Value result = f->native(*vm, *ap);
+            if (isExcMark(result)) return (JitWord)jitAdoptPendingExc();
+            return finishJitCall(st, funcIdx, n, result);
+        }
+        if (f->fn) {
+            const Value* argv = selfNone ? (st.data() + posBase) : (st.data() + selfIdx);
+            const size_t argc = (size_t)npos + (selfNone ? 0 : 1);
+            Value result = vm->callFast(f, argv, argc);
+            if (isExcMark(result)) return (JitWord)jitAdoptPendingExc();
+            return finishJitCall(st, funcIdx, n, result);
+        }
+    }
+    if (!isMethod && callable.isObj() && callable.u.obj->type == ObjType::Class) {
+        Value boxed;
+        if (vm->tryBoxConstruct(callable.as<ClassObj>(), st.data() + posBase,
+                                npos, false, boxed))
+            return finishJitCall(st, funcIdx, n, boxed);
+    }
+    PooledCallArgs ap;
+    auto& pos = ap->pos;
+    pos.reserve((size_t)npos + (selfNone ? 0 : 1));
+    if (!selfNone) pos.push_back(st[selfIdx]);
+    for (uint16_t i = 0; i < npos; i++) pos.push_back(st[posBase + i]);
+    Value result = vm->callValue(callable, *ap);
+    if (isExcMark(result)) return (JitWord)jitAdoptPendingExc();
+    return finishJitCall(st, funcIdx, n, result);
+}
+
+// callJitEntry 因参数/深度不符返回 false 时的冷回退（转 callFast）。
+static __attribute__((noinline)) JitWord callJitEntryMissSlow(VM* vm, std::vector<Value>& st,
+                                                             size_t funcIdx, size_t n,
+                                                             FuncObj* f, const Value* argv,
+                                                             size_t argc) {
+    Value result = vm->callFast(f, argv, argc);
+    if (isExcMark(result)) return (JitWord)jitAdoptPendingExc();
+    return finishJitCall(st, funcIdx, n, result);
+}
+
+static inline JitWord callNativeNoKwInline(VM* vm, FuncObj* f,
+                                                                   std::vector<Value>& st,
+                                                                   size_t funcIdx, size_t n,
+                                                                   uint16_t npos, bool selfNone,
+                                                                   size_t selfIdx, size_t extra) {
+    PooledCallArgs ap;
+    auto& pos = ap->pos;
+    pos.reserve((size_t)npos + (selfNone ? 0 : 1));
+    if (!selfNone) pos.push_back(st[selfIdx]);
+    for (uint16_t i = 0; i < npos; i++) pos.push_back(st[funcIdx + extra + i]);
+    Value result = f->native(*vm, *ap);
+    if (__builtin_expect(isExcMark(result), 0)) return (JitWord)jitAdoptPendingExc();
+    return finishJitCall(st, funcIdx, n, result);
+}
+
+static __attribute__((noinline)) JitWord callNativeNoKw(VM* vm, FuncObj* f, Frame* frame,
+                                                        size_t n, uint16_t npos, bool selfNone,
+                                                        size_t funcIdx, size_t extra) {
+    auto& st = frame->stack;
+    const size_t selfIdx = funcIdx + 1;
+    const size_t posBase = funcIdx + extra;
+    PooledCallArgs ap;
+    auto& pos = ap->pos;
+    pos.reserve((size_t)npos + (selfNone ? 0 : 1));
+    if (!selfNone) pos.push_back(st[selfIdx]);
+    for (uint16_t i = 0; i < npos; i++) pos.push_back(st[posBase + i]);
+    Value result = f->native(*vm, *ap);
+    if (__builtin_expect(isExcMark(result), 0)) return (JitWord)jitAdoptPendingExc();
+    return finishJitCall(st, funcIdx, n, result);
+}
+
+template <bool IsMethod>
+static JitWord callNoKwCore(VM* vm, Frame* frame, JitWord spBytes, uint16_t npos) {
+    auto& st = frame->stack;
+    const size_t n = (size_t)(spBytes / 16);
+    const size_t extra = IsMethod ? 2 : 1;
+    const size_t need = (size_t)npos + extra;
+    if (__builtin_expect(n < need || st.size() < n, 0)) {
+        jitStorePlainError("内部错误：值栈未预分配");
+        return -1;
+    }
+    const size_t funcIdx = n - need;
+    const Value& callable = st[funcIdx];
+    if (__builtin_expect(callable.tag == TAG_OBJ, 1) &&
+        __builtin_expect(callable.u.obj->type == ObjType::Func, 1)) {
+        auto* f = callable.as<FuncObj>();
+        const size_t selfIdx = funcIdx + 1;
+        const bool selfNone = !IsMethod || st[selfIdx].isNone();
+        if (f->native) {
+            // 方法调用中原生方法占比高（ctx.emit 等）内联；普通函数调用多为
+            // 递归/用户函数，原生路径走独立小函数以免污染 callJitEntry 热代码。
+            if constexpr (IsMethod)
+                return callNativeNoKwInline(vm, f, st, funcIdx, n, npos, selfNone, selfIdx, extra);
+            else
+                return callNativeNoKw(vm, f, frame, n, npos, selfNone, funcIdx, extra);
+        }
+        if (__builtin_expect(f->fn != nullptr, 1)) {
+            const Value* argv = selfNone ? (st.data() + funcIdx + extra)
+                                         : (st.data() + selfIdx);
+            const size_t argc = (size_t)npos + (selfNone ? 0 : 1);
+            Value result;
+            if (__builtin_expect(vm->callJitEntry(f, argv, argc, result), 1))
+                return finishJitCall(st, funcIdx, n, result);
+            return callJitEntryMissSlow(vm, st, funcIdx, n, f, argv, argc);
+        }
+    }
+    return callNoKwSlow(vm, frame, n, npos, IsMethod);
+}
+
+extern "C" JitWord lax_jit_call_pos(VM* vm, Frame* frame, JitWord spBytes, JitWord npos) {
+    try {
+        return callNoKwCore<false>(vm, frame, spBytes, (uint16_t)npos);
+    } catch (RaisedException& e) {
+        jitStoreRaisedError(e.exc, e.text);
+        return -1;
+    } catch (XError& e) {
+        jitStorePlainError(e.what());
+        return -1;
+    }
+}
+extern "C" JitWord lax_jit_call_method(VM* vm, Frame* frame, JitWord spBytes, JitWord npos) {
+    try {
+        return callNoKwCore<true>(vm, frame, spBytes, (uint16_t)npos);
+    } catch (RaisedException& e) {
+        jitStoreRaisedError(e.exc, e.text);
+        return -1;
+    } catch (XError& e) {
+        jitStorePlainError(e.what());
+        return -1;
+    }
 }
 
 } // namespace lax

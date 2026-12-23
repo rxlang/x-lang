@@ -56,6 +56,44 @@ struct CallArgs {
     }
 };
 
+// 原生函数与模块方法高频调用的 CallArgs 复用池。
+// 每次借出池里**不同**的 CallArgs（而不是共享一个 thread_local 对象），因此
+// 原生函数内部回调脚本、脚本再调原生函数的重入路径也互不覆盖。归还时只
+// clear（保留 capacity），热路径稳态下零堆分配。
+struct CallArgsPool {
+    std::vector<std::unique_ptr<CallArgs>> owned;
+    std::vector<CallArgs*> freeList;
+    CallArgs* get() {
+        if (!freeList.empty()) {
+            CallArgs* p = freeList.back();
+            freeList.pop_back();
+            return p;
+        }
+        owned.emplace_back(new CallArgs());
+        return owned.back().get();
+    }
+    void release(CallArgs* p) noexcept {
+        if (!p) return;
+        p->pos.clear();
+        p->kw.clear();
+        if (freeList.size() < 64) freeList.push_back(p);
+    }
+};
+inline CallArgsPool& callArgsPool() {
+    thread_local CallArgsPool pool;
+    return pool;
+}
+// RAII 借用：异常或提前 return 都安全归还。
+struct PooledCallArgs {
+    CallArgsPool& pool;
+    CallArgs* ptr;
+    PooledCallArgs() : pool(callArgsPool()), ptr(pool.get()) {}
+    ~PooledCallArgs() { pool.release(ptr); }
+    PooledCallArgs(const PooledCallArgs&) = delete;
+    CallArgs& operator*() { return *ptr; }
+    CallArgs* operator->() { return ptr; }
+};
+
 using NativeFunction = std::function<Value(VM&, CallArgs&)>;
 using NativeMethod = std::function<Value(VM&, Value self, CallArgs&)>;
 
@@ -430,6 +468,9 @@ struct FuncObj : Obj {
     // 仅缓存正面结果（已编译的代码指针），JIT 关闭/不可编译时不会用到。
     void* jitEntry = nullptr;
     size_t jitSlots = 0;
+    // 内建装箱类（Integer/Double/Boolean/String）的 __init__：只做
+    // setAttr("value", arg)，构造快路径可直接内联而不必走 CallArgs/native 调用。
+    bool boxInit = false;
     bool isNative() const { return !native; }
     FuncObj() : Obj(ObjType::Func) {}
 };
@@ -465,6 +506,11 @@ struct ClassObj : Obj {
     // 指令位）；0xFFFFFFFF = 尚未计算。没有自定义运算符的类（绝大多数，
     // 包括 class Box(Integer)）可直接跳过逐次 loadAttr 的 dunder 查找。
     mutable std::atomic<uint32_t> opsMask{0xFFFFFFFFu};
+    // 构造热路径缓存：__init__ 解析一次（含基类链查找）。状态 0=未解析、
+    // 1=已解析（ctorInit 可能为空或普通 __init__）、2=解析到内建装箱 __init__
+    // （可直接 setAttr("value")，省掉 CallArgs 与一次 native 调用）。
+    mutable Value ctorInit;
+    mutable uint8_t ctorInitState = 0;
     // dirCache：dir(C)/dir(inst) 的类成员名排序去重结果（不含实例自身字段）。
     mutable std::shared_ptr<const std::vector<Value>> dirCache;      // dir(C)（共享不可变 StrObj）
     mutable std::shared_ptr<const std::vector<Value>> instDirCache;  // dir(inst) 的类侧部分
@@ -473,6 +519,8 @@ struct ClassObj : Obj {
     void addBase(ClassObj* b) { if (b) b->incref(); bases.push_back(b); }
     void invalidateMemberCaches() {
         opsMask.store(0xFFFFFFFFu, std::memory_order_relaxed);
+        ctorInitState = 0;
+        ctorInit = Value();
         std::atomic_store(&dirCache, std::shared_ptr<const std::vector<Value>>());
         std::atomic_store(&instDirCache, std::shared_ptr<const std::vector<Value>>());
     }
@@ -486,6 +534,8 @@ struct ClassObj : Obj {
     }
     // 拆箱标量类型（ObjType 值），非装箱类返回 -1。
     int boxedScalarType() const;
+    // 解析并缓存 __init__；若解析到内建装箱类的 __init__ 返回 true。
+    bool resolveBoxCtor() const;
 };
 
 // ---------------------------------------------------------------- 实例布局（隐藏类）
@@ -501,6 +551,13 @@ struct ClassObj : Obj {
 struct Shape {
     std::vector<uint32_t> uids;                  // 槽 i 的字段名 id
     std::unordered_map<uint32_t, uint32_t> idx;  // uid → 槽下标
+    // 形状级缓存（形状不可变，构造时算好）：
+    //   valueSlot：字段 "value" 的槽下标（-1 = 没有），装箱类拆箱每次都要问，
+    //              原先走 thread_local IC 的哈希查找，这里 O(1) 直取；
+    //   opsMask：字段名里出现 __add__/__eq__/... 的位图（位定义同 ClassObj），
+    //            二元运算判断「实例自身是否有同名 dunder 字段」时不再逐次查找。
+    int32_t valueSlot = -1;
+    uint32_t opsMask = 0;
     int32_t find(uint32_t uid) const {
         auto it = idx.find(uid);
         return it == idx.end() ? -1 : (int32_t)it->second;
@@ -522,6 +579,11 @@ struct InstanceObj : Obj {
     ClassObj* cls = nullptr;
     Shape* shape = nullptr;
     std::vector<Value> slots;   // 与 shape->uids 严格平行
+    // 原生包装对象（如 buildgraph Graph/Node、cordis Context）的内核数据。
+    // 原先为了携带 std::shared_ptr 要在实例属性里挂一个标记用 dummy FuncObj，
+    // 每建一个包装对象多一次 ~200B 的堆分配；直接放在实例上既省分配也省一次
+    // setAttr。普通脚本实例保持 nullptr（只占一个指针槽大小）。
+    std::shared_ptr<void> nativeData;
 
     InstanceObj() : Obj(ObjType::Instance), shape(emptyShape()) {}
     ~InstanceObj() override;

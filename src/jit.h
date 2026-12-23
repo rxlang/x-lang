@@ -46,6 +46,12 @@ struct JitMethodIC {
     Obj* func = nullptr;         // 缓存的方法 stub（IC 持有一份引用）
     uint32_t type = 0xFFFFFFFFu; // 缓存的接收者 ObjType
     uint32_t nameIdx = 0;        // 方法名（慢路径回填时用）
+    // 实例原生属性方法缓存（如 cordis Context.emit：存在实例 slots 里、
+    // self 由闭包捕获的原生 FuncObj）。内联 IC 只认 type 匹配的内建容器，
+    // 本缓存只在 C++ 助手 lax_jit_load_method_ic 中命中（按 shape+槽指针核对）。
+    Obj* instFunc = nullptr;         // IC 持有一份引用
+    const void* instShape = nullptr; // 命中时的实例 Shape（不可变、进程内唯一）
+    int32_t instSlot = -1;           // 属性槽下标
 };
 
 // 全局变量读的单态 IC（对应 C2）。
@@ -72,6 +78,9 @@ struct JitGlobalIC {
     // 一定失败（页数不可能有 40 亿），于是天然落到慢路径去回填。
     uint32_t pageIdx = (uint32_t)-1;
     uint64_t mask = 0;        // 1 << (uid & 63)，页内位图的存在性检查
+    // 内建名回退缓存（如 str / len）：模块页位图对应位仍为 0 时生成码直接内联
+    // 压入该对象，不再每次调 C 助手查内建表。用 Value 持有引用，delete[] 自动释放。
+    Value builtinVal;
 };
 
 // JIT 调用的 extern "C" 帮助函数（定义在 jit.cpp）
@@ -107,6 +116,12 @@ void lax_jit_release2(Obj* a, Obj* b);
 // 返回新的 spBytes；出错返回 -1（错误信息由 jitLastError() 提供）。
 // 注意：调用可能使 frame->stack 重新分配，调用方必须重新读取 data()。
 JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord packed);
+// nkw == 0 的 OP_CALL / OP_CALL_METHOD 专用入口（npos 直接由生成码传入，
+// 不再从字节码读操作数；原生函数直连 + CallArgs 池化）。
+JitWord lax_jit_call_pos(VM* vm, Frame* frame, JitWord spBytes, JitWord npos);
+JitWord lax_jit_call_method(VM* vm, Frame* frame, JitWord spBytes, JitWord npos);
+// 字符串常量压栈直连（直接写 JIT 定长栈槽 + 复用 strCache 缓存，绕过 lax_jit_op switch）。
+JitWord lax_jit_push_str_const(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
 // 内建特化调用：被调对象的 Obj::jitIntrinsic 非 0 时由生成码转入。
 // 快路径直接操作值栈（无 CallArgs / callValue / std::function）；不满足
 // 特化条件时内部回退 lax_jit_call，语义与通用路径完全一致。
@@ -141,6 +156,10 @@ void jitReportError(const std::string& text);
 // 异常跨 JIT 帧传递：JIT 生成的机器码没有展开信息（unwind table），
 // C++ 异常无法穿过它，因此助手捕获到 x-lang 异常后先暂存到线程局部，
 // 由 callFunction 在 JIT 帧退出之后重新抛出。
+// 供 vm.cpp 中同编译单元内联的 JIT 调用助手记录错误/接收异常（与 jit.cpp 内部状态同源）。
+void jitStoreRaisedError(const Value& exc, const std::string& text);
+int64_t jitAdoptPendingExc();
+void jitStorePlainError(const std::string& msg);
 bool jitHasRaised();
 void jitTakeRaised(Value* out);
 }

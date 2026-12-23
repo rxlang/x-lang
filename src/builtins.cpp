@@ -796,6 +796,7 @@ void registerBuiltins(VM& vm) {
         // 构造：Integer(5) → Instance{attrs.value=标量}
         auto* initFn = new FuncObj();
         initFn->name = "__init__";
+        initFn->boxInit = true;
         initFn->native = [](VM&, CallArgs& a) -> Value {
             // self, value（BoundMethod 已传 self）
             if (a.pos.size() >= 2) {

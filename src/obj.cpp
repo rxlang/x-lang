@@ -2637,9 +2637,26 @@ struct ShapeICEntry {
 constexpr size_t kICSize = 1024;
 thread_local ShapeICEntry g_shapeIC[kICSize];
 
+// 转移边缓存（线程本地）：(base, uid) → 已存在的子 Shape。
+// 装箱 Box(i) / 图节点 makeNode 之类的高频构造每次都从空 Shape 加同一个字段，
+// 原先要 shapeSlotOf（未命中）→ 抢 g_shapeMu → 哈希查 g_shapeTrans。
+// Shape 全局唯一且只增不减，缓存里的 next 指针永久有效，读路径完全无锁。
+struct ShapeTransEntry {
+    const Shape* base = nullptr;
+    Shape* next = nullptr;
+    uint32_t uid = 0;
+    int32_t slot = -1;
+};
+constexpr size_t kTransSize = 256;
+thread_local ShapeTransEntry g_shapeTransIC[kTransSize];
+
 }   // namespace
 
 Shape* emptyShape() { return &g_rootShape; }
+
+// 定义在下方（运算符 uid 表处）：字段名 uid 对应的可重载运算符位（无则 0）。
+static uint32_t opBitForFieldUid(uint32_t uid);
+static uint32_t valueFieldUid();
 
 // 槽查找：先在 IC 里试，未命中再查 Shape 自带的映射表
 static inline int32_t shapeSlotOf(const Shape* s, uint32_t uid) {
@@ -2655,21 +2672,44 @@ static inline int32_t shapeSlotOf(const Shape* s, uint32_t uid) {
 
 Shape* shapeAddField(Shape* base, uint32_t uid, int32_t& slotOut) {
     if (!base) base = &g_rootShape;
+    // 1) 转移缓存：命中即说明该字段不存在于 base、且 next 含它（构造时保证）
+    {
+        const size_t th = (((size_t)(uintptr_t)base >> 4) * 31u + uid) & (kTransSize - 1);
+        ShapeTransEntry& te = g_shapeTransIC[th];
+        if (te.base == base && te.uid == uid) {
+            slotOut = te.slot;
+            return te.next;
+        }
+    }
     const int32_t have = shapeSlotOf(base, uid);
     if (have >= 0) { slotOut = have; return base; }
     const ShapeKey key{base, uid};
     {
         std::lock_guard<std::mutex> lk(g_shapeMu);
         auto it = g_shapeTrans.find(key);
-        if (it != g_shapeTrans.end()) { slotOut = (int32_t)it->second->uids.size() - 1; return it->second; }
+        if (it != g_shapeTrans.end()) {
+            int32_t sl = (int32_t)it->second->uids.size() - 1;
+            slotOut = sl;
+            const size_t th = (((size_t)(uintptr_t)base >> 4) * 31u + uid) & (kTransSize - 1);
+            g_shapeTransIC[th] = ShapeTransEntry{base, it->second, uid, sl};
+            return it->second;
+        }
         auto* sh = new Shape();
         sh->uids = base->uids;
         sh->uids.push_back(uid);
         sh->idx = base->idx;
         sh->idx.emplace(uid, (uint32_t)(sh->uids.size() - 1));
+        const int32_t newSlot = (int32_t)sh->uids.size() - 1;
+        sh->valueSlot = base->valueSlot >= 0 ? base->valueSlot
+                                             : (uid == valueFieldUid() ? newSlot : -1);
+        sh->opsMask = base->opsMask | opBitForFieldUid(uid);
         g_shapeTrans.emplace(key, sh);
         g_allShapes.push_back(sh);
         slotOut = (int32_t)sh->uids.size() - 1;
+        {
+            const size_t th = (((size_t)(uintptr_t)base >> 4) * 31u + uid) & (kTransSize - 1);
+            g_shapeTransIC[th] = ShapeTransEntry{base, sh, uid, slotOut};
+        }
         return sh;
     }
 }
@@ -2688,7 +2728,12 @@ Shape* shapeRemoveField(Shape* base, uint32_t uid, int32_t& removedOut) {
     if (it != g_shapeByContent.end()) return it->second;
     auto* sh = new Shape();
     sh->uids = std::move(uids);
-    for (size_t i = 0; i < sh->uids.size(); i++) sh->idx.emplace(sh->uids[i], (uint32_t)i);
+    const uint32_t vUid = valueFieldUid();
+    for (size_t i = 0; i < sh->uids.size(); i++) {
+        sh->idx.emplace(sh->uids[i], (uint32_t)i);
+        if (sh->uids[i] == vUid) sh->valueSlot = (int32_t)i;
+        sh->opsMask |= opBitForFieldUid(sh->uids[i]);
+    }
     g_shapeByContent.emplace(std::move(ck), sh);
     g_allShapes.push_back(sh);
     return sh;
@@ -4164,6 +4209,18 @@ static const OpUidTable& opUidTable() {
     return t;
 }
 
+static uint32_t valueFieldUid() {
+    static const uint32_t u = internUid("value");
+    return u;
+}
+
+static uint32_t opBitForFieldUid(uint32_t uid) {
+    const OpUidTable& t = opUidTable();
+    for (int i = 0; i < 13; i++)
+        if (uid == t.direct[i] || uid == t.rev[i]) return 1u << i;
+    return 0;
+}
+
 // 指令 -> 位图下标；不可重载返回 -1
 static inline int overloadOpIndex(int op) {
     switch (op) {
@@ -4203,15 +4260,36 @@ static uint32_t classOpsMask(ClassObj* c) {
     return m;
 }
 
+static inline uint32_t fastClassOpsMask(ClassObj* c) {
+    if (!c) return 0;
+    uint32_t m = c->opsMask.load(std::memory_order_relaxed);
+    return m != 0xFFFFFFFFu ? m : classOpsMask(c);
+}
+
+bool ClassObj::resolveBoxCtor() const {
+    if (ctorInitState == 0) {
+        static const uint32_t kInitUid = LAX_UID("__init__");
+        Value fn;
+        bool found = findClassMethodUid(const_cast<ClassObj*>(this), kInitUid, fn);
+        bool box = found && fn.isObj() && fn.u.obj->type == ObjType::Func &&
+                   fn.as<FuncObj>()->boxInit;
+        ctorInit = found ? fn : Value();
+        ctorInitState = box ? 2 : 1;
+        return box;
+    }
+    return ctorInitState == 2;
+}
+
 // 装箱值拆箱（若为箱类实例或其子类实例）；返回指向 value 槽的指针。
 static bool unboxValue(const Value& v, const Value*& out) {
     if (v.isObj() && v.u.obj->type == ObjType::Instance) {
         auto* inst = static_cast<InstanceObj*>(v.u.obj);
         // 沿继承链查找（结果缓存在 ClassObj::boxedScalarType）：
         // class Box(Integer) 的祖先是内建 Integer，也应参与拆箱运算
-        if (inst->cls && inst->cls->boxedScalarType() >= 0) {
-            static const uint32_t kValueUid = internUid("value");
-            const int32_t slot = shapeSlotOf(inst->shape, kValueUid);
+        int bt = inst->cls ? inst->cls->boxScalar.load(std::memory_order_relaxed) : -1;
+        if (bt == -2) bt = inst->cls->boxedScalarType();
+        if (bt >= 0) {
+            const int32_t slot = inst->shape->valueSlot;
             if (slot >= 0 && (size_t)slot < inst->slots.size()) {
                 const Value& sv = inst->slots[(size_t)slot];
                 // 自引用不可拆箱：否则 binaryOpValues 递归会无限循环
@@ -4224,8 +4302,8 @@ static bool unboxValue(const Value& v, const Value*& out) {
     return false;
 }
 
-bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
-    // 运算符重载优先：a.__op__(b)
+bool binaryOpValues(int op, const Value& a0, const Value& b0, Value& out, VM& vm) {
+        // 运算符重载优先：a.__op__(b)
     // 必须先于自动拆箱，否则继承内建标量类的子类（class Box(Integer)）自定义的
     // __add__ 等会被拆箱静默绕过。普通装箱类没有自定义 dunder：位图为 0 时
     // 直接跳过查找（仍检查实例槽是否存在同名 dunder，保持原语义），
@@ -4234,41 +4312,51 @@ bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) 
     if (opIdx >= 0) {
         const OpUidTable& ot = opUidTable();
         const uint32_t bit = 1u << opIdx;
-        if (a.isObj() && a.u.obj->type == ObjType::Instance) {
-            auto* inst = a.as<InstanceObj>();
-            if ((classOpsMask(inst->cls) & bit) ||
-                shapeSlotOf(inst->shape, ot.direct[opIdx]) >= 0) {
+        if (a0.isObj() && a0.u.obj->type == ObjType::Instance) {
+            auto* inst = a0.as<InstanceObj>();
+            if (((fastClassOpsMask(inst->cls) | inst->shape->opsMask) & bit)) {
                 Value m;
-                if (loadAttr(vm, a, uidName(ot.direct[opIdx]), m, nullptr, ot.direct[opIdx])) {
+                if (loadAttr(vm, a0, uidName(ot.direct[opIdx]), m, nullptr, ot.direct[opIdx])) {
                     CallArgs ca;
-                    ca.pos.push_back(b);
+                    ca.pos.push_back(b0);
                     out = vm.callValue(m, ca);
                     return true;
                 }
             }
         }
         // 反向：b.__rop__(a)
-        if (b.isObj() && b.u.obj->type == ObjType::Instance) {
-            auto* inst = b.as<InstanceObj>();
-            if ((classOpsMask(inst->cls) & bit) ||
-                shapeSlotOf(inst->shape, ot.rev[opIdx]) >= 0) {
+        if (b0.isObj() && b0.u.obj->type == ObjType::Instance) {
+            auto* inst = b0.as<InstanceObj>();
+            if (((fastClassOpsMask(inst->cls) | inst->shape->opsMask) & bit)) {
                 Value m;
-                if (loadAttr(vm, b, uidName(ot.rev[opIdx]), m, nullptr, ot.rev[opIdx])) {
+                if (loadAttr(vm, b0, uidName(ot.rev[opIdx]), m, nullptr, ot.rev[opIdx])) {
                     CallArgs ca;
-                    ca.pos.push_back(a);
+                    ca.pos.push_back(a0);
                     out = vm.callValue(m, ca);
                     return true;
                 }
             }
         }
     }
-    // 自动拆箱（装箱类型参与运算）——放在自定义运算符之后
-    const Value* ua = nullptr;
-    const Value* ub = nullptr;
-    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
-    if (aBox || bBox) {
-        return binaryOpValues(op, aBox ? *ua : a, bBox ? *ub : b, out, vm);
+    // 自动拆箱（装箱类型参与运算）——放在自定义运算符之后。
+    // 迭代拆箱替代递归重入：Box(i)+1 等拆出裸标量后直接落到本函数后段的
+    // 数值分派，不再走第二遍 dunder 位图与 unbox 判断。
+    const Value* pa = &a0;
+    const Value* pb = &b0;
+    for (int depth = 0; depth < 8; depth++) {
+        const Value* ua = nullptr;
+        const Value* ub = nullptr;
+        const bool aBox = unboxValue(*pa, ua), bBox = unboxValue(*pb, ub);
+        if (!aBox && !bBox) break;
+        pa = aBox ? ua : pa;
+        pb = bBox ? ub : pb;
+        // 拆出的是实例（可能在 value 里另存了自定义对象）：交回完整入口检查 dunder
+        if ((pa->isObj() && pa->u.obj->type == ObjType::Instance) ||
+            (pb->isObj() && pb->u.obj->type == ObjType::Instance))
+            return binaryOpValues(op, *pa, *pb, out, vm);
     }
+    const Value& a = *pa;
+    const Value& b = *pb;
     // 字符串拼接/重复
     if (op == OP_BINARY_ADD) {
         if (a.isObj() && a.u.obj->type == ObjType::Str &&
@@ -4508,47 +4596,54 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
 }
 
 // ---------------------------------------------------------------- 比较
-bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
+bool compareOpValues(int op, const Value& a0, const Value& b0, Value& out, VM& vm) {
     // 比较运算符重载优先：a.__eq__(b) 等，必须先于自动拆箱（理由同 binaryOpValues）。
     const int opIdx = overloadOpIndex(op);
     if (opIdx >= 0) {
         const OpUidTable& ot = opUidTable();
         const uint32_t bit = 1u << opIdx;
-        if (a.isObj() && a.u.obj->type == ObjType::Instance) {
-            auto* inst = a.as<InstanceObj>();
-            if ((classOpsMask(inst->cls) & bit) ||
-                shapeSlotOf(inst->shape, ot.direct[opIdx]) >= 0) {
+        if (a0.isObj() && a0.u.obj->type == ObjType::Instance) {
+            auto* inst = a0.as<InstanceObj>();
+            if (((fastClassOpsMask(inst->cls) | inst->shape->opsMask) & bit)) {
                 Value m;
-                if (loadAttr(vm, a, uidName(ot.direct[opIdx]), m, nullptr, ot.direct[opIdx])) {
+                if (loadAttr(vm, a0, uidName(ot.direct[opIdx]), m, nullptr, ot.direct[opIdx])) {
                     CallArgs ca;
-                    ca.pos.push_back(b);
+                    ca.pos.push_back(b0);
                     out = vm.callValue(m, ca);
                     return true;
                 }
             }
         }
-        if (b.isObj() && b.u.obj->type == ObjType::Instance &&
+        if (b0.isObj() && b0.u.obj->type == ObjType::Instance &&
             (op == OP_COMPARE_EQ || op == OP_COMPARE_NE)) {
-            auto* inst = b.as<InstanceObj>();
-            if ((classOpsMask(inst->cls) & bit) ||
-                shapeSlotOf(inst->shape, ot.rev[opIdx]) >= 0) {
+            auto* inst = b0.as<InstanceObj>();
+            if (((fastClassOpsMask(inst->cls) | inst->shape->opsMask) & bit)) {
                 Value m;
-                if (loadAttr(vm, b, uidName(ot.rev[opIdx]), m, nullptr, ot.rev[opIdx])) {
+                if (loadAttr(vm, b0, uidName(ot.rev[opIdx]), m, nullptr, ot.rev[opIdx])) {
                     CallArgs ca;
-                    ca.pos.push_back(a);
+                    ca.pos.push_back(a0);
                     out = vm.callValue(m, ca);
                     return true;
                 }
             }
         }
     }
-    // 自动拆箱（装箱类或其子类参与比较）——放在自定义运算符之后
-    const Value* ua = nullptr;
-    const Value* ub = nullptr;
-    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
-    if (aBox || bBox) {
-        return compareOpValues(op, aBox ? *ua : a, bBox ? *ub : b, out, vm);
+    // 自动拆箱（迭代展开，裸标量直接落到下方 switch）
+    const Value* pa = &a0;
+    const Value* pb = &b0;
+    for (int depth = 0; depth < 8; depth++) {
+        const Value* ua = nullptr;
+        const Value* ub = nullptr;
+        const bool aBox = unboxValue(*pa, ua), bBox = unboxValue(*pb, ub);
+        if (!aBox && !bBox) break;
+        pa = aBox ? ua : pa;
+        pb = bBox ? ub : pb;
+        if ((pa->isObj() && pa->u.obj->type == ObjType::Instance) ||
+            (pb->isObj() && pb->u.obj->type == ObjType::Instance))
+            return compareOpValues(op, *pa, *pb, out, vm);
     }
+    const Value& a = *pa;
+    const Value& b = *pb;
     switch (op) {
         case OP_COMPARE_EQ: out = Value(equalValue(a, b)); return true;
         case OP_COMPARE_NE: out = Value(!equalValue(a, b)); return true;
