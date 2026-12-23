@@ -464,7 +464,7 @@ void registerBuiltins(VM& vm) {
 
     vm.registerBuiltin("abs", [](VM&, CallArgs& a) -> Value {
         Value v = argAt(a, 0, "x");
-        if (v.isInt()) return Value(v.u.i < 0 ? -v.u.i : v.u.i);
+        if (v.isInt()) return Value(v.u.i < 0 ? (int64_t)(0u - (uint64_t)v.u.i) : v.u.i);
         if (v.isFloat()) return Value(fabs(v.u.d));
         return Value();
     });
@@ -505,18 +505,21 @@ void registerBuiltins(VM& vm) {
             int64_t m = modV.u.i;
             if (m == 0) vm2.runtimeError("ValueError: pow() 的 mod 不能为 0");
             if (y.u.i < 0) vm2.runtimeError("ValueError: pow(x, y, mod) 不支持负指数");
-            uint64_t um = (uint64_t)(m < 0 ? -m : m);
+            uint64_t um = m < 0 ? (uint64_t)0 - (uint64_t)m : (uint64_t)m;
             uint64_t r = 1 % um;
-            uint64_t b = (uint64_t)x.u.i % um;
+            // 负底数不能直接 (uint64_t)x % um（等价加 2^64，模数不整除 2^64 时结果错）
+            uint64_t ax = x.u.i >= 0 ? (uint64_t)x.u.i
+                                     : (uint64_t)0 - (uint64_t)x.u.i;
+            uint64_t b = x.u.i >= 0 ? ax % um : (um - ax % um) % um;
             uint64_t e = (uint64_t)y.u.i;
             while (e > 0) {
                 if (e & 1) r = mulModU(r, b, um);
                 b = mulModU(b, b, um);
                 e >>= 1;
             }
-            int64_t out = (int64_t)r;
-            if (m < 0 && out != 0) out -= (int64_t)um;   // 负模数：结果取负
-            return Value(out);
+            // 负模数：结果落在 (-|m|, 0]；用无符号位模式转换避开减法溢出
+            if (m < 0 && r != 0) return Value((int64_t)((uint64_t)r - um));
+            return Value((int64_t)r);
         }
         Value out;
         binaryOpValues(OP_BINARY_POW, x, y, out, vm2);
@@ -717,25 +720,33 @@ void registerBuiltins(VM& vm) {
         vm2.runtimeError("ord() 需要字符串");
     });
     // hex/oct/bin 负数要输出 "-0x1" 而不是把补码当成无符号数打成 0xffff…
-    vm.registerBuiltin("hex", [](VM&, CallArgs& a) -> Value {
-        int64_t i = argAt(a, 0, "i").u.i;
+    vm.registerBuiltin("hex", [](VM& vm2, CallArgs& a) -> Value {
+        Value iv = argAt(a, 0, "i");
+        if (!iv.isInt()) vm2.runtimeError("TypeError: hex() 需要整数");
+        int64_t i = iv.u.i;
         std::string s = negPrefix(i, "0x");
         char buf[32];
-        snprintf(buf, sizeof buf, "%llx", (unsigned long long)(i < 0 ? -i : i));
+        uint64_t u = i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
+        snprintf(buf, sizeof buf, "%llx", (unsigned long long)u);
         return Value(new StrObj(s + buf));
     });
-    vm.registerBuiltin("oct", [](VM&, CallArgs& a) -> Value {
-        int64_t i = argAt(a, 0, "i").u.i;
+    vm.registerBuiltin("oct", [](VM& vm2, CallArgs& a) -> Value {
+        Value iv = argAt(a, 0, "i");
+        if (!iv.isInt()) vm2.runtimeError("TypeError: oct() 需要整数");
+        int64_t i = iv.u.i;
         std::string s = negPrefix(i, "0o");
         char buf[32];
-        snprintf(buf, sizeof buf, "%llo", (unsigned long long)(i < 0 ? -i : i));
+        uint64_t u = i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
+        snprintf(buf, sizeof buf, "%llo", (unsigned long long)u);
         return Value(new StrObj(s + buf));
     });
-    vm.registerBuiltin("bin", [](VM&, CallArgs& a) -> Value {
-        int64_t v = argAt(a, 0, "i").u.i;
+    vm.registerBuiltin("bin", [](VM& vm2, CallArgs& a) -> Value {
+        Value iv = argAt(a, 0, "i");
+        if (!iv.isInt()) vm2.runtimeError("TypeError: bin() 需要整数");
+        int64_t v = iv.u.i;
         if (v == 0) return Value(new StrObj("0b0"));
         std::string s = negPrefix(v, "0b");
-        uint64_t u = (uint64_t)(v < 0 ? -v : v);
+        uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
         bool started = false;
         for (int i = 63; i >= 0; i--) {
             bool bit = (u >> i) & 1;

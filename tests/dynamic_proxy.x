@@ -88,6 +88,9 @@ ok(g.greet("bob", 2) == "greet:bobx2", "接口方法转发给 handler")
 ok(g.extra(1) == "other:extra", "接口外方法也经 __getattr__ 转发")
 ok(proxy.create(None, greet_h, [Greeter]).greet("a", 1) == "greet:ax1",
    "create(None, handler, interfaces) 等价于 dynamic")
+# 临时实例的方法值在实例本身释放后仍可调用（闭包强持有代理对象，不能悬垂）
+saved_proxy_method = proxy.create(None, greet_h, [Greeter]).greet
+ok(saved_proxy_method("z", 4) == "greet:zx4", "代理方法值脱离实例后仍可调用")
 
 class Inv:
     def invoke(self, pr, m, args):

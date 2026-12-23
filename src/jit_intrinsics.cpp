@@ -442,7 +442,14 @@ extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitW
                     if (npos < 1 || npos > 2) return fallback();
                     const Value& a = st[posBase];
                     if (a.isInt()) return commitCall(ctx, a);
-                    if (a.isFloat()) return commitCall(ctx, Value((int64_t)a.u.d));
+                    if (a.isFloat()) {
+                        double d = a.u.d;
+                        // NaN / 超出 int64 范围：回退通用路径给出统一错误信息，
+                        // 避免 C++ 浮点转整数未定义行为。
+                        if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+                            return fallback();
+                        return commitCall(ctx, Value((int64_t)d));
+                    }
                     if (a.isBool()) return commitCall(ctx, Value((int64_t)(a.u.b ? 1 : 0)));
                     if (a.isObj() && a.u.obj->type == ObjType::Str) {
                         const std::string& s = static_cast<StrObj*>(a.u.obj)->s;
@@ -744,7 +751,7 @@ extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitW
                     start = st[posBase + 1].u.i;
                 auto& items = static_cast<ListObj*>(so)->items;
                 if (start < 0) start += (int64_t)items.size();
-                if (start < 0) return fallback();   // 通用路径口径，避免负下标越界
+                if (start < 0) start = 0;   // 与 list.index 实现同口径（夹紧到 0）
                 for (int64_t i = start; i < (int64_t)items.size(); i++)
                     if (equalValue(items[(size_t)i], item))
                         return commitCall(ctx, Value(i));

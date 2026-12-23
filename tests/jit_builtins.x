@@ -38,6 +38,8 @@ def jit_funcs_check():
     r = r and (len("héllo") == 5 and len([1, 2]) == 2 and len((1,)) == 1)
     r = r and (len({}) == 0 and len({1, 2}) == 2 and len(bytearray(2)) == 2)
     r = r and (abs(-5) == 5 and abs(-1.5) == 1.5)
+    minint = -9223372036854775807 - 1
+    r = r and (abs(minint) == minint and -minint == minint)
     r = r and (min(3, 7) == 3 and max(3, 7) == 7 and min(2.5, 2) == 2 and max(2.5, 2) == 2.5)
     r = r and (min([3, 1, 2]) == 1 and max([3, 1, 2]) == 3 and min((2.5, 1)) == 1)
     r = r and (sum([1, 2, 3]) == 6 and sum((1, 2), 10) == 13 and sum([], 5) == 5)
@@ -67,7 +69,7 @@ def jit_ctors_check():
     for _w in range(0):
         pass
     r = True
-    r = r and (int(3.9) == 3 and int("ff", 16) == 255 and int(True) == 1)
+    r = r and (int(3.9) == 3 and int(-3.9) == -3 and int("ff", 16) == 255 and int(True) == 1)
     r = r and (float(2) == 2.0 and float("1.5") == 1.5)
     r = r and (bool(0) == False and bool(1) == True)
     r = r and (str(12) == "12" and str(None) == "None")
@@ -88,6 +90,7 @@ def jit_list_check():
     l.insert(0, 9)
     r = r and (l == [9, 1, 2, 3] and l.pop() == 3 and l.pop(0) == 9)
     r = r and (l.count(1) == 1 and l.index(2) == 1)
+    r = r and ([1, 2, 3].index(2, -100) == 1 and [1, 2, 3].index(2, -2) == 1)
     l.remove(2)
     r = r and (l == [1])
     l.reverse()
@@ -161,6 +164,7 @@ def jit_str_check():
     r = True
     r = r and ("abC".upper() == "ABC" and "AbC".lower() == "abc")
     r = r and ("hello world".title() == "Hello World" and "hELLO".capitalize() == "Hello")
+    r = r and ("ab cd".title() == "Ab Cd" and "x-y".title() == "X-Y")
     r = r and ("  x  ".strip() == "x" and "  x  ".lstrip() == "x  " and "  x  ".rstrip() == "  x")
     r = r and ("abc".startswith("ab") and not "abc".startswith("bc"))
     r = r and ("abc".endswith("bc") and not "abc".endswith("ab"))
@@ -233,6 +237,13 @@ def run_all():
     ok(oct(8) == "0o10" and oct(-8) == "-0o10" and oct(0) == "0o0", "oct")
     ok(bin(5) == "0b101" and bin(-5) == "-0b101" and bin(0) == "0b0", "bin")
     ok(bin(255) == "0b11111111", "bin 8 位")
+    expect_err(lambda: hex("a"), "TypeError", "hex() 需要整数")
+    expect_err(lambda: oct("a"), "TypeError", "oct() 需要整数")
+    expect_err(lambda: bin("a"), "TypeError", "bin() 需要整数")
+    minint = -9223372036854775807 - 1
+    ok(abs(minint) == minint and abs(-minint) == minint, "abs/负号 INT64_MIN 补码环绕")
+    ok(pow(2, 10, 1000) == 24 and pow(-1, 3, 5) == 4 and pow(-2, 3, 5) == 2, "pow 模幂负底数")
+    ok(pow(2, 3, -5) == -2 and pow(3, 0, 7) == 1, "pow 负模数/零指数")
     arr = [1, 2]
     ok(id(arr) == id(arr), "id 对象身份")
     ok(id(7) == 7, "id 整数")
@@ -263,7 +274,14 @@ def run_all():
     section("类型构造器")
     ok(int(3.9) == 3 and int("ff", 16) == 255 and int(True) == 1, "int")
     expect_err(lambda: int(), "ValueError", "无法转换为 int: NoneType")
+    expect_err(lambda: int(float("nan")), "ValueError", "无法将 NaN 转换为 int")
+    expect_err(lambda: int(float("inf")), "OverflowError", "浮点数超出 int 范围")
+    expect_err(lambda: int(float("-inf")), "OverflowError", "浮点数超出 int 范围")
+    expect_err(lambda: range(""), "TypeError", "range() 的参数必须是整数，得到 str")
+    expect_err(lambda: range(1, 2.5), "TypeError", "range() 的参数必须是整数，得到 float")
     ok(float(2) == 2.0 and float("1.5") == 1.5 and float(False) == 0.0, "float")
+    ok((1.0).is_integer() and not (1.5).is_integer(), "float.is_integer")
+    ok(not float("nan").is_integer() and not float("inf").is_integer(), "is_integer 非有限值")
     ok(bool(0) == False and bool(1) == True and bool() == False, "bool")
     ok(str(123) == "123" and str(None) == "None" and str() == "None", "str")
     ok(list((1, 2)) == [1, 2] and list() == [] and tuple([1, 2]) == (1, 2), "list/tuple")
@@ -324,7 +342,10 @@ def run_all():
     ok(l3 == [3, 2, 1], "remove")
     expect_err(lambda: [1, 2].remove(9), "RuntimeError", "list.remove: 9 不在列表中")
     ok([1, 2, 1, 3].index(1) == 0 and [1, 2, 1, 3].index(1, 1) == 2, "index")
+    ok([1, 2].index(2, -100) == 1 and [1, 2].index(2, -5) == 1 and [1, 2, 2].index(2, -1) == 2,
+       "index 负 start 夹紧")
     expect_err(lambda: [1, 2].index(9), "ValueError", "9 不在列表中")
+    expect_err(lambda: [1, 2].index(9, 1), "ValueError", "9 不在列表中")
     ok([1, 2, 1, 3].count(1) == 2 and [1, 2].count(9) == 0, "count")
     rv = [1, 2, 3]
     rv.reverse()
@@ -408,6 +429,8 @@ def run_all():
     section("str 方法")
     ok("abC".upper() == "ABC" and "AbC".lower() == "abc", "upper/lower")
     ok("hello world".title() == "Hello World", "title")
+    ok("ab cd".title() == "Ab Cd" and "x-y".title() == "X-Y", "title 分隔符")
+    ok("héllo".title() == "HéLlo", "title 高位字节不越界")
     ok("hELLO".capitalize() == "Hello" and "".capitalize() == "", "capitalize")
     ok("  x  ".strip() == "x" and "  x  ".lstrip() == "x  " and "  x  ".rstrip() == "  x", "strip")
     ok("xxaxx".strip("x") == "a" and "xxaxx".lstrip("x") == "axx", "strip chars")

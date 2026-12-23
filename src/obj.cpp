@@ -346,7 +346,7 @@ static void reprInto(const Value& v, std::string& out, int depth) {
             if (d == INFINITY) { out += "inf"; return; }
             if (d == -INFINITY) { out += "-inf"; return; }
             char buf[64];
-            if (d == (double)(int64_t)d && fabs(d) < 1e16) {
+            if (fabs(d) < 1e16 && d == (double)(int64_t)d) {   // 先判范围再转型，避免越界浮点转整数 UB
                 snprintf(buf, sizeof buf, "%.1f", d);
                 out += buf;
             } else {
@@ -523,7 +523,7 @@ std::string strValue(const Value& v) {
             if (d == INFINITY) return "inf";
             if (d == -INFINITY) return "-inf";
             char buf[64];
-            if (d == (double)(int64_t)d && fabs(d) < 1e16) {
+            if (fabs(d) < 1e16 && d == (double)(int64_t)d) {   // 先判范围再转型，避免越界浮点转整数 UB
                 snprintf(buf, sizeof buf, "%.1f", d);
                 return buf;
             }
@@ -1225,8 +1225,11 @@ const std::unordered_map<std::string, NativeMethod>& strMethods() {
             std::string r = s.as<StrObj>()->s;
             bool start = true;
             for (auto& c : r) {
-                if (isalpha((unsigned char)c)) { c = start ? toupper(c) : tolower(c); start = false; }
-                else start = true;
+                unsigned char uc = (unsigned char)c;
+                if (isalpha(uc)) {
+                    c = (char)(start ? toupper(uc) : tolower(uc));
+                    start = false;
+                } else start = true;
             }
             return Value(makeStr(r));
         }},
@@ -1751,6 +1754,7 @@ const std::unordered_map<std::string, NativeMethod>& listMethods() {
             auto& items = self.as<ListObj>()->items;
             int64_t start = a.get("start", 1, Value(0)).isInt() ? a.get("start", 1, Value(0)).u.i : 0;
             if (start < 0) start += (int64_t)items.size();
+            if (start < 0) start = 0;   // 与 bytearray.index 同口径，避免负下标越界读
             for (int64_t i = start; i < (int64_t)items.size(); i++)
                 if (equalValue(items[i], item)) return Value(i);
             // 未命中必须报 ValueError（Python 语义）。
@@ -2366,7 +2370,8 @@ const std::unordered_map<std::string, NativeMethod>& floatMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"is_integer", [](VM&, Value self, CallArgs&) -> Value {
             double d = self.u.d;
-            return Value(d == (double)(int64_t)d);
+            // 非有限值（nan/inf）返回 False；用 trunc 比较避免越界浮点转整数 UB
+            return Value(std::isfinite(d) && d == std::trunc(d));
         }},
     };
     return m;

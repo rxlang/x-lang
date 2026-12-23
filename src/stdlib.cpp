@@ -544,12 +544,26 @@ static ModuleObj* modMath(VM& vm) {
         long double r = 1; for (int64_t i = 2; i <= n; i++) r *= i;
         return Value((double)r); });
     vm.registerBuiltinInModule(m, "gcd", [](VM&, CallArgs& a) -> Value {
-        int64_t x = llabs((int64_t)num(arg(a, 0, "x"))), y = llabs((int64_t)num(arg(a, 1, "y")));
+        // 先限幅再转 int64，并用无符号取绝对值（llabs(INT64_MIN) 是 UB）
+        auto toAbs = [](const Value& v) -> uint64_t {
+            double d = num(v);
+            int64_t i = (d >= -9223372036854775808.0 && d < 9223372036854775808.0)
+                            ? (int64_t)d : 0;
+            return i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
+        };
+        uint64_t x = toAbs(arg(a, 0, "x")), y = toAbs(arg(a, 1, "y"));
         return Value((int64_t)std::gcd(x, y)); });
     vm.registerBuiltinInModule(m, "lcm", [](VM&, CallArgs& a) -> Value {
-        int64_t x = llabs((int64_t)num(arg(a, 0, "x"))), y = llabs((int64_t)num(arg(a, 1, "y")));
+        auto toAbs = [](const Value& v) -> uint64_t {
+            double d = num(v);
+            int64_t i = (d >= -9223372036854775808.0 && d < 9223372036854775808.0)
+                            ? (int64_t)d : 0;
+            return i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
+        };
+        uint64_t x = toAbs(arg(a, 0, "x")), y = toAbs(arg(a, 1, "y"));
         if (!x || !y) return Value((int64_t)0);
-        return Value((int64_t)(x / std::gcd(x, y) * y)); });
+        uint64_t g = std::gcd(x, y);
+        return Value((int64_t)((x / g) * y)); });
     vm.registerBuiltinInModule(m, "prod", [&vm](VM&, CallArgs& a) -> Value {
         double r = 1; for (auto& x : collect(vm, arg(a, 0, "it"))) r *= num(x); return Value(r); });
     vm.registerBuiltinInModule(m, "fsum", [&vm](VM&, CallArgs& a) -> Value {
@@ -578,7 +592,12 @@ static ModuleObj* modMath(VM& vm) {
 // ===========================================================================
 static int64_t rvInt(const Value& v) {
     if (v.isInt()) return v.u.i;
-    if (v.isFloat()) return (int64_t)v.u.d;
+    if (v.isFloat()) {
+        double d = v.u.d;
+        if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0)
+            return 0;
+        return (int64_t)d;
+    }
     if (v.isBool()) return v.u.b ? 1 : 0;
     return 0;
 }
@@ -594,7 +613,12 @@ static uint64_t entropySeed() {
 // None / 省略则用系统熵
 static uint64_t seedKey(const Value& v) {
     if (v.isInt()) return (uint64_t)v.u.i;
-    if (v.isFloat()) return (uint64_t)(int64_t)v.u.d;
+    if (v.isFloat()) {
+        double d = v.u.d;
+        if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0)
+            return entropySeed();
+        return (uint64_t)(int64_t)d;
+    }
     if (v.isBool()) return (uint64_t)(v.u.b ? 1 : 0);
     if (v.isObj() && v.u.obj->type == ObjType::Str) {
         uint64_t h = 1469598103934665603ull;

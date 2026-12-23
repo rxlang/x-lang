@@ -84,7 +84,7 @@ extern "C" int lax_jit_unary(VM* vm, int op, Value* a) {
             if (a->isNum()) out = *a;
             else throw RuntimeError(strfmt("不支持一元 +: ", typeNameOf(*a)));
         } else if (op == OP_UNARY_NEG) {
-            if (a->isInt()) out = Value(-a->u.i);
+            if (a->isInt()) out = Value((int64_t)(0u - (uint64_t)a->u.i));   // 补码环绕，避开 -INT64_MIN 溢出 UB
             else if (a->isFloat()) out = Value(-a->u.d);
             else throw RuntimeError(strfmt("不支持一元 -: ", typeNameOf(*a)));
         } else {
@@ -380,6 +380,7 @@ static inline int64_t jitAux(VM* vm, Frame* f, int64_t sp, uint32_t operand) {
     }
 LAX_JIT_AUX_ENTRY(lax_jit_load_attr, OP_LOAD_ATTR)
 LAX_JIT_AUX_ENTRY(lax_jit_store_attr, OP_STORE_ATTR)
+LAX_JIT_AUX_ENTRY(lax_jit_load_method, OP_LOAD_METHOD)
 LAX_JIT_AUX_ENTRY(lax_jit_load_index, OP_LOAD_INDEX)
 LAX_JIT_AUX_ENTRY(lax_jit_store_index, OP_STORE_INDEX)
 LAX_JIT_AUX_ENTRY(lax_jit_get_iter, OP_GET_ITER)
@@ -395,6 +396,11 @@ LAX_JIT_AUX_ENTRY(lax_jit_get_iter, OP_GET_ITER)
 // 同类型的方法 stub 唯一。用户类/实例/模块不缓存（方法可被动态改写）。
 extern "C" JitWord lax_jit_load_method_ic(VM* vm, Frame* f, JitWord sp, JitWord icPtr) {
     auto* ic = (JitMethodIC*)(uintptr_t)icPtr;
+    if (!ic) {
+        // translate 只在 IC 槽已分配时才会走本入口；缺失 IC 属于内部错误
+        g_jitError = "内部错误：方法 IC 缺失";
+        return -1;
+    }
     try {
         const size_t n = (size_t)(sp / 16);
         if (n == 0 || n > f->stack.size()) {
@@ -1109,9 +1115,9 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                                (uint32_t)(ip + 1), a->errLabel);
                     a->bind(doneL);
                 } else {
-                    size_t errL = a->newLabel();
-                    a->auxCall((void*)&lax_jit_load_method_ic, 0, (uint32_t)(ip + 1), errL);
-                    a->bind(errL); a->errorExit();
+                    // 未分配 IC（理论上不会出现：计数阶段必然已分配）时退回通用入口
+                    a->auxCall((void*)&lax_jit_load_method, d.u32a, (uint32_t)(ip + 1),
+                               a->errLabel);
                 }
                 break;
             }

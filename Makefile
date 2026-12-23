@@ -303,7 +303,7 @@ test-asan:
 	@# 解释器故意不释放在进程退出时残留的全局常量池与编译器作用域，三份
 	@# 用例的基线分别是 ~27KB / ~16KB / ~76KB（随用例增长），纳入
 	@# 门禁会长期为红反而掩盖真问题。泄漏量单独打印，便于观察异常增长。
-	@fail=0; for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
+	@fail=0; for t in tests/regression.x tests/concurrency_api.x tests/fixes.x tests/dynamic_proxy.x; do \
 		echo "  -- ASAN $$t"; \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		echo "$$out" | grep -E "PASSED|ERROR: AddressSanitizer|runtime error|SUMMARY: AddressSanitizer" | head -20; \

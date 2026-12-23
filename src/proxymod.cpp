@@ -115,13 +115,18 @@ static Value callHandler(VM& vm, const Value& handler, const Value& proxy,
 // 为实例安装方法转发（每个方法一个原生属性函数 + 类级 __getattr__ 兜底）
 static void installProxyMethods(VM& vm, InstanceObj* inst, const Value& handler,
                                 const Value& target, const std::vector<std::string>& methods) {
+    // 闭包必须强持有代理实例：方法值可以在代理实例无人持有时仍被调用
+    // （例如临时对象链式调用 proxy.create(...).m()，接收者槽在 LOAD_METHOD 后
+    // 即被释放）。若只捕获裸指针，原生方法执行时实例已析构 → use-after-free。
+    // 与用户 lambda 捕获 self 一样，这会形成 self ↔ method 的引用环（语言本身
+    // 的引用计数模型如此：泄漏可接受，崩溃不可接受）。
+    Value selfV = Value::acquire(inst);
     for (auto& m : methods) {
         auto* fn = new FuncObj();
         fn->name = m;
-        fn->native = [inst, handler, target, m](VM& vm2, CallArgs& a) -> Value {
-            Value proxyV = Value::acquire(inst);
+        fn->native = [selfV, handler, target, m](VM& vm2, CallArgs& a) -> Value {
             Value proceed = makeProceedFunc(target, m, a.pos);
-            return callHandler(vm2, handler, proxyV, m, a.pos, proceed);
+            return callHandler(vm2, handler, selfV, m, a.pos, proceed);
         };
         inst->setAttr(internUid(m), Value(fn));
     }
@@ -160,16 +165,16 @@ static Value makeProxyImpl(VM& vm, const Value& target, const Value& handler,
     installProxyMethods(vm, inst, handler, target, methods);
     // 未列出方法：__getattr__ 按需返回一个转发到 handler 的可调用值
     {
+        Value selfV = Value::acquire(inst);   // 同 installProxyMethods：强持有，防悬垂
         auto* ga = new FuncObj();
         ga->name = "__getattr__";
-        ga->native = [inst, handler, target](VM& vm2, CallArgs& a) -> Value {
+        ga->native = [selfV, handler, target](VM& vm2, CallArgs& a) -> Value {
             std::string m = a.pos.empty() ? std::string() : argStr(a.pos[0]);
             auto* fn = new FuncObj();
             fn->name = m;
-            fn->native = [inst, handler, target, m](VM& vm3, CallArgs& ca) -> Value {
-                Value proxyV = Value::acquire(inst);
+            fn->native = [selfV, handler, target, m](VM& vm3, CallArgs& ca) -> Value {
                 Value proceed = makeProceedFunc(target, m, ca.pos);
-                return callHandler(vm3, handler, proxyV, m, ca.pos, proceed);
+                return callHandler(vm3, handler, selfV, m, ca.pos, proceed);
             };
             return Value(fn);
         };

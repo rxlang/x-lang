@@ -4,6 +4,17 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-23（静动混合代码审查：语义 / UB / 生命周期修复）
+
+对解释器、编译器与 JIT 全链路做静态逐文件审查 + 动态差分与 ASan/UBSan 验证，修复以下缺陷：
+
+- **编译器推导式（ASan/-O1 下整片失效）**：`src/compiler.cpp` 用 `node->clsName() == "ListComp"` 判断推导式，左右都是 `const char*`，实际做的是指针比较，依赖字符串字面量合并；在 `-fsanitize=address` 或 `-O1` 下字面量不合并，所有 list/set/dict 推导式报「无法生成代码: ListComp」。改为 `std::string` 比较。
+- **proxy 原生方法闭包悬垂（use-after-free）**：`src/proxymod.cpp` 的代理方法与 `__getattr__` 捕获裸 `InstanceObj*`，临时对象链式调用 `proxy.create(...).m()` 或保存方法值后再调用时，接收者在 `LOAD_METHOD` 后即被释放，方法执行时读已释放内存（ASan 稳定复现）。改为捕获强引用 `Value`（与用户 lambda 捕获 `self` 同口径），并补回归断言；`make test-asan` 门禁纳入 `tests/dynamic_proxy.x`。
+- **列表/字符串/浮点边界**：`list.index(start)` 负起点夹紧到 0，避免负下标越界读；`str.title()` 统一按 `unsigned char` 传给 `isalpha/toupper/tolower`，消除高位字节传入 ctype 的 UB；`repr/str` 浮点先判范围再转 `int64_t`（超大有限值转型 UB）；`float.is_integer()` 对 nan/inf 返回 `False`（用 `isfinite && trunc` 比较，避免越界转型）。
+- **内建函数参数与算术**：`hex/oct/bin` 校验整数参数（原先对非整数读联合体垃圾值）；`abs(INT64_MIN)` 与一元 `-INT64_MIN` 改为无符号补码环绕，消除有符号溢出 UB；`pow(x, y, mod)` 修复负底数取模错误（原直接把 `(uint64_t)x % um`，相当于加 2^64）与负模数/`INT64_MIN` 溢出；`range()` 校验参数为整数并给出 `TypeError`；`int(float)` 对 NaN 抛 `ValueError`、对越界/±inf 抛 `OverflowError`；`math.gcd/lcm`、`random` 种子/参数转换补范围与非有限值防护。
+- **JIT 一致性与健壮性**：`JI_CLASS_INT` 浮点越界/NaN 回退通用路径；`JI_LIST_INDEX` 负起点夹紧与解释器同口径；`OP_LOAD_METHOD` 无 IC 回退分支改用独立助手 `lax_jit_load_method`（原分支既传空 IC 指针给 `lax_jit_load_method_ic`，控制流也缺成功出口），并给 IC 入口补空指针防护。
+- **验证**：7533 条内建/方法/构造器三模式差分 0 差异（含 59 条新增错误/边界用例）；`make test` 全绿；ASan+UBSan 下 41 个功能测试文件全部无内存错误与未定义行为报告。新增回归断言写入 `tests/jit_builtins.x` 与 `tests/dynamic_proxy.x`。
+
 ### 2026-12-23（JIT 内建覆盖扩展：107 个特化点 + `LOAD_METHOD` 方法 IC）
 
 - **内建调用特化**：新增 `Obj::jitIntrinsic` 标记与 `lax_jit_intrinsic` 快路径（`src/jit_intrinsics.{h,cpp}`）。`OP_CALL` / `OP_CALL_METHOD` 在生成码里检查被调对象的标记，命中时绕过 `CallArgs` 构造、`callValue` 分派与 `std::function` 间接调用。覆盖：

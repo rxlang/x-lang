@@ -1105,7 +1105,7 @@ Value VM::execute(Frame& frame) {
                         if (a.isNum()) out = a;
                         else throw RuntimeError(strfmt("不支持一元 +: ", typeNameOf(a)));
                     } else if (op == OP_UNARY_NEG) {
-                        if (a.isInt()) out = Value(-a.u.i);
+                        if (a.isInt()) out = Value((int64_t)(0u - (uint64_t)a.u.i));   // 补码环绕，避开 -INT64_MIN 溢出 UB
                         else if (a.isFloat()) out = Value(-a.u.d);
                         else throw RuntimeError(strfmt("不支持一元 -: ", typeNameOf(a)));
                     } else {
@@ -1550,7 +1550,13 @@ Value VM::callValueImpl(const Value& callable, CallArgs& args) {
                 Value arg = args.pos.empty() ? Value() : args.pos[0];
                 if (n == "int") {
                     if (arg.isInt()) return arg;
-                    if (arg.isFloat()) return Value((int64_t)arg.u.d);
+                    if (arg.isFloat()) {
+                        double d = arg.u.d;
+                        if (d != d) throw RuntimeError("ValueError: 无法将 NaN 转换为 int");
+                        if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+                            throw RuntimeError("OverflowError: 浮点数超出 int 范围");
+                        return Value((int64_t)d);
+                    }
                     if (arg.isBool()) return Value((int64_t)(arg.u.b ? 1 : 0));
                     if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
                         auto& s = arg.as<StrObj>()->s;
@@ -1667,11 +1673,17 @@ Value VM::callValueImpl(const Value& callable, CallArgs& args) {
                     return Value(inst);
                 }
                 if (n == "range") {
+                    if (args.pos.empty()) throw RuntimeError("range() 需要参数");
+                    size_t nArgs = args.pos.size() > 3 ? 3 : args.pos.size();
+                    for (size_t i = 0; i < nArgs; i++)
+                        if (!args.pos[i].isInt())
+                            throw RuntimeError(strfmt(
+                                "TypeError: range() 的参数必须是整数，得到 ",
+                                typeNameOf(args.pos[i])));
                     auto* r = new RangeObj();
                     if (args.pos.size() == 1) { r->start = 0; r->stop = args.pos[0].u.i; r->step = 1; }
-                    else if (args.pos.size() >= 2) { r->start = args.pos[0].u.i; r->stop = args.pos[1].u.i;
+                    else { r->start = args.pos[0].u.i; r->stop = args.pos[1].u.i;
                         r->step = args.pos.size() >= 3 ? args.pos[2].u.i : 1; }
-                    else throw RuntimeError("range() 需要参数");
                     if (r->step == 0) throw RuntimeError("range() 步长不能为 0");
                     return Value(r);
                 }

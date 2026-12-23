@@ -3087,8 +3087,11 @@ void Compiler::genFunction(FnCtx* ctx) {
         }
     } else if (auto* gx = dynamic_cast<GenExpr*>(node)) {
         genGenExprBody(gx, g);
-    } else if (node->clsName() == "ListComp" || node->clsName() == "SetComp" ||
-               node->clsName() == "DictComp") {
+    } else if (std::string(node->clsName()) == "ListComp" ||
+               std::string(node->clsName()) == "SetComp" ||
+               std::string(node->clsName()) == "DictComp") {
+        // 注意：clsName() 返回 const char*，不能直接 == "ListComp"（那是指针
+        // 比较，依赖字面量合并；ASan/-O1 下不合并，推导式会整片编译失败）。
         genCompBody(node, g);
     } else if (auto* la = dynamic_cast<Lambda*>(node)) {
         genExpr(la->body, g, true);
