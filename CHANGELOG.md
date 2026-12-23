@@ -4,6 +4,16 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-23（JIT 内建覆盖扩展：107 个特化点 + `LOAD_METHOD` 方法 IC）
+
+- **内建调用特化**：新增 `Obj::jitIntrinsic` 标记与 `lax_jit_intrinsic` 快路径（`src/jit_intrinsics.{h,cpp}`）。`OP_CALL` / `OP_CALL_METHOD` 在生成码里检查被调对象的标记，命中时绕过 `CallArgs` 构造、`callValue` 分派与 `std::function` 间接调用。覆盖：
+  - 内建函数 22 个：`len/abs/min/max/sum/chr/ord` 基础上新增 `hex/oct/bin/id/callable/hash/repr/type/iter/enumerate/zip/reversed/all/any/object`；`min/max` 增加单序列数值形态；
+  - 内建类型构造器 11 个：`int/float/bool/str/list/tuple/set/dict/range` 基础上新增 `bytearray/bytes`；
+  - 容器方法 74 个：list 11（append/pop/extend/clear/copy/insert/remove/index/count/reverse/sort）、dict 10（get/keys/values/items/pop/popitem/setdefault/update/clear/copy）、set 11（add/remove/discard/pop/clear/copy/update/union/intersection/difference/issubset）、tuple 2（count/index）、str 25（upper/lower/title/capitalize/strip/lstrip/rstrip/startswith/endswith/find/rfind/index/count/isdigit/isalpha/isalnum/isspace/isupper/islower/replace/splitlines/split/rsplit/partition/join；`trim` 作为 `strip` 别名复用同一特化 id）、bytearray 15（append/pop/clear/copy/reverse/count/hex/decode/to_list/extend/insert/find/startswith/endswith/index）。
+- **方法 IC**：`OP_LOAD_METHOD` 对 list/dict/set/tuple/str/bytearray/range 接收者按 `ObjType` 单态缓存方法 stub（`JitMethodIC`），命中时生成码直接压 `(stub, self)`（旧槽写 stub 并 incref、新槽继承 self、`sp += 16`）；慢路径 `lax_jit_load_method_ic` 执行完整语义并回填；引擎析构时归还缓存引用。
+- **语义一致性**：所有特化只处理能确认结果的形态；关键字参数、参数个数/类型不符、会抛错的边界（空容器 pop、越界、冻结 bytes、不可比较排序、空分隔符等）在改栈前回退 `lax_jit_call`，错误文案与解释器同源；标记挂在对象自身，变量/方法重绑定自动失效。`make test` 全绿，三模式（默认 / `--jit-threshold 1` / `--no-jit`）逐字节一致。
+- **测试与文档**：新增 `tests/jit_builtins.x`（逐条断言 + 回退与别名安全 + 可被 JIT 编译的检查函数；实测 107 个特化 id 全部触发）并接入功能测试与 JIT 一致性列表；更新 `docs/Achieve/JIT.md`（§3、§5、§5.2、§8）、`docs/CONTRIBUTING.md`、`docs/PERF.md`（第四轮基准：`method` 310ms → 67ms，4.6×）。
+
 ### 2026-12-22（愿望清单全量落地：收口层 / 语法层 / 解析与准引用 / 包模型 / Cordis+SPI+代理 / 增量构建与 sourcemap）
 
 按 `xlang.特性愿望清单(待实现).md` 的依赖顺序逐层实现并接入 `make test`（功能测试 + JIT 三模式一致性）：

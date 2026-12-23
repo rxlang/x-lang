@@ -2666,9 +2666,10 @@ inline size_t stubHash(const void* p) {
     return (size_t)(x >> 45) & (kStubCap - 1);
 }
 
-FuncObj* makeStub(const std::string& name, const NativeMethod& m) {
+FuncObj* makeStub(const std::string& name, const NativeMethod& m, ObjType ownerType) {
     auto* nf = new FuncObj();
     nf->name = name;
+    nf->jitIntrinsic = (uint8_t)jitIntrinsicForMethod(ownerType, name);
     nf->native = [m](VM& v, CallArgs& ca) -> Value {
         if (ca.pos.empty())
             throw RuntimeError(strfmt("TypeError: 内建方法调用缺少 self"));
@@ -2683,7 +2684,7 @@ FuncObj* makeStub(const std::string& name, const NativeMethod& m) {
 // 返回的指针是「交给调用方接管」的一份引用（配合 Value(Obj*) 的接管语义），
 // 缓存表自己另外长期持有一份。少了这一步，调用方的 Value 一析构就把对象删掉，
 // 表里留下悬垂指针 —— 第二次访问同一条方法就会拿到已释放的内存。
-FuncObj* stubFor(const void* nodeKey, const std::string& name, const NativeMethod& m) {
+FuncObj* stubFor(const void* nodeKey, const std::string& name, const NativeMethod& m, ObjType ownerType) {
     const size_t h = stubHash(nodeKey);
     for (size_t i = 0; i < kStubCap; i++) {
         size_t idx = (h + i) & (kStubCap - 1);
@@ -2705,14 +2706,14 @@ FuncObj* stubFor(const void* nodeKey, const std::string& name, const NativeMetho
             return f;
         }
         if (!k) {
-            FuncObj* f = makeStub(name, m);   // rc=1：给调用方
+            FuncObj* f = makeStub(name, m, ownerType);   // rc=1：给调用方
             f->incref();                      // rc=2：缓存表长期持有
             g_stubTable[idx].val.store(f, std::memory_order_relaxed);
             g_stubTable[idx].key.store(nodeKey, std::memory_order_release);
             return f;
         }
     }
-    return makeStub(name, m);   // 表满：退化成每次新建（不致错）
+    return makeStub(name, m, ownerType);   // 表满：退化成每次新建（不致错）
 }
 
 }   // namespace
@@ -3073,6 +3074,7 @@ Value builtinTypeClass(ObjType t) {
     auto* c = new ClassObj();
     c->isBuiltin = true;
     c->builtinType = key;
+    c->jitIntrinsic = (uint8_t)jitIntrinsicForBuiltinType(t);
     switch (t) {
         case ObjType::Int: c->name = "int"; break;
         case ObjType::Float: c->name = "float"; break;
@@ -3373,7 +3375,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             if (const NativeMethod* mp = methodByUid(ObjType::Int, uid)) {
                 if (methodSelf) {
                     // 方法调用：复用单例派发函数（self 由调用方压栈传入）
-                    out = Value(stubFor(mp, name, *mp));
+                    out = Value(stubFor(mp, name, *mp, ObjType::Int));
                     *methodSelf = obj;
                     return true;
                 }
@@ -3388,7 +3390,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         if (obj.isFloat()) {
             if (const NativeMethod* mp = methodByUid(ObjType::Float, uid)) {
                 if (methodSelf) {
-                    out = Value(stubFor(mp, name, *mp));
+                    out = Value(stubFor(mp, name, *mp, ObjType::Float));
                     *methodSelf = obj;
                     return true;
                 }
@@ -3661,7 +3663,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     if (const NativeMethod* mp = methodByUid(o->type, uid)) {
         if (methodSelf) {
             // 方法调用：复用单例派发函数，省掉每次 new FuncObj + 闭包捕获
-            out = Value(stubFor(mp, name, *mp));
+            out = Value(stubFor(mp, name, *mp, o->type));
             *methodSelf = obj;
             return true;
         }

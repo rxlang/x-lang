@@ -380,11 +380,72 @@ static inline int64_t jitAux(VM* vm, Frame* f, int64_t sp, uint32_t operand) {
     }
 LAX_JIT_AUX_ENTRY(lax_jit_load_attr, OP_LOAD_ATTR)
 LAX_JIT_AUX_ENTRY(lax_jit_store_attr, OP_STORE_ATTR)
-LAX_JIT_AUX_ENTRY(lax_jit_load_method, OP_LOAD_METHOD)
 LAX_JIT_AUX_ENTRY(lax_jit_load_index, OP_LOAD_INDEX)
 LAX_JIT_AUX_ENTRY(lax_jit_store_index, OP_STORE_INDEX)
 LAX_JIT_AUX_ENTRY(lax_jit_get_iter, OP_GET_ITER)
 #undef LAX_JIT_AUX_ENTRY
+
+// ---------------------------------------------------------------- 方法 IC
+// 生成码里的快路径只处理「接收者是已缓存类型的内建容器」这一种情形；
+// 首次/类型不符/其它对象落到这里。慢路径执行完整的 OP_LOAD_METHOD 语义，
+// 成功后若接收者是 method table 派发的内建容器，把 (ObjType, stub) 回填
+// 进 IC，下一次同一条 LOAD_METHOD 就走机器码里的「两次读 + 写两槽」。
+//
+// 缓存键是 ObjType（不是具体对象）：内建容器类型的方法表在进程内不可变，
+// 同类型的方法 stub 唯一。用户类/实例/模块不缓存（方法可被动态改写）。
+extern "C" JitWord lax_jit_load_method_ic(VM* vm, Frame* f, JitWord sp, JitWord icPtr) {
+    auto* ic = (JitMethodIC*)(uintptr_t)icPtr;
+    try {
+        const size_t n = (size_t)(sp / 16);
+        if (n == 0 || n > f->stack.size()) {
+            g_jitError = strfmt("内部错误：栈下溢(load_method sp=", sp, " size=", f->stack.size(),
+                                " ip=", f->ip, " fn=", f->fn ? f->fn->name : "?");
+            return -1;
+        }
+        Value recv = f->stack[n - 1];   // 借用拷贝（incref），回调后仍可用
+        JitWord r = jitAux<OP_LOAD_METHOD>(vm, f, sp, ic->nameIdx);
+        if (r < 0) return r;
+        if (ic->func == nullptr &&
+            !g_sharedRefs.load(std::memory_order_relaxed) &&
+            recv.isObj()) {
+            const ObjType rt = recv.u.obj->type;
+            bool cacheable = false;
+            switch (rt) {
+                case ObjType::Str: case ObjType::List: case ObjType::Tuple:
+                case ObjType::Dict: case ObjType::Set: case ObjType::ByteArray:
+                case ObjType::Range:
+                    cacheable = true;
+                    break;
+                default:
+                    break;
+            }
+            if (cacheable) {
+                // LOAD_METHOD 执行后：[func, self] 位于原接收者槽起的两个槽
+                const size_t newn = (size_t)(r / 16);
+                if (newn >= n + 1) {
+                    Value& fv = f->stack[n - 1];
+                    if (fv.isObj() && fv.u.obj->type == ObjType::Func) {
+                        auto* fo = static_cast<FuncObj*>(fv.u.obj);
+                        if (fo->fn == nullptr) {
+                            // stub 由全局 stub 表长期持有；IC 自己也持一份引用，
+                            // 生命周期与引擎一致（析构时逐个 decref）
+                            fo->incref();
+                            ic->func = fo;
+                            ic->type = (uint32_t)rt;
+                        }
+                    }
+                }
+            }
+        }
+        return r;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
+    } catch (XError& e) {
+        g_jitError = e.what();
+        return -1;
+    }
+}
 
 // ---------------------------------------------------------------- 属性 IC
 // 生成码里的内联快路径只处理「实例 + Shape 未变 + 槽号合法」这一种情形；
@@ -552,6 +613,12 @@ extern "C" JitWord lax_jit_for_iter(VM* vm, Frame* f, JitWord sp) {
 extern "C" void lax_jit_drop(Value* v) { *v = Value(); }
 
 extern "C" const char* jitLastError() { return g_jitError.c_str(); }
+
+void jitReportRaised(const Value& exc, const std::string& text) {
+    g_jitRaised = exc;
+    g_jitError = text;
+}
+void jitReportError(const std::string& text) { g_jitError = text; }
 
 bool jitHasRaised() { return !g_jitRaised.isNone(); }
 void jitTakeRaised(Value* out) {
@@ -788,12 +855,13 @@ namespace {
 // 把 IR 函数翻译成机器码。返回可执行代码指针（失败 nullptr）。
 // 返回的指针由调用方（JitEngine）登记并最终释放。
 JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* stackNeed,
-                JitAttrIC** icOut, JitGlobalIC** gicOut) {
+                JitAttrIC** icOut, JitGlobalIC** gicOut,
+                JitMethodIC** micOut, size_t* micCountOut) {
     if (!jitSupports(fn)) return nullptr;
     // 属性 inline cache：一条属性指令一份，必须**先**全部分配好 —— 它们的地
     // 址会被编进机器码（作为立即数常量），之后不能再移动或重新分配。
     // 用 unique_ptr 持有，翻译失败时自动回收；成功时转交引擎。
-    size_t nAttrIC = 0, nGlobalIC = 0;
+    size_t nAttrIC = 0, nGlobalIC = 0, nMethodIC = 0;
     {
         const auto& code = fn.code;
         size_t ip = 0;
@@ -802,6 +870,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             if (d.op == OP__COUNT) break;
             if (d.op == OP_LOAD_ATTR || d.op == OP_STORE_ATTR) nAttrIC++;
             else if (d.op == OP_LOAD_GLOBAL) nGlobalIC++;
+            else if (d.op == OP_LOAD_METHOD) nMethodIC++;
             ip += d.length;
         }
     }
@@ -809,6 +878,8 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
     size_t icNext = 0;
     std::unique_ptr<JitGlobalIC[]> gics(nGlobalIC ? new JitGlobalIC[nGlobalIC]() : nullptr);
     size_t gicNext = 0;
+    std::unique_ptr<JitMethodIC[]> mics(nMethodIC ? new JitMethodIC[nMethodIC]() : nullptr);
+    size_t micNext = 0;
     if (consts) {
         // 只校验常量下标合法。字符串常量也走 JIT（由 lax_jit_op 建对象）：
         // 之前"含字符串常量就整函数放弃"这一条，等于把几乎所有真实代码
@@ -1027,9 +1098,23 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 }
                 break;
             }
-            case OP_LOAD_METHOD:
-                a->auxCall((void*)&lax_jit_load_method, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+            case OP_LOAD_METHOD: {
+                JitMethodIC* mic = nMethodIC ? &mics[micNext++] : nullptr;
+                if (mic) {
+                    mic->nameIdx = d.u32a;
+                    size_t missL = a->newLabel(), doneL = a->newLabel();
+                    a->loadMethodIC(d.u32a, mic, missL, doneL);
+                    a->bind(missL);
+                    a->auxCall((void*)&lax_jit_load_method_ic, (uint64_t)(uintptr_t)mic,
+                               (uint32_t)(ip + 1), a->errLabel);
+                    a->bind(doneL);
+                } else {
+                    size_t errL = a->newLabel();
+                    a->auxCall((void*)&lax_jit_load_method_ic, 0, (uint32_t)(ip + 1), errL);
+                    a->bind(errL); a->errorExit();
+                }
                 break;
+            }
             case OP_DELETE_ATTR:
                 a->auxOp(d.op, d.u32a, (uint32_t)(ip + 1), a->errLabel);
                 break;
@@ -1078,7 +1163,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_CALL: case OP_CALL_METHOD: {
                 size_t errL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                a->callInsn(d.op, (uint32_t)ip, errL);
+                a->callInsn(d.op, (uint32_t)ip, d.u16a, d.u16b, errL);
                 a->jump(doneL);
                 a->bind(errL); a->errorExit();
                 a->bind(doneL);
@@ -1117,6 +1202,8 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
     if (stackNeed) *stackNeed = (size_t)(maxStack + 4);
     if (icOut) *icOut = ics.release();     // 转交引擎（随代码一起释放）
     if (gicOut) *gicOut = gics.release();
+    if (micOut) *micOut = mics.release();
+    if (micCountOut) *micCountOut = nMethodIC;
     return (JitFn)mem;
 }
 
@@ -1127,12 +1214,15 @@ JitFn JitEngine::compile(const IRFunc& fn) {
     size_t need = 0;
     JitAttrIC* ics = nullptr;
     JitGlobalIC* gics = nullptr;
-    JitFn f = translate(fn, nullptr, &need, &ics, &gics);
+    JitMethodIC* mics = nullptr;
+    size_t micN = 0;
+    JitFn f = translate(fn, nullptr, &need, &ics, &gics, &mics, &micN);
     if (!f) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
     regions.push_back((void*)f);
     if (ics) icBlocks.push_back(ics);
     if (gics) gicBlocks.push_back(gics);
+    if (mics) micBlocks.push_back({mics, micN});
     slotCache[&fn] = need;          // 必须登记：VM 依赖 stackSlots() 来 resize frame.stack
     compiledCount++;
     return f;
@@ -1143,11 +1233,14 @@ JitFn JitEngine::compileWithConsts(const IRFunc& fn, const std::vector<IRConst>&
     size_t need = 0;
     JitAttrIC* ics = nullptr;
     JitGlobalIC* gics = nullptr;
-    JitFn f = translate(fn, &consts, &need, &ics, &gics);
+    JitMethodIC* mics = nullptr;
+    size_t micN = 0;
+    JitFn f = translate(fn, &consts, &need, &ics, &gics, &mics, &micN);
     if (!f) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
     if (ics) icBlocks.push_back(ics);
     if (gics) gicBlocks.push_back(gics);
+    if (mics) micBlocks.push_back({mics, micN});
     regions.push_back((void*)f);
     slotCache[&fn] = need;
     compiledCount++;
@@ -1276,13 +1369,16 @@ void JitEngine::recordCall(const IRFunc* fn) {
     size_t need = 0;
     JitAttrIC* ics = nullptr;
     JitGlobalIC* gics = nullptr;
-    JitFn f = translate(*fn, cp, &need, &ics, &gics);
+    JitMethodIC* mics = nullptr;
+    size_t micN = 0;
+    JitFn f = translate(*fn, cp, &need, &ics, &gics, &mics, &micN);
     std::lock_guard<std::mutex> lk(mu);
     if (f) {
         cache[fn] = f;
         slotCache[fn] = need;
         if (ics) icBlocks.push_back(ics);
         if (gics) gicBlocks.push_back(gics);
+        if (mics) micBlocks.push_back({mics, micN});
         regions.push_back((void*)f);
         compiledCount++;
         if (getenv("LAX_JIT_STATS"))
@@ -1306,6 +1402,13 @@ JitEngine::~JitEngine() {
         icBlocks.clear();
         for (auto* b : gicBlocks) delete[] b;  // 全局读 IC 块同上
         gicBlocks.clear();
+        // 方法 IC 块：先把缓存的 stub 引用还回去，再释放块本身
+        for (auto& e : micBlocks) {
+            for (size_t i = 0; i < e.second; i++)
+                if (e.first[i].func) e.first[i].func->decref();
+            delete[] e.first;
+        }
+        micBlocks.clear();
     }
     // 让所有线程的 thread_local 命中缓存失效：代码已经还给系统了
     g_jitGen.fetch_add(1, std::memory_order_relaxed);

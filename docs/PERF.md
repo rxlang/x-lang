@@ -61,6 +61,27 @@ arith / attr / str 在这个精度上没有变化（attr 50–54ms 波动，改�
 
 arith / attr / method 在这个精度上没有变化（改动不在其路径上）。
 
+### 1.3 第四轮（JIT 内建特化 + `LOAD_METHOD` 方法 IC）
+
+把调用点的内建函数 / 类型构造器 / 容器方法做成 `Obj::jitIntrinsic` 标记 + 专用快路径
+`lax_jit_intrinsic`（生成码在调用点检查标记），并给 `OP_LOAD_METHOD` 加按接收者
+`ObjType` 缓存 stub 的单态 IC（详见 [JIT 实现](Achieve/JIT.md) §5.2）。本机实测
+（`bench/run.sh` best-of-3，毫秒）：
+
+| 基准 | 测什么 | 解释器 | JIT | 提速 |
+| --- | --- | --- | --- | --- |
+| arith | 纯整数 `while` 运算 | 363 | 41 | 8.9× |
+| attr | `p.x` / `p.y` 读写 | 325 | 45 | 7.2× |
+| call | `s = add(s, i)` | 284 | 120 | 2.4× |
+| dict | 500k 次 dict 写入 + 读取 | 185 | 78 | 2.4× |
+| method | `l.append(i)` | 310 | **67** | **4.6×** |
+| str | `str(i)` + `len` | 98 | 40 | 2.5× |
+
+`method` 受益最直接（`l.append` 从「方法查找 → stub 调用 → CallArgs 构造」变为
+生成码内联的方法 IC + `lax_jit_intrinsic` 快路径）；arith/attr/call/str 不在本次
+改动路径上，数值与上一轮持平（波动范围内）；dict 基准走的是下标读写而非方法调用，
+同样不受影响。覆盖范围与语义回退约束见 `tests/jit_builtins.x`（107 个特化点）。
+
 ## 2. 已落地
 
 ### 2.1 属性访问：JIT 内联隐藏类单态 IC（提案 B1，收益最大）

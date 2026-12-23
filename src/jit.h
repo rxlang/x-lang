@@ -33,6 +33,21 @@ struct JitAttrIC {
     uint32_t pad = 0;
 };
 
+// 属性/方法加载的单态 IC。
+//
+// 内建容器（list/dict/set/str/tuple/bytearray 等）的方法由固定 method table
+// 上的 stub FuncObj 派发；stub 由 stubFor 进程内缓存、生命周期与进程相同。
+// LOAD_METHOD 的 IC 缓存「接收者 ObjType + 该方法的 stub」：命中时生成码
+// 直接把 (stub, self) 压栈，跳过 loadAttr / methodByUid / stubFor 的整条路径。
+//
+// func 由 IC 持有一份强引用（引擎析构时释放）；type 初始 0xFFFFFFFF 表示未回填。
+// 未回填/接收者类型变化/多线程时都走慢路径，慢路径首次命中后回填。
+struct JitMethodIC {
+    Obj* func = nullptr;         // 缓存的方法 stub（IC 持有一份引用）
+    uint32_t type = 0xFFFFFFFFu; // 缓存的接收者 ObjType
+    uint32_t nameIdx = 0;        // 方法名（慢路径回填时用）
+};
+
 // 全局变量读的单态 IC（对应 C2）。
 //
 // 模块全局表是「按 uid 分页的稠密数组」（见 obj.h 的 GlobalTable）：一次
@@ -92,6 +107,10 @@ void lax_jit_release2(Obj* a, Obj* b);
 // 返回新的 spBytes；出错返回 -1（错误信息由 jitLastError() 提供）。
 // 注意：调用可能使 frame->stack 重新分配，调用方必须重新读取 data()。
 JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord packed);
+// 内建特化调用：被调对象的 Obj::jitIntrinsic 非 0 时由生成码转入。
+// 快路径直接操作值栈（无 CallArgs / callValue / std::function）；不满足
+// 特化条件时内部回退 lax_jit_call，语义与通用路径完全一致。
+JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitWord packed);
 // 全局变量读写：返回新的 spBytes；出错返回 -1。
 JitWord lax_jit_load_global(VM* vm, Frame* frame, JitWord spBytes, JitWord nameIdx);
 JitWord lax_jit_store_global(VM* vm, Frame* frame, JitWord spBytes, JitWord nameIdx);
@@ -111,6 +130,9 @@ JitWord lax_jit_for_iter(VM* vm, Frame* frame, JitWord spBytes);
 void lax_jit_drop(Value* v);
 // 最近一次 JIT 错误信息
 const char* jitLastError();
+// 供 jit_intrinsics.cpp 等独立翻译单元报告错误（写线程局部 JIT 状态）
+void jitReportRaised(const Value& exc, const std::string& text);
+void jitReportError(const std::string& text);
 // 异常跨 JIT 帧传递：JIT 生成的机器码没有展开信息（unwind table），
 // C++ 异常无法穿过它，因此助手捕获到 x-lang 异常后先暂存到线程局部，
 // 由 callFunction 在 JIT 帧退出之后重新抛出。
@@ -184,8 +206,11 @@ public:
     // JIT 出错时由 VM 用 frame->ip 查 lineTable 生成回溯，若不更新，
     // 回溯里的行号会退回函数定义行，与解释器不一致。
     virtual void setIp(uint32_t off) = 0;
-    // 函数调用（OP_CALL 系列）。ipOff 指向该指令起始字节。
-    virtual void callInsn(int op, uint32_t ipOff, size_t helperL) = 0;
+    // 函数调用（OP_CALL / OP_CALL_METHOD）。ipOff 指向该指令起始字节，
+    // npos / nkw 为指令内嵌的实参个数（编译期已知，用于内建特化快路径
+    // 直接定位被调对象槽）。
+    virtual void callInsn(int op, uint32_t ipOff, uint32_t npos, uint32_t nkw,
+                          size_t helperL) = 0;
     // 全局变量读写。nameIdx 为 IR 名字表下标；失败跳 helperL。
     virtual void loadGlobal(uint32_t nameIdx, size_t helperL) = 0;
     virtual void storeGlobal(uint32_t nameIdx, size_t helperL) = 0;
@@ -205,6 +230,10 @@ public:
     // STORE 释放旧值并把栈顶值搬进槽、sp -= 16）。
     virtual void loadAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) = 0;
     virtual void storeAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) = 0;
+    // 方法加载的内联快路径（单态接收者类型 + 缓存 stub）。
+    // 命中时把栈顶接收者变成 (func, self) 两个槽：原槽写 stub（incref），
+    // 新槽沿用接收者所有权（不额外 incref/decref），sp += 16。
+    virtual void loadMethodIC(uint32_t nameIdx, JitMethodIC* ic, size_t missL, size_t doneL) = 0;
     // 全局变量读的内联快路径（单态模块 + 单态页 IC）。
     // 命中时把 pages[uid>>6] 的第 off 槽搬到新栈顶并补一次 incref；
     // 未命中（模块变了 / 页未分配 / 已 del）跳 missL 走通用助手。
@@ -264,6 +293,7 @@ private:
     std::vector<void*> regions;   // 已分配的可执行内存
     std::vector<JitAttrIC*> icBlocks;     // 每个已编译函数的属性 IC 块（随引擎释放）
     std::vector<JitGlobalIC*> gicBlocks;  // 全局读 IC 块（同上）
+    std::vector<std::pair<JitMethodIC*, size_t>> micBlocks;  // 方法 IC 块与长度
 };
 
 // 判断函数是否在 JIT 支持的指令子集内

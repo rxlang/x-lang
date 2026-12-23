@@ -69,6 +69,7 @@ JIT 三模式一致性比对是硬性门禁。
 | `src/vm.{h,cpp}` | `Frame`、`execute()` 主循环、调用链、异常传播、生成器、模块 |
 | `src/jit.{h,cpp}` | `JitEngine`、支持性检查、IC 结构、慢速路径辅助函数 |
 | `src/jit_sljit.cpp` | 唯一 JIT 后端：基于 SLJIT 的 `Assembler` 实现（全架构） |
+| `src/jit_intrinsics.{h,cpp}` | JIT 内建特化：`Obj::jitIntrinsic` 标记表与 `lax_jit_intrinsic` 快路径（函数/构造器/容器方法） |
 | `src/alloc.cpp` | 小对象分配器（mmap 区域 + 尺寸类空闲链表） |
 | `src/builtins.cpp` | 内置函数与基础内置模块注册 |
 | `src/stdlib.cpp` | 满血标准库模块（json/hashlib/pathlib/…） |
@@ -142,10 +143,18 @@ JIT 三模式一致性比对是硬性门禁。
 - 新增包机制相关能力时注意三处联动：`pkg.h`（布局/清单结构）、`ir.cpp`（v4 段序列化）、
   `vm.cpp::builtinModule`（解析顺序：内嵌包 → 项目 → 全局）。
 - 内建类型方法：在 `obj.cpp` 对应类型的方法表中添加 `NativeMethod`。
+- 新增 JIT 内建特化（覆盖更多内建函数/构造器/方法）：
+  1. 在 `jit_intrinsics.h` 的 `JitIntrinsic` 枚举与三个映射函数里登记（函数名 / `ObjType` / 方法名）；
+  2. 在 `jit_intrinsics.cpp::lax_jit_intrinsic` 实现快路径——只处理能确认结果的形态，
+     关键字参数、参数个数/类型不符、会抛错的边界一律在修改栈前回退 `lax_jit_call`；
+  3. 不要按名字猜测：标记挂在 `Obj::jitIntrinsic` 上，用户重绑定/覆盖后自动失效；
+  4. 在 `tests/jit_builtins.x` 补断言，并跑 `make test` 三模式一致性。新增枚举项后
+     可临时验证 107→N 全部 id 被该测试触发（见 `docs/Achieve/JIT.md` §5.2）。
 - JIT 属性/全局 IC 及引用计数内联代码位于 `jit_sljit.cpp`：改写值槽时必须**先给新值补引用、再释放旧对象**
   （旧对象可能是该槽值的唯一持有者）；`g_sharedRefs` 非零时 IC 快路径必须退回慢路径。
 - 新增测试放 `tests/` 后，除直接跑通外要加入 `Makefile` 的功能测试列表与 JIT 一致性列表；
-  愿望清单相关测试：`closure_layer.x`、`syntax_wishes.x`、`pkgmodel/main.x`、`peg_parser.x`、`quote_codegen.x`、`dynamic_proxy.x`、`spi_loader.x`、`cordis.x`、`buildgraph.x`、`sourcemap.x`。
+  愿望清单相关测试：`closure_layer.x`、`syntax_wishes.x`、`pkgmodel/main.x`、`peg_parser.x`、`quote_codegen.x`、`dynamic_proxy.x`、`spi_loader.x`、`cordis.x`、`buildgraph.x`、`sourcemap.x`；
+  JIT 内建特化测试：`jit_builtins.x`。
 
 ## 7. 扩展与平台适配
 

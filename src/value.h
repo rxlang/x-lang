@@ -43,6 +43,9 @@ extern std::atomic<bool> g_sharedRefs;
 
 struct Obj {
     ObjType type;
+    // JIT 内建特化标识（JitIntrinsic，见 jit_intrinsics.h）：0 = 普通对象。
+    // 放在 type 后正好填进原有对齐空隙，Obj 仍是 16 字节，不改变对象布局。
+    uint8_t jitIntrinsic = 0;
     std::atomic<uint32_t> refcount;
     explicit Obj(ObjType t) : type(t), refcount(1) {}
     virtual ~Obj() = default;

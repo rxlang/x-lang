@@ -131,6 +131,7 @@ void VM::registerBuiltin(const std::string& name, NativeFunction fn) {
     auto* f = new FuncObj();
     f->name = name;
     f->native = std::move(fn);
+    f->jitIntrinsic = (uint8_t)jitIntrinsicForBuiltinName(name);
     builtins.set(internUid(name), Value(f));
 }
 Value VM::makeNative(const std::string& name, NativeFunction fn) {

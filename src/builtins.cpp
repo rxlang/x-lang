@@ -920,15 +920,16 @@ void registerBuiltins(VM& vm) {
 
     // bytearray（可变）/ bytes（不可变）：共用 ByteArrayObj，靠 frozen 区分。
     // 两者各有一个类型对象，`type(x)` / `isinstance(x, bytes)` 才能分清。
-    auto makeBytesClass = [&](const char* name) {
+    auto makeBytesClass = [&](const char* name, JitIntrinsic ji) {
         auto* c = new ClassObj();
         c->name = name;
         c->isBuiltin = true;
         c->builtinType = (int)ObjType::ByteArray;
+        c->jitIntrinsic = (uint8_t)ji;
         vm.builtins.set(internUid(name), Value(c));
     };
-    makeBytesClass("bytearray");
-    makeBytesClass("bytes");
+    makeBytesClass("bytearray", JI_CLASS_BYTEARRAY);
+    makeBytesClass("bytes", JI_CLASS_BYTES);
 
     // 同步原语：Lock() 返回互斥锁对象，配合 acquire/release 保护共享状态
     vm.registerBuiltin("Lock", [](VM&, CallArgs&) -> Value {

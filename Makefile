@@ -171,7 +171,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	@echo "== 单元测试 =="
 	@$(BUILD)/unit_tests
 	@echo "== 功能测试 =="
-	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x tests/jit_semantics.x tests/stdlib.x \
+	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x tests/jit_semantics.x tests/jit_builtins.x tests/stdlib.x \
 	          tests/smoke.x tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
@@ -222,7 +222,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	@echo "== JIT 一致性 =="
 	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
 	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
-	@for t in tests/regression.x tests/jit_semantics.x tests/full_test.x \
+	@for t in tests/regression.x tests/jit_semantics.x tests/jit_builtins.x tests/full_test.x \
 	          tests/new_features.x tests/advanced_features.x tests/smoke.x tests/stdlib.x \
 	          tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \

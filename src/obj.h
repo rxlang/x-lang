@@ -2,6 +2,7 @@
 #pragma once
 #include "common.h"
 #include "value.h"
+#include "jit_intrinsics.h"
 #include <random>
 #include "ir.h"
 

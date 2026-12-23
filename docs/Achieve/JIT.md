@@ -41,6 +41,7 @@ private:
     vector<void*> regions;                            // 可执行内存
     vector<JitAttrIC*> icBlocks;                      // 属性 IC 块（随引擎释放）
     vector<JitGlobalIC*> gicBlocks;                   // 全局读 IC 块（同上）
+    vector<pair<JitMethodIC*, size_t>> micBlocks;     // 方法 IC 块与长度（析构时先释放缓存的 stub 引用）
 };
 ```
 
@@ -80,9 +81,13 @@ IS/IS_NOT/IN/NOT_IN`）、`OP_UNARY_NEG/POS/NOT`、`OP_JUMP` / `OP_JUMP_IF_FALSE
 `OP_UNPACK_SEQUENCE`、`OP_MAKE_FUNCTION`。
 
 **专用助手**（比 `lax_jit_op` 的 switch 分派更省一次往返）：
-`OP_CALL` / `OP_CALL_METHOD` → `lax_jit_call`；属性读写 → `lax_jit_load_attr_ic`
-/ `lax_jit_store_attr_ic`（隐藏类单态 IC）；全局读 → `lax_jit_load_global_ic`
-（单态 IC，慢路径退到 `lax_jit_load_global`）；`OP_FOR_ITER` → `lax_jit_for_iter`。
+`OP_CALL` / `OP_CALL_METHOD` → 生成码先检查被调槽对象 `Obj::jitIntrinsic`，非 0 走
+`lax_jit_intrinsic`（内建函数 / 类型构造器 / 容器方法特化，见 §5.2），否则走
+`lax_jit_call`；属性读写 → `lax_jit_load_attr_ic` / `lax_jit_store_attr_ic`
+（隐藏类单态 IC）；全局读 → `lax_jit_load_global_ic`（单态 IC，慢路径退到
+`lax_jit_load_global`）；`OP_LOAD_METHOD` → 内建容器方法单态 IC（`JitMethodIC`：
+按接收者 ObjType 缓存方法 stub，命中时生成码直接压 `(stub, self)`，未命中走
+`lax_jit_load_method_ic` 并回填）；`OP_FOR_ITER` → `lax_jit_for_iter`。
 
 有意不纳入：`OP_CALL_EXPAND`（参数个数运行期才定，栈上界无法静态计算）、
 `OP_YIELD`（控制流跨 yield）、`OP_RAISE` / `OP_RERAISE`、`DEFER`、以及
@@ -124,6 +129,9 @@ JIT 帧没有 unwind table，无法在生成码里就地分发 handler）。
 | `lax_jit_load_global_ic` | 全局读的单态 IC（`JitGlobalIC`：模块 + 页指针 + 槽址），命中跳过助手 |
 | `lax_jit_load_attr_ic` / `lax_jit_store_attr_ic` | 属性读写的隐藏类单态 IC（`JitAttrIC`：Shape 指针 + 槽下标），未命中退到 `lax_jit_op` 的 `OP_LOAD_ATTR` / `OP_STORE_ATTR`；`loadAttrIC` 快路径先检测 `g_sharedRefs`，多线程直接退慢路径 |
 | `lax_jit_op(vm, frame, spBytes, packed)` | 通用辅助指令分派（`packed = (ipOff << 8) \| op`），内部直接调 `VM::opXxx` |
+| `lax_jit_intrinsic(vm, frame, spBytes, packed)` | 内建调用特化快路径（§5.2）：被调对象带 `Obj::jitIntrinsic` 标记时由生成码转入；无法确认安全的形态在改栈前回退 `lax_jit_call` |
+| `lax_jit_load_method_ic(vm, frame, spBytes, icPtr)` | `OP_LOAD_METHOD` 方法 IC 的慢路径与回填（缓存接收者 `ObjType` 与对应 stub） |
+| `jitReportRaised(exc, text)` / `jitReportError(text)` | 助手捕获 x-lang 异常 / 运行时错误后写入统一错误通道（配合 `g_jitRaised` / `g_jitError`） |
 | `lax_jit_for_iter(vm, frame, spBytes)` | `for` 迭代，返回 `(newsp << 1) \| hasMore`，-1 出错 |
 | `lax_jit_drop(&v)` | 丢弃栈顶槽（`and`/`or` 未走分支时） |
 | `jitLastError()` | 最近一次 JIT 错误信息 |
@@ -149,6 +157,44 @@ static void jitCatchRaised(const RaisedException& e) {
   并返回 `excMark()`，交给解释器帧链继续找 handler（见 [VM 实现](VM.md) §8）。
 
 助手都是 `SLJIT_CALL` 调用，遵循 SLJIT 调用约定：整数实参依次放 R0..R3，icall 会破坏全部 scratch 寄存器，saved 寄存器存活。
+
+### 5.2 内建调用特化与方法 IC
+
+`OP_CALL` / `OP_CALL_METHOD` 在生成码里的调用点做一次轻量检查：被调槽是对象且
+`Obj::jitIntrinsic != 0` 时转入 `lax_jit_intrinsic`，否则保持原路径 `lax_jit_call`。
+标记挂在**对象自身**（`src/jit_intrinsics.{h,cpp}`）：
+
+- 全局内建函数（`len`/`abs`/`min`/`max`/`sum`/`chr`/`ord`/`hex`/`oct`/`bin`/`id`/
+  `callable`/`hash`/`repr`/`type`/`iter`/`enumerate`/`zip`/`reversed`/`all`/`any`/
+  `object`）在 `VM::registerBuiltin` 创建 `FuncObj` 时打标；
+- 内建类型构造器（`int`/`float`/`bool`/`str`/`list`/`tuple`/`set`/`dict`/`range`/
+  `bytearray`/`bytes`）在 `builtinTypeClass`（及 `builtins.cpp` 的 `bytes`/`bytearray`
+  类对象）上打标；
+- 容器方法（`list` 11 个、`dict` 10 个、`set` 11 个、`tuple` 2 个、`str` 25 个、
+  `bytearray` 15 个，共 107 个特化点）在 `obj.cpp` 的 `makeStub` 生成方法 stub 时按
+  `(ownerType, name)` 打标。
+
+语义安全的两条硬约束：
+
+1. **回退而非复制错误**：快路径只处理能确认结果的形态（参数个数/类型确定、不会抛错、
+   不涉及用户重载）；关键字参数、`nkw != 0`、不可哈希/冻结/空容器越界/类型不符等
+   一律在**修改栈之前** `return lax_jit_call(...)`，由解释器同一份实现给出结果或错误
+   文案。用户把 `len` 覆盖成自己的函数、把 `l.append` 存成变量重新绑定、或用户类
+   定义同名方法时，被调对象上的标记为 0（或类型检查不匹配），自动走通用路径。
+2. **提交前不动栈**：成功时 `commitCall` 才把结果写回 callable 槽并清空 self 与实参槽
+   （语义与 `CallArgs` 拷贝路径一致）；可能抛错的容器操作要么先检查并回退，要么在
+   捕获块里经 `jitReportRaised`/`jitReportError` 上报。
+
+**方法 IC（`JitMethodIC`）**：内建容器的方法 stub 由全局 stub 表长期持有且同类型
+唯一，因此 `OP_LOAD_METHOD` 可按「接收者 ObjType」缓存 stub：`loadMethodIC` 在生成码
+里检查 `!g_sharedRefs`、栈顶为 OBJ、`ic->func != nullptr` 且 `ic->type == 对象类型`，
+命中时把原槽改写为 `(stub, TAG_OBJ)` 并补一次 incref、新槽继承接收者所有权作为
+`self`、`sp += 16`；未命中/首次执行走 `lax_jit_load_method_ic` 执行完整语义并回填。
+`JitMethodIC` 由 IC 持有一份 stub 强引用（引擎析构时 `decref` 后释放 `micBlocks`）。
+用户类/实例/模块不缓存（方法可被动态改写）。
+
+覆盖测试：`tests/jit_builtins.x`（语义断言 + 回退形态 + 错误文案 + 别名/遮蔽 +
+可被 JIT 编译的检查函数）；实测 107 个特化 id 全部被触发，三模式输出逐字节一致。
 
 ## 6. 语义一致性关键点
 
@@ -181,5 +227,5 @@ static void jitCatchRaised(const RaisedException& e) {
 
 - `LAX_JIT_DUMP=1`：打印编译成功/失败与原因（含未绑定标签诊断）；
 - `LAX_JIT_STATS=1`：打印各函数的 JIT 编译成功/失败结果；
-- `make test`：功能测试 + JIT 三模式一致性（强制 JIT / 默认 / 禁用），覆盖 `tests/jit_semantics.x`（13 类语义点）与全部历史回归脚本；
+- `make test`：功能测试 + JIT 三模式一致性（强制 JIT / 默认 / 禁用），覆盖 `tests/jit_semantics.x`（13 类语义点）、`tests/jit_builtins.x`（107 个内建特化点，含回退形态）与全部历史回归脚本；
 - `--jit-threshold 1`：让每个函数首次调用即编译，用于强制走 JIT 代码路径的测试。

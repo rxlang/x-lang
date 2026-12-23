@@ -110,6 +110,9 @@ struct GlobalLayout {
     sljit_sw icMask;        // JitGlobalIC::mask
     sljit_sw sharedRefs;    // &g_sharedRefs
     sljit_sw objRefcount;   // Obj::refcount（uint32_t）
+    sljit_sw objIntrinsic;  // Obj::jitIntrinsic（uint8_t）
+    sljit_sw micFunc;       // JitMethodIC::func
+    sljit_sw micType;       // JitMethodIC::type
 };
 const GlobalLayout& globalLayout() {
     static GlobalLayout L = [] {
@@ -130,6 +133,10 @@ const GlobalLayout& globalLayout() {
         r.sharedRefs = (sljit_sw)(uintptr_t)&g_sharedRefs;
         Obj probe(ObjType::Str);
         r.objRefcount = (sljit_sw)((const char*)&probe.refcount - (const char*)&probe);
+        r.objIntrinsic = (sljit_sw)((const char*)&probe.jitIntrinsic - (const char*)&probe);
+        JitMethodIC mic;
+        r.micFunc = (sljit_sw)((const char*)&mic.func - (const char*)&mic);
+        r.micType = (sljit_sw)((const char*)&mic.type - (const char*)&mic);
         return r;
     }();
     return L;
@@ -489,6 +496,52 @@ public:
         jump(doneL);
     }
 
+    // ---------------------------------------------------------------- 方法 IC
+    // 内联的单态方法查找快路径（对应 jit.cpp 的 lax_jit_load_method_ic）。
+    //
+    // LOAD_METHOD 的栈效果是 [.., recv] → [.., func, self]（sp += 16）。
+    // 内建容器（list/dict/set/str/tuple/bytearray/range）的方法表在进程内不可变，
+    // 方法 stub 由全局 stub 表长期持有且同类型唯一，因此可按「接收者 ObjType」
+    // 缓存 stub：
+    //
+    // 命中条件（全部在机器码里判定，任一不满足 → missL 走慢路径）：
+    //   !g_sharedRefs（多线程下 refcount/IC 字段无锁读写不安全）
+    //   ∧ 栈顶 tag == OBJ
+    //   ∧ ic->func != nullptr ∧ ic->type == *(u8*)(obj + Obj::type)
+    //     （未回填时 ic->type 是 0xFFFFFFFF，不等于任何 ObjType，天然不命中）
+    // 命中后：旧槽改写成 (stub, TAG_OBJ) 并补一次 incref；新槽继承接收者的
+    // 所有权作为 self（引用计数不变）；sp += 16。
+    void loadMethodIC(uint32_t nameIdx, JitMethodIC* ic, size_t missL, size_t doneL) override {
+        (void)nameIdx;
+        if (!c) return;
+        if (!native64 || !ic) { jump(missL); return; }
+        const GlobalLayout& G = globalLayout();
+        const InstLayout& L = instLayout();
+        op1(SLJIT_MOV_U8, T0, 0, SLJIT_MEM0(), G.sharedRefs);
+        jumpIfImm(SLJIT_NOT_EQUAL, T0, 0, 0, missL);
+        topAddr(T0);                                  // 接收者槽
+        load64(T1, T0, 0);
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, missL);
+        loadObjPtr(T1, T0, 8);                        // recv
+        op1(SLJIT_MOV, T2, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic);
+        load64(T3, T2, G.micFunc);                    // ic->func
+        jumpIfImm(SLJIT_EQUAL, T3, 0, 0, missL);      // 未回填
+        op1(SLJIT_MOV_U32, T4, 0, SLJIT_MEM1(T2), G.micType);
+        op1(SLJIT_MOV_U8, T5, 0, SLJIT_MEM1(T1), L.type);
+        jumpIf(SLJIT_NOT_EQUAL, T4, 0, T5, 0, missL);
+        // 命中：[recv] → [func, self]
+        pushSlot();
+        topAddr(T5);                                  // &self（新槽）
+        storeImm(T5, 0, JIT_TAG_OBJ);
+        store64(T5, 8, T1);                           // self = recv（所有权转移）
+        op2(SLJIT_SUB, T0, 0, T5, 0, SLJIT_IMM, 16);  // &func（旧槽）
+        storeImm(T0, 0, JIT_TAG_OBJ);
+        store64(T0, 8, T3);                           // func = stub
+        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
+        emitIncrefInline();                           // 栈多持有一份 func 引用
+        jump(doneL);
+    }
+
     void storeAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) override {
         (void)nameIdx;
         if (!c) return;
@@ -605,8 +658,39 @@ public:
     // 函数调用：lax_jit_call(vm, frame, sp, (ipOff<<8)|op)
     // 助手可能触发 GC / 重分配，但按约定不会改变 frame->stack 的容量，
     // 因此 R_STACK 仍然有效；只需用返回值刷新 R_SP。
-    void callInsn(int op, uint32_t ipOff, size_t helperL) override {
+    //
+    // 64 位目标上，调用点先做一次内建特化检查：被调槽为 OBJ 且其
+    // `Obj::jitIntrinsic` 非 0 时走 lax_jit_intrinsic（专用快路径），
+    // 否则仍走通用 lax_jit_call。检查只读不写，不命中原样保留栈。
+    void callInsn(int op, uint32_t ipOff, uint32_t npos, uint32_t nkw,
+                  size_t helperL) override {
         if (!c) return;
+        size_t doneL = newLabel();
+        bool specialize = native64 && nkw == 0 && (op == OP_CALL || op == OP_CALL_METHOD);
+        if (specialize) {
+            const GlobalLayout& G = globalLayout();
+            const sljit_sw extra = (op == OP_CALL_METHOD) ? 2 : 1;
+            const sljit_sw offBytes = (sljit_sw)(npos + nkw + extra) * 16;
+            size_t genericL = newLabel();
+            // callee 槽地址 = stackBase + sp - need*16
+            op2(SLJIT_ADD, T0, 0, R_STACK, 0, R_SP, 0);
+            op2(SLJIT_SUB, T0, 0, T0, 0, SLJIT_IMM, offBytes);
+            load64(T1, T0, 0);
+            jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, genericL);
+            loadObjPtr(T1, T0, 8);
+            op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM1(T1), G.objIntrinsic);
+            jumpIfImm(SLJIT_EQUAL, T2, 0, 0, genericL);
+            op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+            op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+            op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+            op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM,
+                (sljit_sw)(((int64_t)ipOff << 8) | (int64_t)(op & 0xFF)));
+            callC((const void*)&lax_jit_intrinsic, SLJIT_ARGS4(W, W, W, W, W));
+            jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+            op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+            jump(doneL);
+            bind(genericL);
+        }
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
         op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
@@ -615,6 +699,7 @@ public:
         callC((const void*)&lax_jit_call, SLJIT_ARGS4(W, W, W, W, W));
         jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);   // -1 → 错误出口
         op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+        if (specialize) bind(doneL);
     }
 
     // ---------------------------------------------------------------- 栈帧
