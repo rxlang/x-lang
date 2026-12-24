@@ -4,6 +4,16 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-24（exc / strcat / closure 专项优化与 JIT 异常静态分发）
+
+对比基线 `9c10334` 同机随机交替 31 轮（中位数扣启动净耗时）：
+
+- **`exc` / `strcat` / `closure` 大幅反超 CPython 3.12**：`exc` 净耗时 18.84→**6.88ms**（较基线 **2.74×**，比 CPython 3.12 快 **1.81×**，原 0.65×）；`strcat` 24.31→**17.44ms**（**1.39×**，比 CPython 快 **1.27×**，原 0.85×）；`closure` 9.11→**5.07ms**（**1.80×**，比 CPython 快 **1.88×**，原 0.97×）。连带 `str` 提速约 **1.24×**（`str(x)` 整数快路径）。至此 11 个 Python 兼容基准对 CPython 3.12 取得 **11/11 全胜**（原 8 胜 1 平 2 负），净耗时几何平均快 **2.06×**（原约 1.68×）。`fib`/`call`/`arith` 等其余基准均在噪声内无回退。
+- **JIT 异常表静态分发**：`jitSupports` 放行异常指令，`PUSH_TRY`/`POP_TRY` 编译期消解为按 `excTable` 区间静态解析的候选 handler（内层优先、裸 `except` 截断），值栈深由 `computeStackDepths` 异常边种子精确传播。`OP_RAISE`/`OP_RERAISE` 走 `excHelperJump` 冷块调 `lax_jit_raise_val` 本帧直接回滚栈并跳 handler；try 保护区内助手指令的错误出口指向专属 `curErrL` 冷块（含延迟冷块 lambda 恢复 `curErrL`），调 `lax_jit_catch_err` 命中才清错误槽并就地分发，未命中保持原错误类型/文本跳全局 `errLabel` 退出。`OP_EXC_MATCH` 直连 `lax_jit_exc_match`。本帧捕获成功同步清理 `VM::lastBacktrace`，修复子帧暂存回溯污染后续未捕获异常定位的问题。
+- **闭包内联 deref 与扩展池化帧**：`Frame` 新增 `extDerefs` 直指针，`LOAD_DEREF`/`STORE_DEREF` 在 64 位静态栈深下内联读写 `CellObj::v`（写时所有权直接移交、内联释放旧值）。`FuncObj::jitExt` 标识允许闭包/异常函数走独立 `noinline` `callJitExtended` 复用极简 TLS 帧池（`jitPoolPutExt` 归还清理 `extDerefs`/`curExc`），而 `jitSimple` 极简热路径与原 `jitPoolPut` 保持原样，避免 `fib`/`call` 回退。
+- **`str` 拼接与内建异常构造快路径**：`binaryArithFast` 的 `ADD` 冷块先调 `lax_jit_concat_str` 预留容量一次拼成新串；`callInsn` 内建调用改直连 `lax_jit_call_intr`（`JI_CLASS_STR` 整数用 `std::to_chars` 格式化，字符串直接引用复制）；`ClassObj::builtinExc` 内建异常类在 `lax_jit_call_args` 尾部直连守卫构造。
+- **验证**：`tests/jit_semantics.x` 新增 220 行异常/闭包回归断言；19 个基准在基线与三种模式下输出逐字节一致，11 个与 CPython 3.12 输出逐字节一致；`make test` 全绿（含 38 个文件 JIT 三模式逐字节一致）；独立 ASan+UBSan 构建下 10 个测试/压力脚本三模式共 30 次运行无 sanitizer 报告（仅 `fixes.x --no-jit` 纯解释器深递归触发既有 ASan 栈放大溢出）。详见 `docs/PERF.md` §11。
+
 ### 2026-12-24（fib 递归调用专项继续优化与 JIT 静态栈深快路径）
 
 - **`fib` 与联动收益**：`fib(27)` JIT 净耗时由基线 `09ae816` 的约 23.5ms 降至 **12.8ms**（**1.84×**，原始 wall 25.0→14.1ms），30 次放大版 `fib30` 由 683ms 降至 **353ms**（**1.93×**）；净耗时比同机 CPython 快约 1.5×（`fib30` 快 1.66×）。联动收益：`arith` JIT 快 **2.44×**、`call` 快 **1.80×**、`attr` 1.38×、`method` 1.19×；全 19 个基准输出在基线与各 JIT 模式下逐字节一致，解释器模式整体持平。

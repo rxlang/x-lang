@@ -17,6 +17,7 @@
 //     用「先取值/移动，再统一 commit」等价实现。
 #include "jit.h"
 #include "vm.h"
+#include <charconv>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -1527,6 +1528,62 @@ extern "C" JitWord lax_jit_intrinsic(VM* vm, Frame* frame, JitWord spBytes, JitW
         }
     }
     return jitIntrinsicSlow(vm, frame, spBytes, packed);
+}
+
+
+// OP_CALL 且 nkw==0 的内建 intrinsic 直连入口（机器码已确认被调槽为 TAG_OBJ 且 jitIntrinsic!=0）。
+// 与 lax_jit_intrinsic 的区别：无需 spBytes/R_SP 来回传递，str(int) 直接 to_chars 进栈上缓冲，
+// 免去 strValue -> std::to_string 的 locale 格式化与临时 std::string，也不进入上千行的大分派函数。
+// 返回 0 = 成功（结果已写回被调槽并清空实参槽），-1 = 失败（错误已写入 JIT 状态）。
+extern "C" JitWord lax_jit_call_intr(VM* vm, Frame* frame, const Value* argv, JitWord packed) {
+    const uint64_t p = (uint64_t)packed;
+    const uint16_t npos = (uint16_t)(p & 0xffffu);
+    const size_t funcIdx = (size_t)((p >> 16) & 0xffffu);
+    const uint32_t ipOff = (uint32_t)(p >> 32);
+    const uint8_t id = argv[-1].u.obj->jitIntrinsic;
+
+    if (id == (uint8_t)JI_CLASS_STR && npos <= 1) {
+        try {
+            Value result;
+            if (npos == 0) {
+                result = Value(new StrObj(std::string()));
+            } else if (argv[0].tag == TAG_INT) {
+                char buf[24];
+                auto r = std::to_chars(buf, buf + sizeof(buf), argv[0].u.i);
+                if (r.ec != std::errc()) return -1;
+                result = Value(new StrObj(std::string(buf, (size_t)(r.ptr - buf))));
+            } else if (argv[0].tag == TAG_OBJ && argv[0].u.obj->type == ObjType::Str) {
+                result = Value::acquire(argv[0].u.obj);
+            } else {
+                goto slowPath;   // 非整数/非字符串：交回原 intrinsic 完整语义
+            }
+            auto& st = frame->stack;
+            // 提交结果：清实参槽、释放旧被调槽引用、把 result 所有权搬进被调槽
+            for (size_t i = funcIdx + 1; i < funcIdx + (size_t)npos + 1; i++) {
+                if (st[i].tag == TAG_OBJ) { st[i].u.obj->decref(); st[i].tag = TAG_NONE; }
+            }
+            Value& dst = st[funcIdx];
+            if (dst.tag == TAG_OBJ) dst.u.obj->decref();
+            dst.tag = result.tag;
+            dst.u = result.u;
+            result.tag = TAG_NONE;
+            result.u.i = 0;
+            return 0;
+        } catch (RaisedException& e) {
+            jitReportRaised(e.exc, e.text);
+            return -1;
+        } catch (const std::exception& e) {
+            jitReportError(e.what());
+            return -1;
+        }
+    }
+
+slowPath: {
+        const JitWord spBytes = (JitWord)((funcIdx + (size_t)npos + 1) * 16);
+        JitWord r = lax_jit_intrinsic(vm, frame, spBytes,
+                                      ((JitWord)(uint64_t)ipOff << 8) | (JitWord)OP_CALL);
+        return r < 0 ? -1 : 0;
+    }
 }
 
 } // namespace lax

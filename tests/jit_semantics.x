@@ -237,4 +237,227 @@ assert r_ic1 == 30 * 10 + (0 + 1 + 2) * 10
 assert r_ic2 > 0 and len(xs_ic) == 30
 assert r_ic3 == r_ic1
 
+# ---- JIT 异常本帧静态分发 + 闭包内联 deref 回归 ----
+def jit_exc_multi(n):
+    s = 0
+    i = 0
+    while i < n:
+        try:
+            try:
+                if i % 3 == 0:
+                    raise ValueError("v")
+                else:
+                    raise TypeError("t")
+            except KeyError:
+                s = s + 1000000
+            except TypeError as e:
+                s = s + 10
+            except ValueError as e:
+                s = s + 1
+        except Exception:
+            s = s + 999
+        i = i + 1
+    return s
+assert jit_exc_multi(3000) == 21000
+
+def jit_exc_fin_else(n):
+    s = 0
+    i = 0
+    while i < n:
+        try:
+            try:
+                if i % 2 == 0:
+                    raise ValueError("in")
+                else:
+                    s = s + 1
+            except KeyError:
+                s = s + 1000
+            else:
+                s = s + 100
+            finally:
+                s = s + 10000
+        except ValueError:
+            s = s + 100000
+        finally:
+            s = s + 1000000
+        i = i + 1
+    return s
+assert jit_exc_fin_else(2000) == 2120101000
+
+# 子调用抛错（默认阈值下子函数也会被 JIT 编译并在本帧内重抛）+ 本帧直接助手抛错
+def jit_exc_helper_throw(m):
+    if m == 0: return 10 // 0
+    if m == 1: return [1, 2][9]
+    if m == 2: return 1 + "x"
+    if m == 3: return int("notanum")
+    if m == 4: return undefined_xyz_123
+    if m == 5: return (123)(456)
+    if m == 6: raise RuntimeError("custom")
+    if m == 7: raise KeyError("k")
+    return -1
+
+def jit_exc_catch_all(n):
+    s = 0
+    i = 0
+    while i < n:
+        try:
+            r = jit_exc_helper_throw(i % 9)
+            s = s + r
+        except ValueError as e:
+            s = s + 1
+        except (TypeError, ZeroDivisionError) as e:
+            s = s + 2
+        except NameError as e:
+            s = s + 3
+        except RuntimeError as e:
+            s = s + 4
+        except Exception as e:
+            s = s + 5
+        i = i + 1
+    return s
+assert jit_exc_catch_all(9000) == 23000
+
+class JitExcBadBool:
+    def __bool__(self):
+        raise ValueError("badbool")
+
+def jit_exc_attr_err(n):
+    s = 0
+    b = JitExcBadBool()
+    i = 0
+    while i < n:
+        try:
+            if i % 4 == 0:
+                s = s + b.nosuchattr
+            elif i % 4 == 1:
+                s = s + b.badmethod(1)
+            elif i % 4 == 2:
+                if not b:
+                    s = s + 1
+            else:
+                s = s + (1 < "abc")
+        except AttributeError:
+            s = s + 100
+        except ValueError:
+            s = s + 100
+        except (TypeError, RuntimeError):
+            s = s + 200
+        i = i + 1
+    return s
+assert jit_exc_attr_err(4000) == 500000
+
+# 异常被本帧捕获后不得残留子帧回溯污染后续真正的未捕获错误（此处验证后续逻辑与计数不受干扰）
+def jit_exc_bare_raise(n):
+    s = 0
+    i = 0
+    while i < n:
+        try:
+            try:
+                raise ValueError
+            except ValueError as e:
+                raise
+        except ValueError as e:
+            s = s + 1
+        try:
+            raise "not an exception"
+        except TypeError as e:
+            s = s + 10
+        i = i + 1
+    return s
+assert jit_exc_bare_raise(3000) == 33000
+
+def jit_exc_shadow(ValueError, n):
+    s = 0
+    i = 0
+    while i < n:
+        try:
+            raise ValueError("custom")
+        except ValueError as e:
+            s = s + 1
+        i = i + 1
+    return s
+class JitExcMyV(ValueError):
+    pass
+assert jit_exc_shadow(JitExcMyV, 1000) == 1000
+
+def jit_exc_loop_brk_cont(x):
+    for i in range(3):
+        try:
+            if x == 0 and i == 2:
+                break
+            if x == 1 and i == 0:
+                continue
+            if i == 1:
+                raise ValueError("loop")
+            x = x + 1
+        except ValueError as e:
+            x = x + 10
+        finally:
+            x = x + 100
+    return x
+assert jit_exc_loop_brk_cont(0) == 312
+assert jit_exc_loop_brk_cont(1) == 312
+assert jit_exc_loop_brk_cont(5) == 317
+
+# 闭包自由变量内联读写（LOAD_DEREF / STORE_DEREF）：共享 cell、非数值 cell 对象、默认参数与关键字调用
+def jit_clo_make_pair():
+    x = 0
+    def inc(d=1):
+        nonlocal x
+        x = x + d
+        return x
+    def dec(d=1):
+        nonlocal x
+        x = x - d
+        return x
+    return inc, dec
+jit_ca, jit_cb = jit_clo_make_pair()
+for jit_i in range(100):
+    jit_ca()
+    jit_cb()
+assert jit_ca() == 1 and jit_cb() == 0
+assert jit_ca(5) == 5 and jit_cb(2) == 3 and jit_ca(d=7) == 10 and jit_cb(d=3) == 7
+
+def jit_clo_make_acc():
+    box = [0]
+    s = ""
+    def push(v):
+        nonlocal s
+        box.append(v)
+        s = s + str(v) + ","
+        return len(box)
+    def get():
+        return box, s
+    return push, get
+jit_cp, jit_cg = jit_clo_make_acc()
+jit_j = 0
+while jit_j < 5000:
+    jit_cp(jit_j)
+    jit_j = jit_j + 1
+jit_r1, jit_r2 = jit_cg()
+assert len(jit_r1) == 5001 and jit_r1[0] == 0 and jit_r1[4999] == 4998
+assert len(jit_r2) == 23890 and jit_r2[:20] == "0,1,2,3,4,5,6,7,8,9,"
+
+# 闭包内同时含自由变量读写与异常表（jitExt 路径）
+def jit_clo_counter_catcher():
+    c = 0
+    def f(k):
+        nonlocal c
+        try:
+            c = c + 1
+            if k == 0:
+                1 // 0
+            return c + k
+        except ZeroDivisionError:
+            c = c + 100
+            return -c
+    return f
+jit_cf = jit_clo_counter_catcher()
+jit_s = 0
+jit_k = 0
+while jit_k < 6000:
+    jit_s = jit_s + jit_cf(jit_k % 3)
+    jit_k = jit_k + 1
+assert jit_s == 206111000
+
 print("JIT SEMANTICS PASSED")

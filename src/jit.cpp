@@ -901,9 +901,11 @@ extern "C" JitWord lax_jit_for_iter(VM* vm, Frame* f, JitWord sp) {
 // 操作定长栈槽与 CellObj，省掉 lax_jit_op 的 switch 与 SpScope。
 extern "C" JitWord lax_jit_load_deref(VM*, Frame* f, JitWord sp, JitWord idx) {
     const size_t n = (size_t)(sp / 16);
+    const size_t dsz = f->extDerefs ? (size_t)f->fn->n_free : f->derefs.size();
+    Value* darr = f->extDerefs ? f->extDerefs : (f->derefs.empty() ? nullptr : f->derefs.data());
     if (sp < 0 || n >= f->stack.size()) { g_jitError = "内部错误：值栈溢出"; return -1; }
-    if ((size_t)idx >= f->derefs.size()) { g_jitError = "内部错误：自由变量越界"; return -1; }
-    const Value& c = f->derefs[(size_t)idx];
+    if ((size_t)idx >= dsz || !darr) { g_jitError = "内部错误：自由变量越界"; return -1; }
+    const Value& c = darr[(size_t)idx];
     const Value& val = (c.tag == TAG_OBJ && c.u.obj->type == ObjType::Cell)
                            ? static_cast<CellObj*>(c.u.obj)->v : c;
     f->stack[n] = val;
@@ -911,10 +913,12 @@ extern "C" JitWord lax_jit_load_deref(VM*, Frame* f, JitWord sp, JitWord idx) {
 }
 extern "C" JitWord lax_jit_store_deref(VM*, Frame* f, JitWord sp, JitWord idx) {
     const size_t n = (size_t)(sp / 16);
+    const size_t dsz = f->extDerefs ? (size_t)f->fn->n_free : f->derefs.size();
+    Value* darr = f->extDerefs ? f->extDerefs : (f->derefs.empty() ? nullptr : f->derefs.data());
     if (sp < 0 || n == 0 || n > f->stack.size()) { g_jitError = "内部错误：栈下溢"; return -1; }
-    if ((size_t)idx >= f->derefs.size()) { g_jitError = "内部错误：自由变量越界"; return -1; }
+    if ((size_t)idx >= dsz || !darr) { g_jitError = "内部错误：自由变量越界"; return -1; }
     Value v = std::move(f->stack[n - 1]);
-    Value& c = f->derefs[(size_t)idx];
+    Value& c = darr[(size_t)idx];
     if (c.tag == TAG_OBJ && c.u.obj->type == ObjType::Cell)
         static_cast<CellObj*>(c.u.obj)->v = std::move(v);
     else
@@ -959,6 +963,158 @@ bool jitHasRaised() { return !g_jitRaised.isNone(); }
 void jitTakeRaised(Value* out) {
     *out = std::move(g_jitRaised);
     g_jitRaised = Value();
+}
+
+namespace {
+// 把已命中的 handler c 提交到 JIT 帧：值栈回滚到 base、设置 curExc 并把 exc 放在 stack[base]。
+static void jitCommitHandler(Frame* f, const JitExcCand& c, const Value& exc, int curD) noexcept {
+    const size_t cap = f->stack.size();
+    const size_t base = c.base;
+    const size_t end = (size_t)(curD > 0 ? curD : 0) < cap ? (size_t)(curD > 0 ? curD : 0) : cap;
+    for (size_t j = base; j < end; j++) f->stack[j] = Value();
+    f->curExc = exc;
+    f->stack[base] = exc;
+    f->insnIp = c.targetIp;
+    f->ip = c.targetIp;
+}
+
+// 按 desc 候选顺序（内层→外层）找第一个类型匹配的 handler；找到返回下标（并把 exc 写入 handler 槽）。
+static JitWord jitFindHandler(Frame* f, const JitExcDesc* d, const Value& exc, int curD) noexcept {
+    if (curD < 0) return -1;
+    const IRProgram* p = VM::prog;
+    for (uint32_t k = 0; k < d->count; k++) {
+        const JitExcCand& c = d->cands[k];
+        if (c.typeIdx != UINT32_MAX) {
+            if (!p || c.typeIdx >= p->names.size() ||
+                !excTypeMatch(exc, p->names[c.typeIdx]))
+                continue;
+        }
+        if ((size_t)c.base >= f->stack.size()) return -1;
+        jitCommitHandler(f, c, exc, curD);
+        return (JitWord)k;
+    }
+    return -1;
+}
+}   // namespace
+
+extern "C" JitWord lax_jit_catch_err(VM* vm, Frame* f, JitWord descPtr, JitWord curD) {
+    (void)vm;
+    const JitExcDesc* d = (const JitExcDesc*)(uintptr_t)descPtr;
+    if (!d || curD < 0) return -1;
+    if (!g_jitRaised.isNone()) {
+        const Value exc = g_jitRaised;   // 借用拷贝，未命中时原槽保留不动
+        JitWord k = jitFindHandler(f, d, exc, (int)curD);
+        if (k < 0) return -1;
+        g_jitRaised = Value();
+        g_jitError.clear();
+        VM::lastBacktrace.clear();   // 本帧已就地接住：与解释器 dispatchException 成功分支一致
+        return k;
+    }
+    // 普通 RuntimeError 文本（g_jitError）：先转 ExceptionObj 尝试匹配；未命中保持原文本原样外抛
+    const std::string saved = g_jitError;
+    try {
+        const Value exc = runtimeErrorToException(RuntimeError(saved));
+        JitWord k = jitFindHandler(f, d, exc, (int)curD);
+        if (k < 0) return -1;
+        g_jitError.clear();
+        VM::lastBacktrace.clear();
+        return k;
+    } catch (...) {
+        g_jitError = saved;
+        return -1;
+    }
+}
+
+extern "C" JitWord lax_jit_raise_val(VM* vm, Frame* f, JitWord descPtr, JitWord curD) {
+    (void)vm;
+    const JitExcDesc* d = (const JitExcDesc*)(uintptr_t)descPtr;
+    if (!d || curD < 0 || f->stack.size() < (size_t)curD) return -1;
+    f->ip = d->ipOff + 1;
+    f->insnIp = d->ipOff;
+    std::string plainFallback;   // 非空：若本帧无 handler 接住，应按 RuntimeError 原文本外抛
+    Value exc;
+    try {
+        if (d->mode == 0) {
+            if (curD < 1) throw RuntimeError("内部错误：值栈下溢(raise)");
+            exc = std::move(f->stack[(size_t)curD - 1]);   // 先移出栈顶槽（槽 tag 已置 NONE）
+            if (!exc.isObj() || exc.u.obj->type != ObjType::ExceptionObj)
+                exc = normalizeExceptionValue(exc);
+        } else {
+            exc = f->curExc;
+            if (exc.isNone()) {
+                plainFallback = "RuntimeError: 没有活动的异常可重新抛出";
+                exc = runtimeErrorToException(RuntimeError(plainFallback));
+            }
+        }
+    } catch (RaisedException& re) {
+        exc = re.exc;
+    } catch (RuntimeError& e) {
+        plainFallback = e.what();
+        exc = runtimeErrorToException(e);
+    }
+    JitWord k = jitFindHandler(f, d, exc, (int)curD);
+    if (k >= 0) { VM::lastBacktrace.clear(); return k; }
+    if (!plainFallback.empty()) {
+        g_jitRaised = Value();
+        g_jitError = plainFallback;
+        return -1;
+    }
+    jitStoreRaisedError(exc, exceptionToString(exc));
+    return -1;
+}
+
+extern "C" JitWord lax_jit_exc_match(VM* vm, Frame* f, JitWord sp, JitWord unused) {
+    (void)unused;
+    const int64_t sn = sp / 16;
+    if (sp < 0 || sn < 2 || (size_t)sn > f->stack.size()) {
+        g_jitError = "内部错误：栈下溢(EXC_MATCH)";
+        return -1;
+    }
+    const size_t n = (size_t)sn;
+    const Value& cv = f->stack[n - 1];
+    const Value& ev = f->stack[n - 2];
+    try {
+        bool m;
+        if (cv.isObj() && cv.u.obj->type == ObjType::Class &&
+            cv.as<ClassObj>()->isException &&
+            ev.isObj() && ev.u.obj->type == ObjType::ExceptionObj) {
+            m = excTypeMatch(ev, cv.as<ClassObj>()->name);
+        } else {
+            m = isInstanceValue(*vm, ev, cv);
+        }
+        f->stack[n - 2] = Value(m);
+        f->stack[n - 1] = Value();
+        return (JitWord)((n - 1) * 16);
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
+    } catch (XError& e) {
+        g_jitError = e.what();
+        return -1;
+    }
+}
+
+extern "C" int lax_jit_concat_str(Value* a, Value* b) {
+    if (a->tag != TAG_OBJ || b->tag != TAG_OBJ ||
+        a->u.obj->type != ObjType::Str || b->u.obj->type != ObjType::Str)
+        return 2;
+    try {
+        const std::string& sa = static_cast<StrObj*>(a->u.obj)->s;
+        const std::string& sb = static_cast<StrObj*>(b->u.obj)->s;
+        auto* ns = new StrObj(std::string());
+        ns->s.reserve(sa.size() + sb.size());
+        ns->s.append(sa.data(), sa.size());
+        ns->s.append(sb.data(), sb.size());
+        *a = Value(ns);
+        *b = Value();
+        return 0;
+    } catch (XError& e) {
+        g_jitError = e.what();
+        return 1;
+    } catch (const std::exception& e) {
+        g_jitError = e.what();
+        return 1;
+    }
 }
 
 
@@ -1021,6 +1177,10 @@ bool jitSupports(const IRFunc& fn) {
             case OP_MAKE_FUNCTION:
             case OP_JUMP_IF_FALSE_OR_POP: case OP_JUMP_IF_TRUE_OR_POP:
             case OP_DUP2: case OP_DELETE_INDEX: case OP_DELETE_ATTR:
+            // 异常处理：PUSH_TRY/POP_TRY 在编译期按 excTable 区间静态解析，机器码零指令；
+            // RAISE/RERAISE/EXC_MATCH 与 try 内助手错误均由本帧静态候选表分发。
+            case OP_PUSH_TRY: case OP_POP_TRY:
+            case OP_RAISE: case OP_RERAISE: case OP_EXC_MATCH:
                 break;
             // 函数调用。CALL_EXPAND 会按可迭代对象展开参数，实际个数运行期
             // 才确定，栈上界无法静态计算 → 不进入 JIT（留给解释器）。
@@ -1100,7 +1260,9 @@ static int insnStackEffect(const DecodedInsn& d, const uint8_t* code, size_t ip)
         case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
         case OP_COMPARE_IN: case OP_COMPARE_NOT_IN:
             return -1;
-        case OP_EXC_MATCH: return -1;           // exc, cls → bool（仅解释器路径）
+        case OP_EXC_MATCH: return -1;           // exc, cls → bool
+        case OP_RAISE: return -1;               // 终结指令（无 fall-through，后继走 handler 边）
+        case OP_RERAISE: case OP_PUSH_TRY: case OP_POP_TRY: return 0;
         case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
             return 0;
         case OP_LOAD_ATTR: return 0;
@@ -1140,48 +1302,68 @@ static int computeMaxStack(const IRFunc& fn) {
     depth[0] = 0;
     std::vector<size_t> work{0};
     int maxDepth = 0;
-    while (!work.empty()) {
-        size_t ip = work.back();
-        work.pop_back();
-        int cur = depth[ip];              // 该入口处的栈深
-        while (ip < code.size()) {
-            DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
-            if (d.op == OP__COUNT) break;
-            int after = cur + insnStackEffect(d, code.data(), ip);
-            if (after < 0) after = 0;
-            if (after > maxDepth) maxDepth = after;
-            size_t fall = ip + d.length;
-            bool isCond = (d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
-                           d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
-                           d.op == OP_FOR_ITER);
-            if (isCond) {
-                size_t tgt = fall + (size_t)d.i32a;
-                int tgtDepth = after;
-                if (d.op == OP_FOR_ITER) tgtDepth = cur - 1;   // 退出边：迭代器已弹出
-                if (d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP)
-                    tgtDepth = cur;                            // 分支边：保留栈顶值
-                if (tgtDepth < 0) tgtDepth = 0;
-                if (tgt < depth.size() && (depth[tgt] == UNSEEN || tgtDepth > depth[tgt])) {
-                    depth[tgt] = tgtDepth;
-                    work.push_back(tgt);
+    auto drain = [&]() {
+        while (!work.empty()) {
+            size_t ip = work.back();
+            work.pop_back();
+            int cur = depth[ip];              // 该入口处的栈深
+            while (ip < code.size()) {
+                DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
+                if (d.op == OP__COUNT) break;
+                int after = cur + insnStackEffect(d, code.data(), ip);
+                if (after < 0) after = 0;
+                if (after > maxDepth) maxDepth = after;
+                size_t fall = ip + d.length;
+                bool isCond = (d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
+                               d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
+                               d.op == OP_FOR_ITER);
+                if (isCond) {
+                    size_t tgt = fall + (size_t)d.i32a;
+                    int tgtDepth = after;
+                    if (d.op == OP_FOR_ITER) tgtDepth = cur - 1;   // 退出边：迭代器已弹出
+                    if (d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP)
+                        tgtDepth = cur;                            // 分支边：保留栈顶值
+                    if (tgtDepth < 0) tgtDepth = 0;
+                    if (tgt < depth.size() && (depth[tgt] == UNSEEN || tgtDepth > depth[tgt])) {
+                        depth[tgt] = tgtDepth;
+                        work.push_back(tgt);
+                    }
+                } else if (d.op == OP_RETURN || d.op == OP_RAISE || d.op == OP_RERAISE) {
+                    break;                                          // 终结指令：无 fall-through 后继
+                } else if (d.op == OP_JUMP) {
+                    size_t tgt = fall + (size_t)d.i32a;
+                    if (tgt < depth.size() && (depth[tgt] == UNSEEN || after > depth[tgt])) {
+                        depth[tgt] = after;
+                        work.push_back(tgt);
+                    }
+                    break;
                 }
-            } else if (d.op == OP_RETURN) {
-                break;                                          // 无后继
-            } else if (d.op == OP_JUMP) {
-                size_t tgt = fall + (size_t)d.i32a;
-                if (tgt < depth.size() && (depth[tgt] == UNSEEN || after > depth[tgt])) {
-                    depth[tgt] = after;
-                    work.push_back(tgt);
-                }
-                break;
+                // 顺序执行：继续沿 fall 走
+                ip = fall;
+                cur = after;
+                if (ip < depth.size() && depth[ip] != UNSEEN && cur <= depth[ip]) break;
+                if (ip < depth.size()) depth[ip] = cur;
             }
-            // 顺序执行：继续沿 fall 走
-            ip = fall;
-            cur = after;
-            if (ip < depth.size() && depth[ip] != UNSEEN && cur <= depth[ip]) break;
-            if (ip < depth.size()) depth[ip] = cur;
         }
+    };
+    drain();
+    // 异常边：handler 入口栈深 = 对应 PUSH_TRY（e.start）处的栈深 + 1（dispatch 压入 exc）。
+    for (int pass = 0; pass < 4 && !fn.excTable.empty(); pass++) {
+        bool changed = false;
+        for (const auto& e : fn.excTable) {
+            if (e.start >= depth.size() || depth[e.start] == UNSEEN) continue;
+            const int hd = depth[e.start] + 1;
+            if (e.target < depth.size() &&
+                (depth[e.target] == UNSEEN || hd > depth[e.target])) {
+                depth[e.target] = hd;
+                work.push_back(e.target);
+                changed = true;
+            }
+        }
+        if (!changed) break;
+        drain();
     }
+    drain();
     return maxDepth + 8;   // 余量
 }
 
@@ -1195,45 +1377,60 @@ static std::vector<int> computeStackDepths(const IRFunc& fn) {
     std::vector<int> depth(code.size() + 1, -1);
     depth[0] = 0;
     std::vector<size_t> work{0};
-    while (!work.empty()) {
-        size_t ip = work.back();
-        work.pop_back();
-        int cur = depth[ip];
-        while (ip < code.size()) {
-            DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
-            if (d.op == OP__COUNT) break;
-            int after = cur + insnStackEffect(d, code.data(), ip);
-            if (after < 0) after = 0;
-            size_t fall = ip + d.length;
-            bool isCond = (d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
-                           d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
-                           d.op == OP_FOR_ITER);
-            auto visit = [&](size_t tgt, int tdepth) {
-                if (tdepth < 0 || tdepth > 4096) return;
-                if (tgt < depth.size() && depth[tgt] == -1) {
-                    depth[tgt] = tdepth;
-                    work.push_back(tgt);
+    auto drain = [&]() {
+        while (!work.empty()) {
+            size_t ip = work.back();
+            work.pop_back();
+            int cur = depth[ip];
+            while (ip < code.size()) {
+                DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
+                if (d.op == OP__COUNT) break;
+                int after = cur + insnStackEffect(d, code.data(), ip);
+                if (after < 0) after = 0;
+                size_t fall = ip + d.length;
+                bool isCond = (d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
+                               d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
+                               d.op == OP_FOR_ITER);
+                auto visit = [&](size_t tgt, int tdepth) {
+                    if (tdepth < 0 || tdepth > 4096) return;
+                    if (tgt < depth.size() && depth[tgt] == -1) {
+                        depth[tgt] = tdepth;
+                        work.push_back(tgt);
+                    }
+                };
+                if (isCond) {
+                    int tgtDepth = after;
+                    if (d.op == OP_FOR_ITER) tgtDepth = cur - 1;
+                    if (d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP) tgtDepth = cur;
+                    visit(fall + (size_t)d.i32a, tgtDepth);
+                    visit(fall, after);
+                } else if (d.op == OP_RETURN) {
+                    visit(fall, 0);
+                    break;
+                } else if (d.op == OP_RAISE || d.op == OP_RERAISE) {
+                    break;              // 无 fall-through（handler 目标由下方异常边播种）
+                } else if (d.op == OP_JUMP) {
+                    visit(fall + (size_t)d.i32a, after);
+                    break;
                 }
-            };
-            if (isCond) {
-                int tgtDepth = after;
-                if (d.op == OP_FOR_ITER) tgtDepth = cur - 1;
-                if (d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP) tgtDepth = cur;
-                visit(fall + (size_t)d.i32a, tgtDepth);
-                visit(fall, after);
-            } else if (d.op == OP_RETURN) {
-                visit(fall, 0);
-                break;
-            } else if (d.op == OP_JUMP) {
-                visit(fall + (size_t)d.i32a, after);
-                break;
+                ip = fall;
+                cur = after;
+                if (ip < depth.size() && depth[ip] != -1) break;
+                if (ip < depth.size()) depth[ip] = cur;
             }
-            ip = fall;
-            cur = after;
-            if (ip < depth.size() && depth[ip] != -1) break;
-            if (ip < depth.size()) depth[ip] = cur;
+        }
+    };
+    drain();
+    // 异常边：handler 入口栈深 = e.start 处栈深 + 1（与其余可达路径汇合；合法栈式代码各边一致）。
+    for (const auto& e : fn.excTable) {
+        if (e.start >= depth.size() || depth[e.start] < 0) continue;
+        const int hd = depth[e.start] + 1;
+        if (e.target < depth.size() && depth[e.target] == -1) {
+            depth[e.target] = hd;
+            work.push_back(e.target);
         }
     }
+    drain();
     return depth;
 }
 
@@ -1244,7 +1441,8 @@ namespace {
 // 返回的指针由调用方（JitEngine）登记并最终释放。
 JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* stackNeed,
                 JitAttrIC** icOut, JitGlobalIC** gicOut,
-                JitMethodIC** micOut, size_t* micCountOut) {
+                JitMethodIC** micOut, size_t* micCountOut,
+                std::vector<void*>* excDescOut = nullptr) {
     if (!jitSupports(fn)) return nullptr;
     // 属性 inline cache：一条属性指令一份，必须**先**全部分配好 —— 它们的地
     // 址会被编进机器码（作为立即数常量），之后不能再移动或重新分配。
@@ -1284,6 +1482,47 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
 
     int maxStack = computeMaxStack(fn);
     std::vector<int> depthAt = computeStackDepths(fn);
+
+    // 本帧静态异常候选描述块（变长 JitExcDesc，所有权在成功生成代码后移交 JitEngine）
+    std::vector<std::unique_ptr<uint8_t[]>> descOwners;
+    auto makeDesc = [&](uint32_t ipOff, const std::vector<JitExcCand>& cands,
+                        uint32_t mode) -> JitExcDesc* {
+        const size_t n = cands.size();
+        const size_t bytes = sizeof(JitExcDesc) + (n ? (n - 1) * sizeof(JitExcCand) : 0);
+        auto buf = std::make_unique<uint8_t[]>(bytes);
+        auto* d = reinterpret_cast<JitExcDesc*>(buf.get());
+        d->ipOff = ipOff;
+        d->count = (uint32_t)n;
+        d->mode = mode;
+        d->pad = 0;
+        for (size_t i = 0; i < n; i++) d->cands[i] = cands[i];
+        descOwners.push_back(std::move(buf));
+        return d;
+    };
+    // 某 ip 处的活动 handler（excTable 区间覆盖该 ip 且 handler 不在同一 ip），
+    // 按 PUSH_TRY 顺序逆序（内层→外层）排列；首个裸 handler 之后的候选不可达直接裁剪。
+    auto activeCandsAt = [&](uint32_t ipOff) -> std::vector<JitExcCand> {
+        std::vector<size_t> idxs;
+        for (size_t i = 0; i < fn.excTable.size(); i++) {
+            const auto& e = fn.excTable[i];
+            if (e.start <= ipOff && ipOff < e.end && e.target != ipOff)
+                idxs.push_back(i);
+        }
+        std::sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+            if (fn.excTable[a].start != fn.excTable[b].start)
+                return fn.excTable[a].start > fn.excTable[b].start;
+            return a > b;   // 同 start 时后发射的 PUSH_TRY（更高 excTable 下标）更内层
+        });
+        std::vector<JitExcCand> out;
+        for (size_t idx : idxs) {
+            const auto& e = fn.excTable[idx];
+            const int base = (e.start < depthAt.size()) ? depthAt[e.start] : -1;
+            if (base < 0) continue;
+            out.push_back({e.target, e.typeIdx, (uint32_t)base});
+            if (e.typeIdx == UINT32_MAX) break;   // 裸 handler 必接住，外层不再可达
+        }
+        return out;
+    };
     if (getenv("LAX_JIT_DUMP"))
         fprintf(stderr, "[jit] %s code=%zu maxStack=%d\n", fn.name.c_str(), fn.code.size(), maxStack);
     Assembler* a = createAssembler();
@@ -1306,7 +1545,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 targets.push_back(ip + d.length + d.i32a);
             ip += d.length;
         }
-        for (size_t t : targets) ipLabel[t] = a->newLabel();
+        for (const auto& e : fn.excTable) targets.push_back(e.target);
+        for (size_t t : targets) {
+            if (t < code.size()) ipLabel[t] = a->newLabel();
+        }
         ipLabel[code.size()] = a->newLabel();   // 末尾
     }
 
@@ -1317,6 +1559,32 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
         auto it = ipLabel.find(ip);
         if (it != ipLabel.end()) a->bind(it->second);
         a->setStackDepth(depthAt[ip]);
+
+        // 本指令的错误出口：若被某个异常 handler 保护，跳到本指令专属的本帧捕获冷块，
+        // 由冷块调用 lax_jit_catch_err 尝试就地分发；未命中再由冷块跳全局 a->errLabel 退出。
+        size_t ipErrL = a->errLabel;
+        if (depthAt[ip] >= 0 && !fn.excTable.empty()) {
+            std::vector<JitExcCand> cands = activeCandsAt((uint32_t)ip);
+            if (!cands.empty()) {
+                JitExcDesc* desc = makeDesc((uint32_t)ip, cands, 2);
+                std::vector<size_t> tlabels;
+                tlabels.reserve(cands.size());
+                for (const auto& c : cands) {
+                    auto ti = ipLabel.find(c.targetIp);
+                    if (ti == ipLabel.end()) { ok = false; break; }
+                    tlabels.push_back(ti->second);
+                }
+                if (!ok) break;
+                const size_t catchL = a->newLabel();
+                ipErrL = catchL;
+                a->deferCold([a, catchL, desc, curD = depthAt[ip], tlabels, ip]() {
+                    a->bind(catchL);
+                    a->excHelperJump((void*)&lax_jit_catch_err, (void*)desc, curD,
+                                     tlabels, a->errLabel, (uint32_t)ip);
+                });
+            }
+        }
+        a->setErrTarget(ipErrL);
 
         DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
         if (d.op == OP__COUNT) { ok = false; break; }
@@ -1329,7 +1597,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 if (c.type == KC_STR) {
                     a->setIp((uint32_t)(ip + 1));
                     a->auxCall((void*)&lax_jit_push_str_const, d.u32a,
-                               (uint32_t)(ip + 1), a->errLabel);
+                               (uint32_t)(ip + 1), ipErrL);
                 }
                 else if (c.type == KC_INT) a->pushConstInt(c.i);
                 else if (c.type == KC_FLOAT) a->pushConstFloat(c.d);
@@ -1351,10 +1619,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     a->bind(missL);
                     a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_load_global_ic, (uint64_t)(uintptr_t)gic,
-                               (uint32_t)(ip + 1), a->errLabel);
+                               (uint32_t)(ip + 1), ipErrL);
                 } else {
                     a->setIp((uint32_t)(ip + 1));
-                    a->loadGlobal(d.u32a, a->errLabel);
+                    a->loadGlobal(d.u32a, ipErrL);
                 }
                 a->bind(doneL);
                 a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] + 1);
@@ -1362,7 +1630,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             }
             case OP_STORE_GLOBAL: {
                 a->setIp((uint32_t)(ip + 1));
-                a->storeGlobal(d.u32a, a->errLabel);
+                a->storeGlobal(d.u32a, ipErrL);
                 a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] - 1);
                 break;
             }
@@ -1493,10 +1761,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     a->loadAttrIC(d.u32a, ic, missL, doneL);
                     a->bind(missL); a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_load_attr_ic, (uint64_t)(uintptr_t)ic,
-                               (uint32_t)(ip + 1), a->errLabel);
+                               (uint32_t)(ip + 1), ipErrL);
                     a->bind(doneL); a->setStackDepth(depthAt[ip]);
                 } else {
-                    a->auxCall((void*)&lax_jit_load_attr, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                    a->auxCall((void*)&lax_jit_load_attr, d.u32a, (uint32_t)(ip + 1), ipErrL);
                 }
                 break;
             }
@@ -1508,10 +1776,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     a->storeAttrIC(d.u32a, ic, missL, doneL);
                     a->bind(missL); a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_store_attr_ic, (uint64_t)(uintptr_t)ic,
-                               (uint32_t)(ip + 1), a->errLabel);
+                               (uint32_t)(ip + 1), ipErrL);
                     a->bind(doneL); a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] - 2);
                 } else {
-                    a->auxCall((void*)&lax_jit_store_attr, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                    a->auxCall((void*)&lax_jit_store_attr, d.u32a, (uint32_t)(ip + 1), ipErrL);
                 }
                 break;
             }
@@ -1523,7 +1791,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     a->loadMethodIC(d.u32a, mic, missL, doneL);
                     a->bind(missL); a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_load_method_ic, (uint64_t)(uintptr_t)mic,
-                               (uint32_t)(ip + 1), a->errLabel);
+                               (uint32_t)(ip + 1), ipErrL);
                     a->bind(doneL); a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] + 1);
                 } else {
                     // 未分配 IC（理论上不会出现：计数阶段必然已分配）时退回通用入口
@@ -1533,39 +1801,45 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 break;
             }
             case OP_DELETE_ATTR:
-                a->auxOp(d.op, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                a->auxOp(d.op, d.u32a, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_LOAD_INDEX:
-                a->auxCall((void*)&lax_jit_load_index, 0, (uint32_t)(ip + 1), a->errLabel);
+                a->auxCall((void*)&lax_jit_load_index, 0, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_STORE_INDEX:
-                a->auxCall((void*)&lax_jit_store_index, 0, (uint32_t)(ip + 1), a->errLabel);
+                a->auxCall((void*)&lax_jit_store_index, 0, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_GET_ITER:
-                a->auxCall((void*)&lax_jit_get_iter, 0, (uint32_t)(ip + 1), a->errLabel);
+                a->auxCall((void*)&lax_jit_get_iter, 0, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_DUP2: case OP_DELETE_INDEX:
-                a->auxOp(d.op, 0, (uint32_t)(ip + 1), a->errLabel);
+                a->auxOp(d.op, 0, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_LOAD_CELL:
-                a->auxCall((void*)&lax_jit_load_cell, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                a->auxCall((void*)&lax_jit_load_cell, d.u16a, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_STORE_CELL:
-                a->auxCall((void*)&lax_jit_store_cell, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                a->auxCall((void*)&lax_jit_store_cell, d.u16a, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_LOAD_DEREF:
-                a->auxCall((void*)&lax_jit_load_deref, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                if (d.u16a < fn.n_free &&
+                    a->loadDerefFast(d.u16a, (uint32_t)(ip + 1), ipErrL))
+                    break;
+                a->auxCall((void*)&lax_jit_load_deref, d.u16a, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_STORE_DEREF:
-                a->auxCall((void*)&lax_jit_store_deref, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                if (d.u16a < fn.n_free &&
+                    a->storeDerefFast(d.u16a, (uint32_t)(ip + 1), ipErrL))
+                    break;
+                a->auxCall((void*)&lax_jit_store_deref, d.u16a, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_BUILD_LIST: case OP_BUILD_TUPLE:
             case OP_BUILD_SET: case OP_BUILD_DICT:
             case OP_UNPACK_SEQUENCE:
-                a->auxOp(d.op, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                a->auxOp(d.op, d.u16a, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_MAKE_FUNCTION:   // 变长操作数：把指令偏移交给助手
-                a->auxOp(d.op, (uint64_t)ip, (uint32_t)(ip + 1), a->errLabel);
+                a->auxOp(d.op, (uint64_t)ip, (uint32_t)(ip + 1), ipErrL);
                 break;
             case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
             case OP_COMPARE_IN: case OP_COMPARE_NOT_IN: {
@@ -1577,7 +1851,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_FOR_ITER: {
                 auto lit = ipLabel.find(ip + d.length + d.i32a);
                 if (lit == ipLabel.end()) { ok = false; break; }
-                a->forIter((uint32_t)(ip + 1), lit->second, a->errLabel);
+                a->forIter((uint32_t)(ip + 1), lit->second, ipErrL);
                 break;
             }
             case OP_JUMP_IF_FALSE_OR_POP: case OP_JUMP_IF_TRUE_OR_POP: {
@@ -1589,12 +1863,37 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             }
             case OP_CALL: case OP_CALL_METHOD: {
                 a->setIp((uint32_t)(ip + 1));
-                a->callInsn(d.op, (uint32_t)ip, d.u16a, d.u16b, a->errLabel);
+                a->callInsn(d.op, (uint32_t)ip, d.u16a, d.u16b, ipErrL);
                 a->setStackDepth(depthAt[ip] < 0 ? -1 :
                                  depthAt[ip] + insnStackEffect(d, code.data(), ip));
                 break;
             }
             case OP_RETURN: a->ret(); break;
+            // ---- 异常处理指令 ----
+            case OP_PUSH_TRY: case OP_POP_TRY:
+                break;   // 活动 handler 与 base 深度已在编译期解析，运行期零指令
+            case OP_RAISE: case OP_RERAISE: {
+                std::vector<JitExcCand> cands = activeCandsAt((uint32_t)ip);
+                JitExcDesc* desc = makeDesc((uint32_t)ip, cands,
+                                            d.op == OP_RAISE ? 0u : 1u);
+                std::vector<size_t> tlabels;
+                tlabels.reserve(cands.size());
+                for (const auto& c : cands) {
+                    auto ti = ipLabel.find(c.targetIp);
+                    if (ti == ipLabel.end()) { ok = false; break; }
+                    tlabels.push_back(ti->second);
+                }
+                if (!ok) break;
+                // 未命中时 raise_val 已写好外抛状态（g_jitRaised 或 g_jitError），
+                // 必须直接跳全局 a->errLabel 退出本帧，不能回本 ip 的 catch_err 造成死循环。
+                a->excHelperJump((void*)&lax_jit_raise_val, (void*)desc,
+                                 depthAt[ip] < 0 ? 0 : depthAt[ip], tlabels,
+                                 a->errLabel, (uint32_t)ip);
+                break;
+            }
+            case OP_EXC_MATCH:
+                a->auxCall((void*)&lax_jit_exc_match, 0, (uint32_t)(ip + 1), ipErrL);
+                break;
             default: ok = false; break;
         }
         if (!ok) {
@@ -1623,6 +1922,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
         }
     }
 
+    a->setErrTarget(a->errLabel);
     void* mem = a->finalize();
     if (!mem) return nullptr;
     if (stackNeed) *stackNeed = (size_t)(maxStack + 4);
@@ -1630,6 +1930,9 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
     if (gicOut) *gicOut = gics.release();
     if (micOut) *micOut = mics.release();
     if (micCountOut) *micCountOut = nMethodIC;
+    if (excDescOut) {
+        for (auto& o : descOwners) excDescOut->push_back((void*)o.release());
+    }
     return (JitFn)mem;
 }
 
@@ -1642,9 +1945,11 @@ JitFn JitEngine::compile(const IRFunc& fn) {
     JitGlobalIC* gics = nullptr;
     JitMethodIC* mics = nullptr;
     size_t micN = 0;
-    JitFn f = translate(fn, nullptr, &need, &ics, &gics, &mics, &micN);
+    std::vector<void*> excDescs;
+    JitFn f = translate(fn, nullptr, &need, &ics, &gics, &mics, &micN, &excDescs);
     if (!f) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
+    for (void* p : excDescs) excDescBlocks.push_back(p);
     regions.push_back((void*)f);
     if (ics) icBlocks.push_back(ics);
     if (gics) gicBlocks.push_back(gics);
@@ -1661,9 +1966,11 @@ JitFn JitEngine::compileWithConsts(const IRFunc& fn, const std::vector<IRConst>&
     JitGlobalIC* gics = nullptr;
     JitMethodIC* mics = nullptr;
     size_t micN = 0;
-    JitFn f = translate(fn, &consts, &need, &ics, &gics, &mics, &micN);
+    std::vector<void*> excDescs;
+    JitFn f = translate(fn, &consts, &need, &ics, &gics, &mics, &micN, &excDescs);
     if (!f) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
+    for (void* p : excDescs) excDescBlocks.push_back(p);
     if (ics) icBlocks.push_back(ics);
     if (gics) gicBlocks.push_back(gics);
     if (mics) micBlocks.push_back({mics, micN});
@@ -1797,9 +2104,11 @@ void JitEngine::recordCall(const IRFunc* fn) {
     JitGlobalIC* gics = nullptr;
     JitMethodIC* mics = nullptr;
     size_t micN = 0;
-    JitFn f = translate(*fn, cp, &need, &ics, &gics, &mics, &micN);
+    std::vector<void*> excDescs;
+    JitFn f = translate(*fn, cp, &need, &ics, &gics, &mics, &micN, &excDescs);
     std::lock_guard<std::mutex> lk(mu);
     if (f) {
+        for (void* p : excDescs) excDescBlocks.push_back(p);
         cache[fn] = f;
         slotCache[fn] = need;
         if (ics) icBlocks.push_back(ics);
@@ -1837,6 +2146,8 @@ JitEngine::~JitEngine() {
             delete[] e.first;
         }
         micBlocks.clear();
+        for (void* p : excDescBlocks) delete[] (uint8_t*)p;
+        excDescBlocks.clear();
     }
     // 让所有线程的 thread_local 命中缓存失效：代码已经还给系统了
     g_jitGen.fetch_add(1, std::memory_order_relaxed);

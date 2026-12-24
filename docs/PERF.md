@@ -807,3 +807,96 @@ ROUNDS=5 bench/compare_py.sh                # 与 CPython 的 11 项对照
   默认 JIT / `--no-jit` / `--jit-threshold 1` / `--jit-threshold 0` 下运行：默认 JIT 模式全部
   通过且无 ASan/UBSan 报告（`fixes.x --no-jit` 纯解释器深递归在 ASan 单帧放大下触发既有栈上限
   溢出，与本改动无关，`make test-asan` 默认 JIT 门禁项全通过）。
+
+## 11. exc / strcat / closure 专项继续优化（2026-12-24）
+
+目标：第二轮与 CPython 对比中落后或持平的三项——`exc`（当时为 CPython 3.12 的 0.65×）、
+`strcat`（0.85×）、`closure`（0.97×）。根因分别是：含异常表的函数整体被 `tryExecJit` 拒之
+JIT 门外、每次抛错走 C++ 异常/解释器分发；`str(i)` 内建转换走通用 intrinsic 与 `std::to_string`
+（底层 `vsnprintf`/locale）；闭包内层函数因 `n_free > 0` 不满足 `jitSimple` 而每次调用走
+`callJitFallbackGuarded → vm->callFast`（`locals.resize` + `frame.derefs` vector 深拷贝），
+且 `LOAD_DEREF`/`STORE_DEREF` 每次调用 C 助手。对比基线为提交 `9c10334` 的独立 worktree 二进制。
+
+### 11.1 前后基准与 CPython 3.12 三方对比
+
+同机随机交替 31 轮取中位数、扣除各自启动中位数（xen 1.32ms，CPython 3.12 8.24ms）后的净耗时：
+
+| 基准 | 基线 `9c10334` 净 | 本轮净 | 较基线提速 | CPython 3.12 净 | 本轮 / CPython 速度比 |
+| --- | --- | --- | --- | --- | --- |
+| `exc` | 18.84 ms | **6.88 ms** | **2.74×** | 12.42 ms | **1.81×**（原 0.65×） |
+| `strcat` | 24.31 ms | **17.44 ms** | **1.39×** | 22.16 ms | **1.27×**（原 0.85×） |
+| `closure` | 9.11 ms | **5.07 ms** | **1.80×** | 9.56 ms | **1.88×**（原 0.97×） |
+
+连带收益与回退控制：
+
+- `str` 同样受益于 `str(x)` 整数快路径：净耗时约 1.24×（原始 wall 中位 30.07→24.41ms），对
+  CPython 3.12 净速度比达 1.57×。
+- 极简调用热路径完全隔离（见 11.2），非目标基准全部在 ±2% 噪声内：中位净耗时比值
+  `arith` 0.98×（原始 min 15.69 vs 15.70ms 持平）、`call` 1.00×、`dict` 1.00×、`method` 0.99×、
+  `foriter` 1.01×、`fib` 0.98×（min 比值 1.03 内）。
+- **11 个纯 Python 兼容且输出逐字节一致的基准，扣除启动净耗时对 CPython 3.12 取得 11/11 全胜**
+  （上一轮为 8 胜 1 平 2 负），净耗时几何平均由约 1.68× 提升至 **2.06×**（计入启动更是全胜且更高）。
+  19 个 `bench/*.x` 输出在基线、默认 JIT、`--jit-threshold 1`、`--no-jit` 下全部逐字节一致。
+
+### 11.2 主要实现
+
+- **JIT 异常表函数入 JIT 与运行期零 PUSH_TRY/POP_TRY 的静态分发（`jit.cpp` / `jit_sljit.cpp` / `jit.h`）**
+  - `jitSupports` 放行 `OP_PUSH_TRY/OP_POP_TRY/OP_RAISE/OP_RERAISE/OP_EXC_MATCH`，`tryExecJit`
+    不再拒绝含 `excTable` 的函数。`PUSH_TRY`/`POP_TRY` 编译为空操作、不触碰 `frame->tryStack`
+    （池帧 `tryStack` 恒空）；活动 handler 在编译期按字节码区间 `[e.start, e.end)` 静态求候选：
+    `(e.start DESC, index DESC)` 排序并在首个裸 `except:`（`typeIdx == UINT32_MAX`）处截断外层。
+  - `computeMaxStack`/`computeStackDepths` 额外把 `depth[e.start] + 1` 作为异常边种子传播到
+    `e.target`，`OP_RAISE/OP_RERAISE` 视为无 fall-through 终结指令；`ipLabel` 纳入全部 handler
+    目标。handler 入口栈基址 `base = depth[e.start]`，异常值放在 `stack[base]`、入口栈深 `base+1`。
+  - **两类本帧异常路径共用 `excHelperJump` 冷块机器码**：
+    - `OP_RAISE`/`OP_RERAISE`：调 `lax_jit_raise_val`（`RAISE` 直接 `std::move` 移出栈顶并归一化
+      非实例/异常类；`RERAISE` 读 `frame->curExc`）。命中候选后由 `jitCommitHandler` 释放
+      `stack[base .. curD)` 槽引用、写入 `curExc` 与 `stack[base]` 并跳 handler 标签；未命中
+      保留原错误状态跳**全局 `errLabel`** 退出本帧（不跳本 ip 的捕获冷块以免死循环）。
+    - try 保护区内普通助手抛错：`translate` 循环顶部按当前 ip 的活动 handler 生成专属 `curErrL`
+      （不在 try 内则为全局 `errLabel`），所有内部助手错误跳转（含 `binaryArithFast`/
+      `compareBranchFused` 延迟冷块 lambda 捕获恢复的 `savedErrL`）改跳 `curErrL`。冷块调
+      `lax_jit_catch_err` 读 `g_jitRaised`/`g_jitError` 尝试本帧类型匹配；命中才清错误槽、清
+      `VM::lastBacktrace` 并跳对应 handler，未命中保持错误原状跳 `errLabel`，向外抛出的异常
+      类型与文本逐字节不变。
+  - **内联 `str + str` 拼接**：`binaryArithFast` 的 `OP_BINARY_ADD` 冷块先调 `lax_jit_concat_str`
+    （一次性 `reserve` + 两段 `append` 新 `StrObj`，移交引用并释放旧右操作数），非字符串返回
+    慢路径继续原 `binaryDispatch`。
+  - **内建异常类构造直连**：`ClassObj` 缓存 `builtinExc` 标记，`lax_jit_call_args` 非 `Func`
+    尾部识别后经 `callBuiltinExcGuarded` 直接构造实例并写回被调槽，绕过通用类实例化与参数展平。
+- **闭包内联 deref 与独立扩展池化帧入口 `callJitExtended`（`vm.cpp` / `vm.h` / `jit_sljit.cpp`）**
+  - `Frame` 新增裸指针 `extDerefs`：`LOAD_DEREF`/`STORE_DEREF` 在 64 位静态栈深下直接内联经
+    `frame->extDerefs[idx]` 读写 `CellObj::v`——读时内联 incref，写时把栈顶所有权直接搬进
+    `cell->v`（零 incref、栈槽 tag 置 `TAG_NONE`）再内联释放旧值；非 Cell 类型回退直连助手
+    （助手同样优先读 `extDerefs`）。`tryExecJit` 把 `extDerefs` 指向栈上 `frame.derefs.data()`
+    并在 `jf` 返回后立即复位；`callJitExtended` 直接指向 `FuncObj::cells.data()` 免 vector 拷贝。
+  - **极简热路径与扩展路径隔离**：`jitSimple`、`jitPoolPut`、`lax_jit_call_args` 的 `jitSimple`
+    分支保持逐字节原样。新增 `FuncObj::jitExt`（`n_cells==0`、无 vararg/kwargs/kwonly/generator/
+    type_params，允许 `n_free` 与 `excTable`），闭包/异常函数的池化调用走独立 `noinline`
+    `callJitExtended`（复用 TLS 极简帧池，归还时经 `jitPoolPutExt` 额外清 `extDerefs` 与 `curExc`）。
+    这样 `fib`/`call` 的极简热层指令布局不被闭包/异常分支拉长，避免了首轮集成时的 ~6.5% 回退。
+- **`str(i)` 内建快路径（`jit_intrinsics.cpp` / `jit_sljit.cpp`）**
+  - `callInsn` 静态 `OP_CALL` 的内建 intrinsic 分支改调 `lax_jit_call_intr`（参数打包，无需
+    物化 `R_SP`），直接写回被调槽。`JI_CLASS_STR` 且 `npos<=1` 时整数用栈上 `char buf[24]` +
+    `std::to_chars` 格式化（无 locale/`vsnprintf` 开销），已是 Str 直接 `Value::acquire`，
+    其它类型回退原 `lax_jit_intrinsic`。
+- **修复：本帧就地捕获异常后残留陈旧回溯**
+  - 子 JIT 帧 `r != 0` 退出时 `tryExecJit` 暂存了 `lastBacktrace`；若异常随后被外层 JIT 帧的
+    handler 就地捕获，旧 `lastBacktrace` 不清会导致后续真正未捕获异常被 `lastBacktrace.empty()`
+    误判为已带回溯而打印旧位置。在 `lax_jit_catch_err` 与 `lax_jit_raise_val` 本帧匹配成功处
+    统一 `VM::lastBacktrace.clear()`。修复后 `finally`/嵌套重抛/未捕获异常（含回溯行号、源码
+    片段与 `^` 列对齐）三模式输出逐字节一致。
+
+### 11.3 验证
+
+- `tests/jit_semantics.x` 新增约 220 行永久回归断言：多分支 except 优先级、无匹配 `RERAISE`
+  外层传播、`else`/`finally`/循环 `break`/`continue`、8 类本帧助手抛错捕获、属性/`__bool__`/
+  比较错误捕获、裸 raise 与非异常值 raise、异常类被参数遮蔽、双闭包共享可变 cell、非整数 cell
+  对象与字符串拼接、关键字/默认参数及闭包内嵌异常表。默认 / `--jit-threshold 1` / `--no-jit`
+  三模式逐字节一致。
+- `make test` 全绿（单元测试 + 42 个功能测试 + 包机制/ffi/回溯/位置表 + 38 个文件 JIT 三模式
+  逐字节一致）。
+- 独立 ASan+UBSan（`address,undefined`，`-O1 -g -fno-omit-frame-pointer`）构建下对 10 个测试与
+  压力脚本（异常/字符串异常/闭包层/类型别名闭包/回归/并发/动态代理/修复/8 组异常闭包综合压力）
+  在默认 JIT、`--jit-threshold 1`、`--no-jit` 三模式共 30 次运行全部 0 ASan/UBSan 报告
+  （仅 `fixes.x --no-jit` 纯解释器深递归触发与 §10.3 相同的既有 ASan 栈放大溢出）。

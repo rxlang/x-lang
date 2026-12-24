@@ -5620,6 +5620,7 @@ void registerExceptionClasses(VM& vm) {
         auto* c = new ClassObj();
         c->name = d.name;
         c->isException = true;
+        c->builtinExc = true;
         c->doc = "内建异常类型";
         made[d.name] = c;   // 表持有裸指针，VM 全局持有引用
     }

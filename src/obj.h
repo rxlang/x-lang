@@ -471,6 +471,9 @@ struct FuncObj : Obj {
     // IR 静态条件满足极简 JIT 调用（无 cell/闭包自由变量/异常表/泛型/vararg 等），
     // 在 tryExecJit 写入 jitEntry 时一并算出，免去每次调用逐个检查 IR 字段。
     bool jitSimple = false;
+    // 扩展池化 JIT 帧（n_cells==0，允许 n_free 闭包自由变量或 excTable）；
+    // 由独立 noinline 入口执行，不增加 jitSimple 极简热路径的任何指令。
+    bool jitExt = false;
     size_t jitLiveStack = 0;    // 精确峰值栈深：极简帧归还池时只扫描这么多栈槽
     // 内建装箱类（Integer/Double/Boolean/String）的 __init__：只做
     // setAttr("value", arg)，构造快路径可直接内联而不必走 CallArgs/native 调用。
@@ -493,6 +496,7 @@ struct ClassObj : Obj {
     bool isInterface = false;
     bool isEnum = false;
     bool isException = false;     // 内建/用户定义的异常类（可被 raise / except）
+    bool builtinExc = false;      // 原生内建异常类（registerExceptionClasses 创建，可直接构造 ExceptionObj）
     bool isConcept = false;       // 概念（结构化类型）：满足方法集即视为实例
     std::string conceptMethods;   // 逗号分隔的方法名（isConcept 时有效）
     bool isBuiltin = false;       // 内建类型类对象（int/str/...）

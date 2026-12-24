@@ -142,6 +142,26 @@ const GlobalLayout& globalLayout() {
     }();
     return L;
 }
+
+// deref 内联快路径用到的成员偏移（运行时取真实实例地址差，不写死布局）
+struct DerefLayout {
+    sljit_sw frameExtDerefs;
+    sljit_sw cellV;
+    sljit_sw objType;
+};
+const DerefLayout& derefLayout() {
+    static DerefLayout D = [] {
+        Frame f;
+        CellObj c;
+        Obj o(ObjType::Cell);
+        DerefLayout d;
+        d.frameExtDerefs = (sljit_sw)((const char*)&f.extDerefs - (const char*)&f);
+        d.cellV = (sljit_sw)((const char*)&c.v - (const char*)&c);
+        d.objType = (sljit_sw)((const char*)&o.type - (const char*)&o);
+        return d;
+    }();
+    return D;
+}
 }   // namespace
 
 // Value 的 tag 取值（与 value.h 的 TAG_* 一致）
@@ -210,10 +230,15 @@ public:
 
     int spSlots = 0;
     bool spDirty = false;
+    // 当前指令助手失败时的目标标签（try 块内指向本帧捕获冷块，否则为 errLabel）
+    size_t curErrL = 1;
     // 延迟到函数末尾发射的冷代码块（慢路径），避免冷块打断热代码直线布局
     std::vector<std::function<void()>> deferredCold;
 
     bool supportsNative64() const override { return native64; }
+
+    void setErrTarget(size_t l) override { curErrL = l; }
+    void deferCold(std::function<void()> fn) override { deferredCold.push_back(std::move(fn)); }
 
     void setStackDepth(int slots) override {
         if (slots >= 0) {
@@ -237,6 +262,7 @@ public:
         if (!c) { ok = false; return; }
         // 基类约定：label 0 保留，label 1 = errLabel
         slabels.resize(2, nullptr);
+        curErrL = errLabel;
         if (getenv("LAX_JIT_VERBOSE")) sljit_compiler_verbose(c, stderr);
     }
     ~SljitAssembler() override {
@@ -751,6 +777,94 @@ public:
         spSlots = -1; spDirty = false;
     }
 
+    // 异常处理助手调用 + 按返回候选下标跳 handler 标签（始终以无条件跳转收尾）
+    void excHelperJump(void* fn, void* desc, int curD,
+                       const std::vector<size_t>& targetLabels,
+                       size_t failLabel, uint32_t ipOff) override {
+        if (!c) return;
+        if (ipOff) setIp(ipOff);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+        op1(SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)desc);
+        op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)curD);
+        callC(fn, SLJIT_ARGS4(W, W, W, W, W));
+        if (targetLabels.size() == 1) {
+            jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, failLabel);
+            jump(targetLabels[0]);
+            return;
+        }
+        for (size_t k = 0; k < targetLabels.size(); k++)
+            jumpIfImm(SLJIT_EQUAL, SLJIT_R0, 0, (sljit_sw)k, targetLabels[k]);
+        jump(failLabel);
+    }
+
+    // LOAD_DEREF i：extDerefs[i] 为 CellObj 时直接内联读 cell->v 压栈；否则回退直连助手。
+    bool loadDerefFast(uint16_t idx, uint32_t ipOff, size_t errL) override {
+        if (!c || !native64 || spSlots < 0) return false;
+        const DerefLayout& D = derefLayout();
+        const int curD = spSlots;
+        const sljit_sw slotOff = (sljit_sw)curD * 16;
+        size_t slowL = newLabel(), doneL = newLabel();
+
+        load64(T0, R_FRAME, D.frameExtDerefs);             // T0 = extDerefs
+        load64(T1, T0, (sljit_sw)idx * 16);                // c.tag
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, slowL);
+        loadObjPtr(T2, T0, (sljit_sw)idx * 16 + 8);        // T2 = CellObj*
+        op1(SLJIT_MOV_U8, T3, 0, SLJIT_MEM1(T2), D.objType);
+        jumpIfImm(SLJIT_NOT_EQUAL, T3, 0, (sljit_sw)(uint8_t)ObjType::Cell, slowL);
+        op2(SLJIT_ADD, T0, 0, T2, 0, SLJIT_IMM, D.cellV);   // T0 = &cell->v
+        moveValue(R_STACK, slotOff, T0, 0, T1, T3);        // stack[curD] = cell->v（T1=tag, T3=payload）
+        size_t skipInc = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skipInc);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
+        emitIncrefInline();
+        bind(skipInc);
+        setStackDepth(curD + 1);
+        jump(doneL);
+
+        bind(slowL);
+        setStackDepth(curD);
+        auxCall((void*)&lax_jit_load_deref, idx, ipOff, errL);
+        bind(doneL);
+        setStackDepth(curD + 1);
+        return true;
+    }
+
+    // STORE_DEREF i：栈顶槽所有权直接搬进 cell->v（零 incref），释放旧 cell->v；槽清空。
+    bool storeDerefFast(uint16_t idx, uint32_t ipOff, size_t errL) override {
+        if (!c || !native64 || spSlots < 1) return false;
+        const DerefLayout& D = derefLayout();
+        const int curD = spSlots;
+        size_t slowL = newLabel(), doneL = newLabel(), noDec = newLabel();
+
+        load64(T0, R_FRAME, D.frameExtDerefs);
+        load64(T1, T0, (sljit_sw)idx * 16);
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, slowL);
+        loadObjPtr(T2, T0, (sljit_sw)idx * 16 + 8);
+        op1(SLJIT_MOV_U8, T3, 0, SLJIT_MEM1(T2), D.objType);
+        jumpIfImm(SLJIT_NOT_EQUAL, T3, 0, (sljit_sw)(uint8_t)ObjType::Cell, slowL);
+
+        op2(SLJIT_ADD, T4, 0, T2, 0, SLJIT_IMM, D.cellV);   // T4 = &cell->v
+        load64(T5, T4, 0);                                 // 旧 cell->v tag
+        load64(T6, T4, 8);                                 // 旧 cell->v payload
+        op2(SLJIT_ADD, T3, 0, R_STACK, 0, SLJIT_IMM, (sljit_sw)(curD - 1) * 16);   // T3 = 栈顶槽地址
+        moveValue(T4, 0, T3, 0, T1, T2);                   // cell->v = 栈顶值（移交所有权，不 incref）
+        clearSlot(T3);                                     // 栈槽 tag=NONE，避免重复释放
+        jumpIfImm(SLJIT_NOT_EQUAL, T5, 0, JIT_TAG_OBJ, noDec);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T6, 0);                // 释放旧 cell->v 对象引用
+        emitReleaseInline();
+        bind(noDec);
+        setStackDepth(curD - 1);
+        jump(doneL);
+
+        bind(slowL);
+        setStackDepth(curD);
+        auxCall((void*)&lax_jit_store_deref, idx, ipOff, errL);
+        bind(doneL);
+        setStackDepth(curD - 1);
+        return true;
+    }
+
     // for 循环：返回值 = (newsp << 1) | hasMore，-1 出错
     void forIter(uint32_t ipOff, size_t exitL, size_t helperL) override {
         if (!c) return;
@@ -775,7 +889,7 @@ public:
         topAddr(T1);
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         callC((const void*)&lax_jit_truthy, SLJIT_ARGS2(W, W, W));
-        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, errLabel);   // -1 → 错误出口
+        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, curErrL);   // -1 → 错误出口
         jumpIfImm(ifTrue ? SLJIT_NOT_EQUAL : SLJIT_EQUAL, SLJIT_R0, 0, 0, target);
         // 未命中：丢弃栈顶（释放引用并清空槽）
         topAddr(T0);
@@ -834,14 +948,15 @@ public:
             jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
             jump(doneL);
             bind(intrinsicL);
-            ensureSpReg();
+            // lax_jit_call_intr 直接把结果写回被调槽并返回 0/-1（内部处理 str 快路径与回退），
+            // 因此同样不需要物化 R_SP；失败（返回非 0）跳指令错误目标 curErrL。
             op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
             op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
-            op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+            op2(SLJIT_ADD, SLJIT_R2, 0, R_STACK, 0, SLJIT_IMM, (funcIdx + 1) * 16);
             op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM,
-                (sljit_sw)(((int64_t)ipOff << 8) | (int64_t)(op & 0xFF)));
-            callC((const void*)&lax_jit_intrinsic, SLJIT_ARGS4(W, W, W, W, W));
-            jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+                (sljit_sw)(((uint64_t)ipOff << 32) | ((uint64_t)(sljit_sw)funcIdx << 16) | (uint64_t)npos));
+            callC((const void*)&lax_jit_call_intr, SLJIT_ARGS4(W, W, W, W, W));
+            jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, curErrL);
             jump(doneL);
             bind(doneL);
             setStackDepth(curD - npos);   // OP_CALL npos 净栈效应：-(npos+1)+1 = -npos
@@ -1116,7 +1231,7 @@ public:
             op1(SLJIT_MOV, dst, 0, SLJIT_R0, 0);
             // 助手返回 -1 表示出错（如 __bool__ 内 raise）：必须走错误出口，
             // 否则会被当成「真」继续执行，错误信息被吞掉。
-            jumpIfImm(SLJIT_SIG_LESS, dst, 0, 0, errLabel);
+            jumpIfImm(SLJIT_SIG_LESS, dst, 0, 0, curErrL);
             return;
         }
         load64(T1, T0, 0);
@@ -1130,7 +1245,7 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         callC((const void*)&lax_jit_truthy_pop, SLJIT_ARGS2(W, W, W));
         op1(SLJIT_MOV, dst, 0, SLJIT_R0, 0);
-        jumpIfImm(SLJIT_SIG_LESS, dst, 0, 0, errLabel);   // -1 → 错误出口
+        jumpIfImm(SLJIT_SIG_LESS, dst, 0, 0, curErrL);   // -1 → 错误出口
         jump(lDone);
 
         bind(lBool);
@@ -1192,7 +1307,7 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, OP_UNARY_NEG);
         callC((const void*)&lax_jit_unary, SLJIT_ARGS3(W, W, W, W));
-        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, curErrL);
     }
 
     // 一元 +：INT/FLOAT 原样保留，其余走助手报「不支持一元 +」
@@ -1213,7 +1328,7 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, OP_UNARY_POS);
         callC((const void*)&lax_jit_unary, SLJIT_ARGS3(W, W, W, W));
-        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, curErrL);
     }
 
     void unaryNot() override {
@@ -1426,7 +1541,7 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, op);
         callC((const void*)&lax_jit_binary, SLJIT_ARGS4(W, W, W, W, W));
-        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, curErrL);
         popSlot();      // 结果已在 a 槽；b 槽已由助手清空
     }
 
@@ -1453,10 +1568,27 @@ public:
         bind(contL);
         setStackDepth(curD - 1);
 
-        deferredCold.push_back([this, op, coldL, contL, ipOff, curD]() {
+        const size_t savedErrL = curErrL;
+        deferredCold.push_back([this, op, coldL, contL, ipOff, curD, savedErrL]() {
             bind(coldL);
             spSlots = curD; spDirty = true;
+            curErrL = savedErrL;
             setIp(ipOff);
+            if (op == OP_BINARY_ADD) {
+                // Str + Str 直连拼接：跳过 binaryDispatch 与 binaryOpValues 多层分派
+                size_t strOkL = newLabel(), notStrL = newLabel();
+                op2(SLJIT_ADD, SLJIT_R0, 0, R_STACK, 0, SLJIT_IMM, (sljit_sw)(curD - 2) * 16);
+                op2(SLJIT_ADD, SLJIT_R1, 0, R_STACK, 0, SLJIT_IMM, (sljit_sw)(curD - 1) * 16);
+                callC((const void*)&lax_jit_concat_str, SLJIT_ARGS2(W, W, W));
+                jumpIfImm(SLJIT_EQUAL, SLJIT_R0, 0, 0, strOkL);
+                jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 2, curErrL);   // 1 = 出错
+                jump(notStrL);                                         // 2 = 非 Str+Str
+                bind(strOkL);
+                setStackDepth(curD - 1);
+                jump(contL);
+                bind(notStrL);
+                setStackDepth(curD);
+            }
             size_t intL = newLabel(), floatL = newLabel();
             size_t helperL = newLabel(), doneColdL = newLabel();
             binaryDispatch(op, intL, floatL, helperL);
@@ -1530,7 +1662,7 @@ public:
             case OP_COMPARE_LE: cc = SLJIT_ORDERED_LESS_EQUAL; break;
             case OP_COMPARE_GT: cc = SLJIT_ORDERED_GREATER; break;
             case OP_COMPARE_GE: cc = SLJIT_ORDERED_GREATER_EQUAL; break;
-            default: jump(errLabel); return;
+            default: jump(curErrL); return;
         }
         emitBoolFromCond(cc, F0, F1, true);
     }
@@ -1552,7 +1684,7 @@ public:
             case OP_COMPARE_LE: cc = SLJIT_ORDERED_LESS_EQUAL; break;
             case OP_COMPARE_GT: cc = SLJIT_ORDERED_GREATER; break;
             case OP_COMPARE_GE: cc = SLJIT_ORDERED_GREATER_EQUAL; break;
-            default: jump(errLabel); return;
+            default: jump(curErrL); return;
         }
         emitBoolFromCond(cc, F0, F1, true);
     }
@@ -1588,7 +1720,7 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, op);
         callC((const void*)&lax_jit_compare, SLJIT_ARGS4(W, W, W, W, W));
-        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, curErrL);
         popSlot();
     }
 
@@ -1649,9 +1781,11 @@ public:
         bind(contL);
         setStackDepth(curD - 2);
 
-        deferredCold.push_back([this, op, branchIfTrue, target, coldL, contL, ipOff, curD]() {
+        const size_t savedErrL = curErrL;
+        deferredCold.push_back([this, op, branchIfTrue, target, coldL, contL, ipOff, curD, savedErrL]() {
             bind(coldL);
             spSlots = curD; spDirty = true;
+            curErrL = savedErrL;
             setIp(ipOff);
             compareHelper(op);
             const sljit_sw resOff = (sljit_sw)(curD - 2) * 16;

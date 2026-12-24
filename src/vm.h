@@ -23,6 +23,7 @@ struct Frame {
     std::vector<Value> locals;
     std::vector<Value> cells;     // 本函数定义的 cell（CellObj）
     std::vector<Value> derefs;    // 继承的外层 cell
+    Value* extDerefs = nullptr;   // 非空时 JIT deref 指令直接读这组外部 cell 槽（极简池帧免复制 derefs vector）
     std::vector<Value> stack;
     size_t ip = 0;
     size_t insnIp = 0;            // 当前指令起始偏移（异常表需要）
@@ -325,5 +326,10 @@ private:
     ModuleObj* runModuleFunction(uint32_t funcIdx, const std::string& name);
     friend struct JitHelper;
 };
+
+// 供解释器与 JIT 异常助手共用（定义在 vm.cpp，语义只有一份）：
+// raise 取值归一化（非异常抛 RuntimeError）、RuntimeError 文本转 ExceptionObj。
+Value normalizeExceptionValue(const Value& v);
+Value runtimeErrorToException(const RuntimeError& e);
 
 } // namespace lax

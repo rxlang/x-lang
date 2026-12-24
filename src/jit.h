@@ -1,5 +1,6 @@
 // jit.h - x-lang JIT 编译器框架（基于 SLJIT 的跨架构后端）
 #pragma once
+#include <functional>
 #include "common.h"
 #include "ir.h"
 #include "value.h"
@@ -150,6 +151,36 @@ JitWord lax_jit_load_cell(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
 JitWord lax_jit_store_cell(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
 JitWord lax_jit_load_deref(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
 JitWord lax_jit_store_deref(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
+// except 类型匹配：栈顶两槽 (exc, cls) → (bool, 清栈)，返回新 spBytes；出错 -1。
+JitWord lax_jit_exc_match(VM* vm, Frame* f, JitWord spBytes, JitWord unused);
+// JIT 本帧异常候选表（编译期生成、随引擎存活）：只收编译时已确定覆盖该 ip 的候选，
+// 按内层→外层排序（首个裸类型候选之后的候选永不可达，已裁剪）。handler 入口固定为
+// base 深度处写入 exc（槽 stack[base]），与原解释器 tryStack 语义一致。
+struct JitExcCand {
+    uint32_t targetIp;
+    uint32_t typeIdx;      // UINT32_MAX = 裸 handler（无类型过滤）
+    uint32_t base;         // 进入 try 时的静态栈深（槽）
+};
+struct JitExcDesc {
+    uint32_t ipOff;
+    uint32_t count;
+    uint32_t mode;         // 0 = OP_RAISE，1 = OP_RERAISE（lax_jit_catch_err 不使用）
+    uint32_t pad;
+    JitExcCand cands[1];   // 实际分配 sizeof(JitExcDesc) + (count-1)*sizeof(JitExcCand)
+};
+// RAISE / RERAISE：弹异常或取 curExc，按 desc 匹配本帧 handler；命中返回候选下标 k>=0
+// 并把异常写到 stack[base]、设置 curExc/insnIp；未命中（已设 g_jitRaised）返回 -1。
+JitWord lax_jit_raise_val(VM* vm, Frame* f, JitWord descPtr, JitWord curD);
+// 助手指令失败跳此入口：把 g_jitRaised 或 g_jitError 转成异常并匹配本帧 handler；
+// 命中返回 k>=0（并清除已消费的 JIT 错误状态）；未命中原样保留错误状态返回 -1。
+JitWord lax_jit_catch_err(VM* vm, Frame* f, JitWord descPtr, JitWord curD);
+// OP_CALL 且 nkw==0 的内建 intrinsic 直连入口（含 str(int) 的 to_chars 快路径）：
+// argv 指向首个实参（argv[-1] 为被调槽，机器码已确认 TAG_OBJ 且 jitIntrinsic != 0），
+// packed = (ipOff << 32) | (funcIdx << 16) | npos；返回 0 成功、-1 失败。
+JitWord lax_jit_call_intr(VM* vm, Frame* frame, const Value* argv, JitWord packed);
+// Str + Str 专用拼接：结果写 *a、清空 *b；0 = 成功，2 = 非 Str+Str（未动栈，走通用慢路径），
+// 1 = 失败（已写 JIT 错误状态）。
+int lax_jit_concat_str(Value* a, Value* b);
 // 丢弃一个栈槽（释放引用并清空），用于 `and`/`or` 未命中分支
 void lax_jit_drop(Value* v);
 // 最近一次 JIT 错误信息
@@ -197,6 +228,24 @@ public:
     // 后端据此把 push/pop 与槽寻址折叠成立即数偏移，省去对 R_SP 的反复加减；
     // slots < 0 表示控制流未知处，后端退回动态 R_SP 寄存器模式。
     virtual void setStackDepth(int slots) { (void)slots; }
+    // 设置当前指令助手失败时的跳转目标（try 块内为本帧捕获冷块，否则为 errLabel）。
+    virtual void setErrTarget(size_t l) { (void)l; }
+    // 把冷代码块延迟到函数主体（含 errLabel 出口）之后发射；fn 内部须保证无落穿。
+    virtual void deferCold(std::function<void()> fn) { (void)fn; }
+    // 本帧 deref 读写内联快路径（native64 且 extDerefs 已就绪时接管）；返回 false 时调用方走 auxCall。
+    virtual bool loadDerefFast(uint16_t idx, uint32_t ipOff, size_t errL) {
+        (void)idx; (void)ipOff; (void)errL; return false;
+    }
+    virtual bool storeDerefFast(uint16_t idx, uint32_t ipOff, size_t errL) {
+        (void)idx; (void)ipOff; (void)errL; return false;
+    }
+    // 调异常处理助手 fn(vm, f, descPtr, curD) 并按下标跳转到对应 targetLabels[k]；
+    // 返回负值（未命中）跳 failLabel。块以无条件跳转收尾，不落穿到后续代码。
+    virtual void excHelperJump(void* fn, void* desc, int curD,
+                               const std::vector<size_t>& targetLabels,
+                               size_t failLabel, uint32_t ipOff) {
+        (void)fn; (void)desc; (void)curD; (void)targetLabels; (void)failLabel; (void)ipOff;
+    }
 
     // ---- 必须实现的原语 ----
     virtual void prologue(int stackBytes) = 0;
@@ -339,6 +388,7 @@ private:
     std::vector<JitAttrIC*> icBlocks;     // 每个已编译函数的属性 IC 块（随引擎释放）
     std::vector<JitGlobalIC*> gicBlocks;  // 全局读 IC 块（同上）
     std::vector<std::pair<JitMethodIC*, size_t>> micBlocks;  // 方法 IC 块与长度
+    std::vector<void*> excDescBlocks;   // JitExcDesc 变长分配块（随引擎释放）
 };
 
 // 判断函数是否在 JIT 支持的指令子集内

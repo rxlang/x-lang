@@ -64,6 +64,7 @@ struct FramePool {
         for (auto& v : f->locals) v = Value();
         f->cells.clear();
         f->derefs.clear();
+        f->extDerefs = nullptr;
         // 值栈保留 size 并把槽重置为空：JIT 帧把 stack 当定长槽区用，
         // 每次调用 resize(need) 会逐个默认构造成员（采样里 fib/closure
         // 的 _M_default_append 占 6~10%）。保留 size 后 execFrame 直接跳过
@@ -265,7 +266,7 @@ static std::vector<Value> collectCells(Frame& frame, const std::vector<uint32_t>
 
 // ---------------------------------------------------------------- 主循环
 // 运行时错误消息通常已带 "TypeError: ..." 前缀；没有可识别前缀的归为 RuntimeError
-static Value runtimeErrorToException(const RuntimeError& e) {
+Value runtimeErrorToException(const RuntimeError& e) {
     std::string msg = e.what();
     size_t p = msg.find(':');
     if (p != std::string::npos && p > 0 && p < 40) {
@@ -359,7 +360,7 @@ bool VM::dispatchException(Frame& frame, const Value& exc) {
 }
 
 // raise 的取值归一化：允许异常对象 / 异常类（类 → 无消息实例）
-static Value normalizeExceptionValue(const Value& v) {
+Value normalizeExceptionValue(const Value& v) {
     if (v.isObj() && v.u.obj->type == ObjType::Class && v.as<ClassObj>()->isException)
         return makeException(v.as<ClassObj>()->name, "");
     if (isExceptionValue(v)) return v;
@@ -2028,8 +2029,7 @@ static inline void resetStackForInterpreter(Frame& frame) {
 
 bool VM::tryExecJit(FuncObj* fn, Frame& frame, Value& out) {
     const IRFunc& irf = *frame.fn;
-    if (!jit || !jit->enabled || inGoroutine || (irf.flags & FF_GENERATOR) ||
-        !irf.excTable.empty())
+    if (!jit || !jit->enabled || inGoroutine || (irf.flags & FF_GENERATOR))
         return false;
     // 不再先问 isDisabled（那把锁在每次调用上都要抢一次，采样里
     // 2% + 3% 的 mutex 开销）；resolve 的 thread_local 缓存里已经有
@@ -2052,6 +2052,9 @@ bool VM::tryExecJit(FuncObj* fn, Frame& frame, Value& out) {
             fn->jitSimple = (irf.n_cells == 0 && irf.n_free == 0 &&
                              irf.type_params.empty() && irf.excTable.empty() &&
                              !(irf.flags & (FF_VARARG | FF_KWARGS | FF_KWONLY | FF_GENERATOR)));
+            fn->jitExt = (irf.n_cells == 0 &&
+                          irf.type_params.empty() &&
+                          !(irf.flags & (FF_VARARG | FF_KWARGS | FF_KWONLY | FF_GENERATOR)));
             fn->jitLiveStack = JitEngine::exactMaxStack(&irf);
         }
     }
@@ -2065,7 +2068,9 @@ bool VM::tryExecJit(FuncObj* fn, Frame& frame, Value& out) {
     // 注意：push 必须在 jf() 之前 —— 函数内部抛错时，backtrace()
     // 要能看到"当前帧"这一层，否则回溯会比解释器少一行。
     callStack.push_back(&frame);
+    frame.extDerefs = frame.derefs.empty() ? nullptr : frame.derefs.data();
     int r = jf(this, &frame, &jret);
+    frame.extDerefs = nullptr;
     if (r != 0 && lastBacktrace.empty()) lastBacktrace = backtrace();
     callStack.pop_back();
     if (r == 0) {
@@ -2167,7 +2172,6 @@ static __attribute__((noinline, no_stack_protector)) Frame* jitPrepFrameSlow(Fra
 }
 
 static inline __attribute__((always_inline)) void jitPoolPut(Frame* f, size_t liveStack) noexcept {
-    // 入池帧的 stack.size() 已在取出时保证 >= stackNeed >= liveStack，无需再取 min
     Value* __restrict sp = f->stack.data();
     for (size_t i = 0; i < liveStack; i++) {
         if (__builtin_expect(sp[i].tag == TAG_OBJ, 0)) {
@@ -2190,6 +2194,13 @@ static inline __attribute__((always_inline)) void jitPoolPut(Frame* f, size_t li
     } else {
         delete f;
     }
+}
+
+// 扩展池帧归还：除栈槽/locals 外，额外清理 extDerefs 指针与可能残留的 curExc。
+static inline __attribute__((always_inline)) void jitPoolPutExt(Frame* f, size_t liveStack) noexcept {
+    f->extDerefs = nullptr;
+    if (f->curExc.tag != TAG_NONE) f->curExc = Value();
+    jitPoolPut(f, liveStack);
 }
 }   // namespace
 
@@ -2686,6 +2697,39 @@ static inline JitWord finishJitCall(std::vector<Value>& st, size_t funcIdx, size
     return (JitWord)((funcIdx + 1) * 16);
 }
 
+// 内建异常类构造直连（JIT OP_CALL）：语义与解释器 OP_CALL 内联异常快路径一致，
+// 跳过 PooledCallArgs + callValueImpl + isBuiltinExceptionName 线性查表。
+static __attribute__((noinline, no_stack_protector)) JitWord callBuiltinExcGuarded(
+        std::vector<Value>& st, size_t funcIdx, uint16_t npos,
+        const Value* argv, ClassObj* cls) noexcept {
+    try {
+        std::string m;
+        if (npos == 1) {
+            const Value& a0 = argv[0];
+            if (a0.isObj() && a0.u.obj->type == ObjType::Str)
+                m = a0.as<StrObj>()->s;
+            else
+                m = strValue(a0);
+        } else if (npos > 1) {
+            m = "(";
+            for (uint16_t i = 0; i < npos; i++) {
+                if (i) m += ", ";
+                m += reprValue(argv[i]);
+            }
+            m += ")";
+        }
+        Value exc(new ExceptionObj(cls->name, std::move(m)));
+        finishJitCall(st, funcIdx, funcIdx + (size_t)npos + 1, exc);
+        return 0;
+    } catch (RaisedException& e) {
+        jitStoreRaisedError(e.exc, e.text);
+        return -1;
+    } catch (XError& e) {
+        jitStorePlainError(e.what());
+        return -1;
+    }
+}
+
 // 通用冷回退守卫（捕获脚本/原生抛出的 C++ 异常并转 JIT 错误状态，不向上抛）
 static __attribute__((noinline)) JitWord callNoKwSlowGuarded(VM* vm, Frame* frame, size_t n,
                                                            uint16_t npos, bool isMethod) noexcept {
@@ -2816,6 +2860,48 @@ static inline __attribute__((always_inline, no_stack_protector)) JitWord callNoK
     return callNoKwSlowGuarded(vm, frame, n, npos, IsMethod);
 }
 
+// 扩展池化 JIT 帧（n_free 闭包或 excTable 函数）的独立 noinline 入口：
+// 复用极简帧池避免 FramePool/locals resize/derefs 拷贝；curExc/extDerefs 归还时清理。
+static __attribute__((noinline, no_stack_protector)) JitWord callJitExtended(
+        VM* vm, Frame* frame, FuncObj* f, const Value* argv,
+        size_t funcIdx, size_t npos) noexcept {
+    const IRFunc& irf = *f->fn;
+    if (__builtin_expect(f->ownerProg != VM::prog || npos != (size_t)irf.n_params ||
+                         f->cells.size() != (size_t)irf.n_free ||
+                         VM::inGoroutine || !vm->jit || !vm->jit->enabled ||
+                         VM::callDepth >= VM::MAX_CALL_DEPTH, 0)) {
+        const size_t n = funcIdx + npos + 1;
+        return callJitFallbackGuarded(vm, frame->stack, funcIdx, n, f, argv, npos) < 0 ? -1 : 0;
+    }
+    auto& cs = VM::callStack;
+    ++VM::callDepth;
+    Frame* fp = jitPoolGet();
+    const size_t nLocals = (size_t)irf.n_locals;
+    const size_t stackNeed = f->jitSlots;
+    if (__builtin_expect(!fp || fp->locals.size() != nLocals || fp->stack.size() < stackNeed, 0))
+        fp = jitPrepFrameSlow(fp, nLocals, stackNeed);
+    fp->fn = &irf;
+    fp->module = f->module;
+    Value* __restrict locs = fp->locals.data();
+    for (size_t i = 0; i < npos; i++) {
+        locs[i].tag = argv[i].tag;
+        locs[i].u = argv[i].u;
+        if (__builtin_expect(locs[i].tag == TAG_OBJ, 0)) locs[i].u.obj->incref();
+    }
+    fp->extDerefs = irf.n_free ? f->cells.data() : nullptr;
+    cs.push_back(fp);
+    Value jret;
+    int r = ((JitFn)f->jitEntry)(vm, fp, &jret);
+    cs.pop_back();
+    --VM::callDepth;
+    jitPoolPutExt(fp, f->jitLiveStack);
+    if (__builtin_expect(r == 0, 1)) {
+        finishJitCall(frame->stack, funcIdx, funcIdx + npos + 1, jret);
+        return 0;
+    }
+    return jitColdExitNoThrow(vm, r);
+}
+
 // OP_CALL 静态栈深专用入口（合并单层 noinline 核心，无中间 C++ 包装函数）：
 // argv 指向第一个实参（argv[-1] 为被调槽，tag 已由机器码确认 TAG_OBJ），
 // 成功时结果直接写回被调槽并清理实参槽，返回 0；JIT 错误返回 -1；未执行回退解释器 callFast。
@@ -2876,10 +2962,17 @@ extern "C" __attribute__((noinline, no_stack_protector)) JitWord lax_jit_call_ar
             }
         }
         if (__builtin_expect(f->fn != nullptr, 1) && !f->native) {
+            if (f->jitExt && f->jitEntry != nullptr)
+                return callJitExtended(vm, frame, f, argv, funcIdx, npos);
             const size_t n = funcIdx + npos + 1;
             auto& st = frame->stack;
             return callJitFallbackGuarded(vm, st, funcIdx, n, f, argv, npos) < 0 ? -1 : 0;
         }
+    }
+    if (callable.u.obj->type == ObjType::Class) {
+        auto* cls = callable.as<ClassObj>();
+        if (cls->builtinExc)
+            return callBuiltinExcGuarded(frame->stack, funcIdx, (uint16_t)npos, argv, cls);
     }
     // 通用慢回退（非 Func 对象、原生函数、参数个数不匹配等）：
     // 转为等效 lax_jit_call_pos 结果判定：>=0 为新的 sp 字节偏移（>=16，恒成功）。
