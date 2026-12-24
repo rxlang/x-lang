@@ -58,6 +58,7 @@
 //   8. 生成后的代码不再拷贝到别处（避免相对 call 在搬移后失效），
 //      直接使用 SLJIT 分配的可执行内存。
 
+#include <functional>
 #include "jit.h"
 #include "vm.h"
 
@@ -207,7 +208,29 @@ public:
     struct PendingJump { sljit_jump* jump; size_t label; };
     std::vector<PendingJump> pending;
 
+    int spSlots = 0;
+    bool spDirty = false;
+    // 延迟到函数末尾发射的冷代码块（慢路径），避免冷块打断热代码直线布局
+    std::vector<std::function<void()>> deferredCold;
+
     bool supportsNative64() const override { return native64; }
+
+    void setStackDepth(int slots) override {
+        if (slots >= 0) {
+            spSlots = slots;
+            spDirty = true;
+        } else {
+            ensureSpReg();
+            spSlots = -1;
+            spDirty = false;
+        }
+    }
+    void ensureSpReg() {
+        if (spDirty && spSlots >= 0) {
+            op1(SLJIT_MOV, R_SP, 0, SLJIT_IMM, (sljit_sw)spSlots * 16);
+            spDirty = false;
+        }
+    }
 
     SljitAssembler() {
         c = sljit_create_compiler(nullptr);
@@ -228,6 +251,7 @@ public:
     void bind(size_t label) override {
         if (!c || label >= slabels.size()) return;
         if (!slabels[label]) slabels[label] = sljit_emit_label(c);
+        spDirty = true;
     }
     void addJump(sljit_jump* j, size_t label) {
         if (j) pending.push_back({j, label});
@@ -303,21 +327,36 @@ public:
 
     // ---- 栈槽地址 ----
     void topAddr(sljit_s32 dst) {          // 栈顶槽（b）
-        op2(SLJIT_ADD, dst, 0, R_STACK, 0, R_SP, 0);
-        op2(SLJIT_SUB, dst, 0, dst, 0, SLJIT_IMM, 16);
+        if (spSlots >= 1) {
+            op2(SLJIT_ADD, dst, 0, R_STACK, 0, SLJIT_IMM, (sljit_sw)(spSlots - 1) * 16);
+        } else {
+            ensureSpReg();
+            op2(SLJIT_ADD, dst, 0, R_STACK, 0, R_SP, 0);
+            op2(SLJIT_SUB, dst, 0, dst, 0, SLJIT_IMM, 16);
+        }
     }
     void aAddr(sljit_s32 dst) {            // a（次栈顶）
-        op2(SLJIT_ADD, dst, 0, R_STACK, 0, R_SP, 0);
-        op2(SLJIT_SUB, dst, 0, dst, 0, SLJIT_IMM, 32);
+        if (spSlots >= 2) {
+            op2(SLJIT_ADD, dst, 0, R_STACK, 0, SLJIT_IMM, (sljit_sw)(spSlots - 2) * 16);
+        } else {
+            ensureSpReg();
+            op2(SLJIT_ADD, dst, 0, R_STACK, 0, R_SP, 0);
+            op2(SLJIT_SUB, dst, 0, dst, 0, SLJIT_IMM, 32);
+        }
     }
     void bAddr(sljit_s32 dst) { topAddr(dst); }   // b（栈顶）
-    // 清空一个栈槽（所有权已转移或已释放）
+    // 清空一个栈槽（所有权已转移或已释放）：Value 析构只看 tag==TAG_OBJ，payload 无需清零
     void clearSlot(sljit_s32 addrReg) {
         storeImm(addrReg, 0, JIT_TAG_NONE);
-        storeImm(addrReg, 8, 0);
     }
-    void pushSlot() { op2(SLJIT_ADD, R_SP, 0, R_SP, 0, SLJIT_IMM, 16); }
-    void popSlot()  { op2(SLJIT_SUB, R_SP, 0, R_SP, 0, SLJIT_IMM, 16); }
+    void pushSlot() {
+        if (spSlots >= 0) { spSlots++; spDirty = true; }
+        else op2(SLJIT_ADD, R_SP, 0, R_SP, 0, SLJIT_IMM, 16);
+    }
+    void popSlot() {
+        if (spSlots >= 0) { spSlots--; spDirty = true; }
+        else op2(SLJIT_SUB, R_SP, 0, R_SP, 0, SLJIT_IMM, 16);
+    }
 
     // ---------------------------------------------------------------- refcount
     // 内联引用计数增减（对应 E6）。
@@ -364,6 +403,7 @@ public:
     // 全局变量读写：lax_jit_load_global / lax_jit_store_global
     // 两者都把「当前 sp」传入并返回新的 sp（可能 ±1 槽）。
     void globalIo(const void* fn, int64_t nameIdx, size_t helperL) {
+        ensureSpReg();
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
         op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
@@ -371,6 +411,7 @@ public:
         callC(fn, SLJIT_ARGS4(W, W, W, W, W));
         jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
         op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+        spSlots = -1; spDirty = false;
     }
     void loadGlobal(uint32_t nameIdx, size_t helperL) override {
         if (!c) return;
@@ -395,6 +436,7 @@ public:
         (void)nameIdx;
         if (!c) return;
         if (!native64 || !ic) { jump(missL); return; }
+        const int entryD = spSlots;   // 入口栈深：模块命中分支 pushSlot 会改动 spSlots，兄弟分支绑定标签时必须恢复
         const GlobalLayout& G = globalLayout();
         JitGlobalIC probe;
         const sljit_sw offBuiltinVal = (sljit_sw)((const char*)&probe.builtinVal -
@@ -426,8 +468,7 @@ public:
         load64(T5, T1, G.icSlot);                     // &page->v[off]
         pushSlot();
         topAddr(T0);
-        moveValue(T0, 0, T5, 0, T1, T2);
-        load64(T1, T0, 0);
+        moveValue(T0, 0, T5, 0, T1, T2);   // T1=新 tag、T2=新 payload 已在寄存器
         size_t skipInc = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skipInc);
         load64(T2, T0, 8);
@@ -438,6 +479,7 @@ public:
 
         // ---- 内建名回退快路径：ic->builtinVal 非空，且当前模块页位图仍未定义该名 ----
         bind(bLtL);
+        setStackDepth(entryD);   // 恢复编译期栈深到入口值（前面模块命中分支已 pushSlot）
         load64(T2, T1, offBuiltinVal);                // builtinVal.tag
         jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, missL);
         op1(SLJIT_MOV, T0, 0, R_FRAME, 0);
@@ -548,6 +590,7 @@ public:
         (void)nameIdx;
         if (!c) return;
         if (!native64 || !ic) { jump(missL); return; }
+        const int entryD = spSlots;   // 入口栈深：容器方法命中分支 pushSlot 会改动 spSlots
         const GlobalLayout& G = globalLayout();
         const InstLayout& L = instLayout();
         // 实例原生属性缓存的字段偏移（按地址差计算，布局改动自动跟随）
@@ -587,6 +630,7 @@ public:
         // 结果 [func, None]：旧 recv 槽里的那份引用先 release 掉（常见路径内联减计数，
         // 不触发 icall），再把槽改写为 func（incref 一份）与新槽 None。
         bind(instL);
+        setStackDepth(entryD);   // 恢复入口栈深，确保 topAddr 指向 recv 槽而非兄弟分支的新栈顶
         topAddr(T0);
         load64(T1, T0, 0);
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, missL);
@@ -679,6 +723,7 @@ public:
     // 通用辅助指令：lax_jit_op(vm, frame, sp, (operand<<8)|op)
     void auxOp(uint32_t op, uint64_t operand, uint32_t ipOff, size_t helperL) override {
         if (!c) return;
+        ensureSpReg();
         storeImm(R_FRAME, (sljit_sw)g_ipOff, (sljit_sw)ipOff);
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
@@ -688,11 +733,13 @@ public:
         callC((const void*)&lax_jit_op, SLJIT_ARGS4(W, W, W, W, W));
         jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
         op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+        spSlots = -1; spDirty = false;
     }
 
     // 直连助手：fn 是 (VM*, Frame*, sp, operand) → newsp 的 C 函数
     void auxCall(void* fn, uint64_t operand, uint32_t ipOff, size_t helperL) override {
         if (!c) return;
+        ensureSpReg();
         storeImm(R_FRAME, (sljit_sw)g_ipOff, (sljit_sw)ipOff);
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
@@ -701,11 +748,13 @@ public:
         callC(fn, SLJIT_ARGS4(W, W, W, W, W));
         jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
         op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+        spSlots = -1; spDirty = false;
     }
 
     // for 循环：返回值 = (newsp << 1) | hasMore，-1 出错
     void forIter(uint32_t ipOff, size_t exitL, size_t helperL) override {
         if (!c) return;
+        ensureSpReg();
         storeImm(R_FRAME, (sljit_sw)g_ipOff, (sljit_sw)ipOff);
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
@@ -714,6 +763,7 @@ public:
         jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
         op2(SLJIT_AND, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
         op2(SLJIT_LSHR, R_SP, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+        spSlots = -1; spDirty = false;
         jumpIfImm(SLJIT_EQUAL, SLJIT_R1, 0, 0, exitL);
     }
 
@@ -752,19 +802,71 @@ public:
         if (!c) return;
         size_t doneL = newLabel();
         bool specialize = native64 && nkw == 0 && (op == OP_CALL || op == OP_CALL_METHOD);
+        if (specialize && op == OP_CALL && spSlots >= 0) {
+            const GlobalLayout& G = globalLayout();
+            const sljit_sw curD = spSlots;
+            const sljit_sw funcIdx = curD - (sljit_sw)npos - 1;
+            size_t nonObjL = newLabel(), intrinsicL = newLabel();
+            // 被调槽地址 = R_STACK + funcIdx*16（无需 ensureSpReg 物化 R_SP）
+            op2(SLJIT_ADD, T0, 0, R_STACK, 0, SLJIT_IMM, funcIdx * 16);
+            load64(T1, T0, 0);
+            jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, nonObjL);
+            loadObjPtr(T1, T0, 8);
+            op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM1(T1), G.objIntrinsic);
+            jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, 0, intrinsicL);
+            // 热路径：直接传 argv（R_STACK + (funcIdx+1)*16）、funcIdx、npos，返回 0 表示结果已写回被调槽
+            op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+            op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+            op2(SLJIT_ADD, SLJIT_R2, 0, R_STACK, 0, SLJIT_IMM, (funcIdx + 1) * 16);
+            op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (funcIdx << 16) | (sljit_sw)npos);
+            callC((const void*)&lax_jit_call_args, SLJIT_ARGS4(W, W, W, W, W));
+            jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, helperL);
+            // 静态栈深已精确已知，无需更新 R_SP（下次调用 C 助手前由 ensureSpReg 按 spSlots 生成）
+            jump(doneL);
+            // 非 OBJ 调用物：通用入口
+            bind(nonObjL);
+            ensureSpReg();
+            op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+            op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+            op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+            op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)npos);
+            callC((const void*)&lax_jit_call_pos, SLJIT_ARGS4(W, W, W, W, W));
+            jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+            jump(doneL);
+            bind(intrinsicL);
+            ensureSpReg();
+            op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+            op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+            op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+            op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM,
+                (sljit_sw)(((int64_t)ipOff << 8) | (int64_t)(op & 0xFF)));
+            callC((const void*)&lax_jit_intrinsic, SLJIT_ARGS4(W, W, W, W, W));
+            jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+            jump(doneL);
+            bind(doneL);
+            setStackDepth(curD - npos);   // OP_CALL npos 净栈效应：-(npos+1)+1 = -npos
+            return;
+        }
         if (specialize) {
             const GlobalLayout& G = globalLayout();
             const sljit_sw extra = (op == OP_CALL_METHOD) ? 2 : 1;
             const sljit_sw offBytes = (sljit_sw)(npos + nkw + extra) * 16;
             size_t genericL = newLabel();
             // callee 槽地址 = stackBase + sp - need*16
-            op2(SLJIT_ADD, T0, 0, R_STACK, 0, R_SP, 0);
-            op2(SLJIT_SUB, T0, 0, T0, 0, SLJIT_IMM, offBytes);
+            if (spSlots >= 0) {
+                op2(SLJIT_ADD, T0, 0, R_STACK, 0, SLJIT_IMM,
+                    (sljit_sw)((size_t)spSlots * 16) - offBytes);
+            } else {
+                ensureSpReg();
+                op2(SLJIT_ADD, T0, 0, R_STACK, 0, R_SP, 0);
+                op2(SLJIT_SUB, T0, 0, T0, 0, SLJIT_IMM, offBytes);
+            }
             load64(T1, T0, 0);
             jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, genericL);
             loadObjPtr(T1, T0, 8);
             op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM1(T1), G.objIntrinsic);
             jumpIfImm(SLJIT_EQUAL, T2, 0, 0, genericL);
+            ensureSpReg();
             op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
             op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
             op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
@@ -776,6 +878,7 @@ public:
             jump(doneL);
             bind(genericL);
         }
+        ensureSpReg();
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
         op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
@@ -792,6 +895,7 @@ public:
         jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);   // -1 → 错误出口
         op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
         if (specialize) bind(doneL);
+        spSlots = -1; spDirty = false;
     }
 
     // ---------------------------------------------------------------- 栈帧
@@ -819,6 +923,8 @@ public:
         op1(SLJIT_MOV, R_LOC, 0, SLJIT_MEM1(R_FRAME), (sljit_sw)(g_localsOff + g_dataOff));
         // sp = 0
         op1(SLJIT_MOV, R_SP, 0, SLJIT_IMM, 0);
+        spSlots = 0;
+        spDirty = false;
     }
 
     void ret() override {
@@ -926,8 +1032,7 @@ public:
         if (!c) return;
         pushSlot();
         topAddr(T0);
-        moveValue(T0, 0, R_LOC, (sljit_sw)(idx * 16), T1, T2);
-        load64(T1, T0, 0);          // tag（重新读，moveValue 已写入）
+        moveValue(T0, 0, R_LOC, (sljit_sw)(idx * 16), T1, T2);   // T1=tag、T2=Obj* 已就绪
         size_t skip = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
         op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);   // Obj*（32 位下低 32 位即指针；64 位下完整）
@@ -1325,6 +1430,45 @@ public:
         popSlot();      // 结果已在 a 槽；b 槽已由助手清空
     }
 
+    bool binaryArithFast(int op, uint32_t ipOff) override {
+        if (!c || !native64 || spSlots < 2) return false;
+        if (op != OP_BINARY_ADD && op != OP_BINARY_SUB && op != OP_BINARY_MUL) return false;
+        const int curD = spSlots;
+        const sljit_sw aOff = (sljit_sw)(curD - 2) * 16;
+        const sljit_sw bOff = (sljit_sw)(curD - 1) * 16;
+        size_t coldL = newLabel(), contL = newLabel();
+
+        // 主代码：仅 2 个 tag 判 INT + 整数算术 + 写回 a 槽 payload（直线落下，零跳转）
+        load64(T1, R_STACK, aOff);
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_INT, coldL);
+        load64(T1, R_STACK, bOff);
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_INT, coldL);
+        load64(T2, R_STACK, aOff + 8);
+        load64(T3, R_STACK, bOff + 8);
+        sljit_s32 iop = (op == OP_BINARY_ADD) ? SLJIT_ADD :
+                        (op == OP_BINARY_SUB) ? SLJIT_SUB : SLJIT_MUL;
+        op2(iop, T2, 0, T2, 0, T3, 0);
+        store64(R_STACK, aOff + 8, T2);
+        spSlots = curD - 1; spDirty = true;
+        bind(contL);
+        setStackDepth(curD - 1);
+
+        deferredCold.push_back([this, op, coldL, contL, ipOff, curD]() {
+            bind(coldL);
+            spSlots = curD; spDirty = true;
+            setIp(ipOff);
+            size_t intL = newLabel(), floatL = newLabel();
+            size_t helperL = newLabel(), doneColdL = newLabel();
+            binaryDispatch(op, intL, floatL, helperL);
+            bind(intL); setStackDepth(curD); binaryIntOp(op, helperL); jump(doneColdL);
+            bind(floatL); setStackDepth(curD); binaryFloatOp(op, helperL); jump(doneColdL);
+            bind(helperL); setStackDepth(curD); binaryHelper(op);
+            bind(doneColdL); setStackDepth(curD - 1);
+            jump(contL);
+        });
+        return true;
+    }
+
     // ---------------------------------------------------------------- 比较
     void compareDispatch(int op, size_t intL, size_t floatL, size_t helperL) override {
         if (!c) return;
@@ -1448,12 +1592,85 @@ public:
         popSlot();
     }
 
+    static sljit_s32 negateFcc(sljit_s32 cc) {
+        switch (cc) {
+            case SLJIT_ORDERED_EQUAL: return SLJIT_UNORDERED_OR_NOT_EQUAL;
+            case SLJIT_UNORDERED_OR_NOT_EQUAL: return SLJIT_ORDERED_EQUAL;
+            case SLJIT_ORDERED_LESS: return SLJIT_UNORDERED_OR_GREATER_EQUAL;
+            case SLJIT_UNORDERED_OR_GREATER_EQUAL: return SLJIT_ORDERED_LESS;
+            case SLJIT_ORDERED_GREATER: return SLJIT_UNORDERED_OR_LESS_EQUAL;
+            case SLJIT_UNORDERED_OR_LESS_EQUAL: return SLJIT_ORDERED_GREATER;
+            case SLJIT_ORDERED_GREATER_EQUAL: return SLJIT_UNORDERED_OR_LESS;
+            case SLJIT_UNORDERED_OR_LESS: return SLJIT_ORDERED_GREATER_EQUAL;
+            case SLJIT_ORDERED_LESS_EQUAL: return SLJIT_UNORDERED_OR_GREATER;
+            case SLJIT_UNORDERED_OR_GREATER: return SLJIT_ORDERED_LESS_EQUAL;
+            default: return cc;
+        }
+    }
+
+    bool compareBranchFused(int op, bool branchIfTrue, size_t target,
+                            uint32_t ipOff) override {
+        if (!c || !native64 || spSlots < 2) return false;
+        if (op != OP_COMPARE_LT && op != OP_COMPARE_LE && op != OP_COMPARE_GT &&
+            op != OP_COMPARE_GE && op != OP_COMPARE_EQ && op != OP_COMPARE_NE)
+            return false;
+        const int curD = spSlots;
+        const sljit_sw aOff = (sljit_sw)(curD - 2) * 16;
+        const sljit_sw bOff = (sljit_sw)(curD - 1) * 16;
+        size_t coldL = newLabel(), contL = newLabel();
+
+        load64(T1, R_STACK, aOff);
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_INT, coldL);
+        load64(T2, R_STACK, bOff);
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_INT, coldL);
+        load64(T3, R_STACK, aOff + 8);
+        load64(T4, R_STACK, bOff + 8);
+        if (op == OP_COMPARE_EQ || op == OP_COMPARE_NE) {
+            sljit_s32 cc = (op == OP_COMPARE_EQ)
+                ? (branchIfTrue ? SLJIT_EQUAL : SLJIT_NOT_EQUAL)
+                : (branchIfTrue ? SLJIT_NOT_EQUAL : SLJIT_EQUAL);
+            addJump(sljit_emit_cmp(c, cc, T3, 0, T4, 0), target);
+        } else {
+            sljit_s32 cc = 0;
+            switch (op) {
+                case OP_COMPARE_LT: cc = SLJIT_ORDERED_LESS; break;
+                case OP_COMPARE_LE: cc = SLJIT_ORDERED_LESS_EQUAL; break;
+                case OP_COMPARE_GT: cc = SLJIT_ORDERED_GREATER; break;
+                default:            cc = SLJIT_ORDERED_GREATER_EQUAL; break;
+            }
+            if (!branchIfTrue) cc = negateFcc(cc);
+            // 与 compareIntOp 一致：两个 int64 先转 double 再按 IEEE 比较
+            sljit_emit_fop1(c, SLJIT_CONV_F64_FROM_SW, F0, 0, T3, 0);
+            sljit_emit_fop1(c, SLJIT_CONV_F64_FROM_SW, F1, 0, T4, 0);
+            addJump(sljit_emit_fcmp(c, cc, F0, 0, F1, 0), target);
+        }
+        // 两槽均为 INT：无引用可释放，直接静态减 2 槽
+        spSlots = curD - 2; spDirty = true;
+        bind(contL);
+        setStackDepth(curD - 2);
+
+        deferredCold.push_back([this, op, branchIfTrue, target, coldL, contL, ipOff, curD]() {
+            bind(coldL);
+            spSlots = curD; spDirty = true;
+            setIp(ipOff);
+            compareHelper(op);
+            const sljit_sw resOff = (sljit_sw)(curD - 2) * 16;
+            load64(T1, R_STACK, resOff + 8);
+            jumpIfImm(branchIfTrue ? SLJIT_EQUAL : SLJIT_NOT_EQUAL, T1, 0, 1, target);
+            jump(contL);
+        });
+        return true;
+    }
+
     // ---------------------------------------------------------------- 生成
     void* finalize() override {
         if (!c) return nullptr;
         if (!ok) { if (getenv("LAX_JIT_DUMP")) fprintf(stderr, "[sljit] finalize: ok==false\n"); return nullptr; }
         bind(errLabel);        // 错误出口标签
         errorExit();
+        // errorExit 以 return 结尾，不会落进冷块；每个冷块内部也均以 jump 收尾。
+        for (auto& fn : deferredCold) fn();
+        deferredCold.clear();
         for (auto& pj : pending) {
             if (pj.label < slabels.size() && slabels[pj.label])
                 sljit_set_label(pj.jump, slabels[pj.label]);

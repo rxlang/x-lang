@@ -8,6 +8,15 @@
 
 namespace lax {
 
+// 热路径 TLS 模型：主可执行文件内定义的 thread_local 用 local-exec，
+// 直接生成单条 %fs:offset 寻址，避免 general-dynamic 的 GOT 加载与 __tls_init 检查。
+// 注意：仅用于直接链入主可执行文件/测试二进制的目标；dlopen 插件只经 C API 访问宿主。
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#define LAX_TLS_IE __attribute__((tls_model("local-exec")))
+#else
+#define LAX_TLS_IE
+#endif
+
 // 执行帧
 struct Frame {
     const IRFunc* fn = nullptr;
@@ -252,7 +261,7 @@ public:
     //
     // 变成每线程一份以后：主线程有主线程的"当前程序"，每个 goroutine
     // 线程进入时继承创建者的程序，之后各自的切换互不可见。
-    static thread_local const IRProgram* prog;
+    static thread_local LAX_TLS_IE const IRProgram* prog;
     std::vector<std::string> argv;        // 命令行参数（sys.argv）
     // 活动帧（回溯）——thread_local：goroutine 线程各自独立
     static thread_local std::vector<Frame*> callStack;
@@ -263,7 +272,7 @@ public:
     // 上限值取决于**每帧的真实栈开销**：AddressSanitizer 会给每个栈帧加
     // 红区并禁用部分优化，单帧可达数 KB，8MB 栈撑不到 2000 层（实测直接
     // stack-overflow，比不设限还糟）。所以 sanitizer 构建下收紧到 600。
-    static thread_local int callDepth;
+    static thread_local LAX_TLS_IE int callDepth;
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
     static constexpr int MAX_CALL_DEPTH = 600;
 #elif defined(__has_feature)
@@ -277,7 +286,7 @@ public:
 #endif
     // goroutine 标志必须是 thread_local：若为普通成员，跨线程读写本身即数据竞争，
     // 且主线程的值会被子线程误读，导致子线程错误地启用 JIT 并写入共享引擎。
-    static thread_local bool inGoroutine;   // goroutine 内禁用 JIT
+    static thread_local LAX_TLS_IE bool inGoroutine;   // goroutine 内禁用 JIT
     // 模块加载锁（goroutine 安全）。
     // 用 recursive_mutex：模块 A 的代码里 import B，B 又 import A 时同线程重入；
     // 之前它是 std::mutex 且**从未被使用**，goroutine 里 import 直接并发写

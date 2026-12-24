@@ -730,3 +730,80 @@ ROUNDS=5 bench/compare_py.sh                # 与 CPython 的 11 项对照
   `strings_exceptions.x`、`concurrency_api.x`、`peg_parser.x` 以及 5 个专项基准，
   在默认 JIT、`--no-jit`、`--jit-threshold 1`、`--jit-threshold 0` 四种模式下共运行
   68 次，0 失败。
+
+## 10. fib 递归调用专项继续优化（2026-12-24）
+
+目标：在 `09ae816`（`fib` JIT 净约 23.5ms）基础上继续压缩 `fib(27)` 纯递归（约 63.5 万次
+调用，无异常表、全部走 JIT）的调用胶水与生成码开销。
+
+### 10.1 前后基准（同机交替对比基线 `09ae816`）
+
+`fib J` 为扣除约 1.3ms 启动开销后的 `fib(27)` 净耗时；`fib30` 为 `/tmp` 放大脚本连续执行
+30 次 `fib(27)` 的总 wall 时间（降低毫秒级测量噪声）。
+
+| 指标 | 基线 `09ae816` | 本轮 | 提升 |
+| --- | --- | --- | --- |
+| `fib(27)` JIT 净耗时（min） | 23.5 ms | **12.8 ms**（原始 wall 25.0→14.1ms） | **1.84×** |
+| `fib30` JIT 总耗时 | 683 ms | **353 ms** | **1.93×** |
+| `fib(27)` 解释器 `--no-jit` | ~58.4 ms | ~59 ms（±1–2% 布局波动） | 1.0× |
+| 与 CPython 对比（`fib(27)` 净 / `fib30`） | 净约 19.5ms，约为 CPython 0.85× | 净约 12.8ms（**快 1.5×**）；`fib30` 353ms vs CPython 586ms（**快 1.66×**） | — |
+
+顺带收益（同一套 JIT 生成码与调用快路径作用于所有可 JIT 函数，全 19 个基准输出在基线、
+默认 JIT、`--jit-threshold 1`、`--no-jit` 下逐字节一致）：
+
+- `arith` JIT：41.8 → 17.1ms（**2.44×**）；`call` JIT：78.8 → 43.7ms（**1.80×**）。
+- `attr` 1.38×、`method` 1.19×、`cordis` 1.17×、`closure` 1.14×、`dict` 1.12×、`box` 1.10×、
+  `foriter` 1.10×，其余 JIT 基准无回退，解释器模式整体持平。
+
+### 10.2 主要实现
+
+- **生成码静态值栈深度跟踪（`jit.cpp` / `jit_sljit.cpp`）**
+  - 新增 `computeStackDepths` 在编译期传播每条字节码入口的精确栈深（`depthAt[ip]`），经
+    `Assembler::setStackDepth` 下发给后端；`SljitAssembler` 用 `spSlots` 跟踪当前编译期槽深，
+    只有调用 C 助手前才由 `ensureSpReg()` 把 `R_SP` 懒同步为 `spSlots*16`。
+  - 静态模式下 `pushSlot`/`popSlot` 零机器指令，`topAddr`/`aAddr` 直接单条 `R_STACK + 常量`
+    `lea`；`clearSlot` 只写 `tag = TAG_NONE`（`Value` 析构只看 `tag`）。
+  - **内联整数算术快路径 `binaryArithFast`**（`ADD/SUB/MUL`）：主代码只读两槽 tag 判
+    `TAG_INT`、一次算术指令并只写结果 tag 未变的 payload，不满足条件才跳到 `deferredCold`
+    延迟到函数尾部集中发射的冷块（`setIp` + 原完整慢路径）。热路径不再被慢路径块与
+    `frame->ip` 写入打断。
+  - **融合比较跳转 `compareBranchFused`**：`COMPARE` 紧邻 `JUMP_IF_FALSE`/`JUMP_IF_TRUE`
+    时合并为一次内联两整数判 tag + 比较跳转（EQ/NE 直接整数 cmp，大小比较与解释器
+    `compareIntOp` 一致转 double 后按 IEEE `fcmp` 条件码比较），结果不再落布尔对象回读再判。
+  - `LOAD_GLOBAL`/`STORE_GLOBAL`/`OP_CALL` 去掉每点独立的 `errorExit` 与冗余跳转/重读，统一跳
+    `a->errLabel`；`setIp` 从标量二元/比较主路径移入冷助手分支；IC 命中加载去掉 `moveValue`
+    已读出的冗余 tag/payload 重读。
+- **极简 JIT 调用专用帧池与 `jitSimple` 快路径（`obj.h` / `vm.cpp`）**
+  - `FuncObj` 缓存 `jitSimple`（`n_cells==0`、`n_free==0`、无泛型参数/异常表/vararg/kwonly/
+    generator，且 `nkw` 参数匹配等静态条件满足）与 `jitLiveStack`（精确峰值栈深，
+    `JitEngine::exactMaxStack`）。
+  - 专用极简帧池用 **POD 裸指针数组 + 标量计数** 的 `local-exec` TLS（`g_jitFreeFrames` /
+    `g_jitFreeCount`）：零常量初始化，无 `__tls_init` 守卫与 TLS 初始化包装函数调用；归还帧
+    只扫描 `jitLiveStack` 个栈槽与 `locals` 中的 `TAG_OBJ` 项，非对象槽零写内存，不做通用
+    `FramePool::put` 的 6 个 vector 清理。
+  - `lax_jit_call_args(vm, frame, argv, packedIdxNpos)`：**单层 `noinline` `noexcept`**
+    专用入口（参数打包进第 4 个参数以适配 SLJIT 4 参数上限），静态栈深下由机器码直接算
+    `argv` 地址传入（无需物化 `R_SP`），成功时结果直接写回 `argv[-1]` 被调槽并清理实参槽。
+    热层整体 `noexcept` + `no_stack_protector`，把 `try/catch`、`RecursionError`、原生
+    `FuncObj`/`callFast` 回退与 `backtrace` 全部隔离进独立 `noinline` 冷函数，消除 EH 栈展开
+    元数据、canary 与大栈帧溢出。`OP_CALL` 机器码内联完成 `TAG_OBJ` + `jitIntrinsic` 判定后，
+    非内建函数直连该入口。
+  - `VM::callDepth`/`VM::prog`/`VM::inGoroutine` 等 3 个平凡初始化标量 TLS 用
+    `tls_model("local-exec")` 消除 `-fPIC` 默认 general-dynamic 的 GOT 寻址（非平凡构造的
+    `VM::callStack` 保持原模型以免扰动解释器巨型 `execute` 布局）。
+- **修复：IC 兄弟分支内部标签的编译期栈深恢复**
+  - `loadGlobalIC` 的模块命中分支会执行 `pushSlot()`（`spSlots + 1`），随后的内建回退分支
+    标签 `bLtL` 和 `loadMethodIC` 的实例属性缓存标签 `instL` 若未重置 `spSlots` 到入口深度，
+    内联 `pushSlot`/`topAddr` 会把值写到错误的栈槽（表现为 `len`/`print` 第二次调用时栈顶残留
+    `None` 报 `'NoneType' 不可调用`）。修复为入口保存 `entryD`，在两个兄弟分支标签 `bind` 后
+    立即 `setStackDepth(entryD)`；并在 `tests/jit_semantics.x` 加入多轮内建全局 IC 调用与
+    双形态方法 IC 交替回归用例（纳入 JIT 三模式逐字节一致性门禁）。
+
+### 10.3 验证
+
+- `make test`：全绿（单元测试 + 48 个功能测试 + 包机制/ffi/回溯/反汇编位置表 + 41 个文件的
+  默认 JIT / `--jit-threshold 1` / `--no-jit` 三模式输出逐字节一致）。
+- 独立 ASan+UBSan（`address,undefined`，`-O1`）构建下对 9 个测试脚本与 5 个基准在
+  默认 JIT / `--no-jit` / `--jit-threshold 1` / `--jit-threshold 0` 下运行：默认 JIT 模式全部
+  通过且无 ASan/UBSan 报告（`fixes.x --no-jit` 纯解释器深递归在 ASan 单帧放大下触发既有栈上限
+  溢出，与本改动无关，`make test-asan` 默认 JIT 门禁项全通过）。

@@ -1185,6 +1185,58 @@ static int computeMaxStack(const IRFunc& fn) {
     return maxDepth + 8;   // 余量
 }
 
+size_t JitEngine::exactMaxStack(const IRFunc* fn) { return computeMaxStack(*fn) - 8; }
+
+// 计算每条字节码指令入口处的精确栈深（不可达字节位置为 -1）。
+// 合法栈式字节码在同一指令的所有前驱边栈深一致，因此可直接下发给后端
+// 折叠槽寻址；未知（-1）时后端退回动态 R_SP。
+static std::vector<int> computeStackDepths(const IRFunc& fn) {
+    const auto& code = fn.code;
+    std::vector<int> depth(code.size() + 1, -1);
+    depth[0] = 0;
+    std::vector<size_t> work{0};
+    while (!work.empty()) {
+        size_t ip = work.back();
+        work.pop_back();
+        int cur = depth[ip];
+        while (ip < code.size()) {
+            DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
+            if (d.op == OP__COUNT) break;
+            int after = cur + insnStackEffect(d, code.data(), ip);
+            if (after < 0) after = 0;
+            size_t fall = ip + d.length;
+            bool isCond = (d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
+                           d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
+                           d.op == OP_FOR_ITER);
+            auto visit = [&](size_t tgt, int tdepth) {
+                if (tdepth < 0 || tdepth > 4096) return;
+                if (tgt < depth.size() && depth[tgt] == -1) {
+                    depth[tgt] = tdepth;
+                    work.push_back(tgt);
+                }
+            };
+            if (isCond) {
+                int tgtDepth = after;
+                if (d.op == OP_FOR_ITER) tgtDepth = cur - 1;
+                if (d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP) tgtDepth = cur;
+                visit(fall + (size_t)d.i32a, tgtDepth);
+                visit(fall, after);
+            } else if (d.op == OP_RETURN) {
+                visit(fall, 0);
+                break;
+            } else if (d.op == OP_JUMP) {
+                visit(fall + (size_t)d.i32a, after);
+                break;
+            }
+            ip = fall;
+            cur = after;
+            if (ip < depth.size() && depth[ip] != -1) break;
+            if (ip < depth.size()) depth[ip] = cur;
+        }
+    }
+    return depth;
+}
+
 // ---------------------------------------------------------------- 编译
 namespace {
 
@@ -1231,6 +1283,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
     }
 
     int maxStack = computeMaxStack(fn);
+    std::vector<int> depthAt = computeStackDepths(fn);
     if (getenv("LAX_JIT_DUMP"))
         fprintf(stderr, "[jit] %s code=%zu maxStack=%d\n", fn.name.c_str(), fn.code.size(), maxStack);
     Assembler* a = createAssembler();
@@ -1263,9 +1316,11 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
     while (ip < code.size()) {
         auto it = ipLabel.find(ip);
         if (it != ipLabel.end()) a->bind(it->second);
+        a->setStackDepth(depthAt[ip]);
 
         DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
         if (d.op == OP__COUNT) { ok = false; break; }
+        size_t advance = d.length;
 
         switch (d.op) {
             case OP_PUSH_CONST: {
@@ -1285,52 +1340,56 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             }
             case OP_LOAD_LOCAL: a->pushLocal(d.u16a); break;
             case OP_LOAD_GLOBAL: {
-                // 快路径：生成码内联「模块 + 页 + 位图」三连判定后直接取值
+                // 快路径：生成码内联「模块 + 页 + 位图」三连判定后直接取值；
+                // 慢路径/IC 回填助手与 miss 落空共用同一个 doneL，错误直接跳全局 errLabel。
                 JitGlobalIC* gic = nGlobalIC ? &gics[gicNext++] : nullptr;
-                size_t errL = a->newLabel(), doneL = a->newLabel();
+                size_t doneL = a->newLabel();
                 if (gic) {
                     gic->nameIdx = d.u32a;
                     size_t missL = a->newLabel();
                     a->loadGlobalIC(d.u32a, gic, missL, doneL);
                     a->bind(missL);
+                    a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_load_global_ic, (uint64_t)(uintptr_t)gic,
-                               (uint32_t)(ip + 1), errL);
+                               (uint32_t)(ip + 1), a->errLabel);
                 } else {
                     a->setIp((uint32_t)(ip + 1));
-                    a->loadGlobal(d.u32a, errL);
+                    a->loadGlobal(d.u32a, a->errLabel);
                 }
-                a->jump(doneL);
-                a->bind(errL); a->errorExit();
                 a->bind(doneL);
+                a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] + 1);
                 break;
             }
             case OP_STORE_GLOBAL: {
-                size_t errL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                a->storeGlobal(d.u32a, errL);
-                a->jump(doneL);
-                a->bind(errL); a->errorExit();
-                a->bind(doneL);
+                a->storeGlobal(d.u32a, a->errLabel);
+                a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] - 1);
                 break;
             }
             case OP_STORE_LOCAL: a->storeLocal(d.u16a); break;
             case OP_POP: a->pop(); break;
             case OP_DUP: a->dup(); break;
 
-            case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL:
+            case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL: {
+                if (a->binaryArithFast(d.op, (uint32_t)(ip + 1))) break;
+                [[fallthrough]];
+            }
             case OP_BINARY_DIV: case OP_BINARY_MOD: case OP_BINARY_FLOORDIV:
             case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
             case OP_BINARY_BAND: case OP_BINARY_BOR: case OP_BINARY_BXOR:
             case OP_BINARY_POW: {
-                a->setIp((uint32_t)(ip + 1));
                 if (a->supportsNative64()) {
                     size_t intL = a->newLabel(), floatL = a->newLabel();
                     size_t helperL = a->newLabel(), doneL = a->newLabel();
+                    const int curD = depthAt[ip], afterD = (curD < 0 ? -1 : curD - 1);
                     a->binaryDispatch(d.op, intL, floatL, helperL);
-                    a->bind(intL); a->binaryIntOp(d.op, helperL); a->jump(doneL);
-                    a->bind(floatL); a->binaryFloatOp(d.op, helperL); a->jump(doneL);
-                    a->bind(helperL); a->binaryHelper(d.op);
-                    a->bind(doneL);
+                    a->bind(intL); a->setStackDepth(curD);
+                    a->binaryIntOp(d.op, helperL); a->jump(doneL);
+                    a->bind(floatL); a->setStackDepth(curD);
+                    a->binaryFloatOp(d.op, helperL); a->jump(doneL);
+                    a->bind(helperL); a->setStackDepth(curD);
+                    a->setIp((uint32_t)(ip + 1)); a->binaryHelper(d.op);
+                    a->bind(doneL); a->setStackDepth(afterD);
                 } else {
                     // 32 位：寄存器无法承载 int64/double，直接走 C 助手
                     a->binaryHelper(d.op);
@@ -1340,15 +1399,32 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_COMPARE_EQ: case OP_COMPARE_NE:
             case OP_COMPARE_LT: case OP_COMPARE_LE:
             case OP_COMPARE_GT: case OP_COMPARE_GE: {
-                a->setIp((uint32_t)(ip + 1));
+                // 融合紧随其后的条件跳转：不物化 TAG_BOOL 栈槽，直接按比较结果跳转
+                size_t nextIp = ip + d.length;
+                if (a->supportsNative64() && depthAt[ip] >= 2 && nextIp < code.size()) {
+                    DecodedInsn nd = decodeInsn(code.data(), code.size(), nextIp);
+                    if (nd.op == OP_JUMP_IF_FALSE || nd.op == OP_JUMP_IF_TRUE) {
+                        auto lit = ipLabel.find(nextIp + nd.length + nd.i32a);
+                        if (lit != ipLabel.end() &&
+                            a->compareBranchFused(d.op, nd.op == OP_JUMP_IF_TRUE,
+                                                  lit->second, (uint32_t)(ip + 1))) {
+                            advance = nextIp + nd.length - ip;
+                            break;
+                        }
+                    }
+                }
                 if (a->supportsNative64()) {
                     size_t intL = a->newLabel(), floatL = a->newLabel();
                     size_t helperL = a->newLabel(), doneL = a->newLabel();
+                    const int curD = depthAt[ip], afterD = (curD < 0 ? -1 : curD - 1);
                     a->compareDispatch(d.op, intL, floatL, helperL);
-                    a->bind(intL); a->compareIntOp(d.op); a->jump(doneL);
-                    a->bind(floatL); a->compareFloatOp(d.op); a->jump(doneL);
-                    a->bind(helperL); a->compareHelper(d.op);
-                    a->bind(doneL);
+                    a->bind(intL); a->setStackDepth(curD);
+                    a->compareIntOp(d.op); a->jump(doneL);
+                    a->bind(floatL); a->setStackDepth(curD);
+                    a->compareFloatOp(d.op); a->jump(doneL);
+                    a->bind(helperL); a->setStackDepth(curD);
+                    a->setIp((uint32_t)(ip + 1)); a->compareHelper(d.op);
+                    a->bind(doneL); a->setStackDepth(afterD);
                 } else {
                     a->compareHelper(d.op);
                 }
@@ -1360,10 +1436,11 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     size_t intL = a->newLabel(), floatL = a->newLabel();
                     size_t helperL = a->newLabel(), doneL = a->newLabel();
                     a->unaryNegDispatch(intL, floatL, helperL);
-                    a->bind(intL); a->unaryNegIntOp(); a->jump(doneL);
-                    a->bind(floatL); a->unaryNegFloatOp(); a->jump(doneL);
-                    a->bind(helperL); a->unaryNegHelper();
-                    a->bind(doneL);
+                    const int curD = depthAt[ip];
+                    a->bind(intL); a->setStackDepth(curD); a->unaryNegIntOp(); a->jump(doneL);
+                    a->bind(floatL); a->setStackDepth(curD); a->unaryNegFloatOp(); a->jump(doneL);
+                    a->bind(helperL); a->setStackDepth(curD); a->unaryNegHelper();
+                    a->bind(doneL); a->setStackDepth(curD);
                 } else {
                     a->unaryNegHelper();
                 }
@@ -1377,8 +1454,8 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     size_t helperL = a->newLabel(), doneL = a->newLabel();
                     a->unaryPosDispatch(helperL);
                     a->jump(doneL);
-                    a->bind(helperL); a->unaryPosHelper();
-                    a->bind(doneL);
+                    a->bind(helperL); a->setStackDepth(depthAt[ip]); a->unaryPosHelper();
+                    a->bind(doneL); a->setStackDepth(depthAt[ip]);
                 } else {
                     a->unaryPosHelper();
                 }
@@ -1414,10 +1491,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     ic->nameIdx = d.u32a;
                     size_t missL = a->newLabel(), doneL = a->newLabel();
                     a->loadAttrIC(d.u32a, ic, missL, doneL);
-                    a->bind(missL);
+                    a->bind(missL); a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_load_attr_ic, (uint64_t)(uintptr_t)ic,
                                (uint32_t)(ip + 1), a->errLabel);
-                    a->bind(doneL);
+                    a->bind(doneL); a->setStackDepth(depthAt[ip]);
                 } else {
                     a->auxCall((void*)&lax_jit_load_attr, d.u32a, (uint32_t)(ip + 1), a->errLabel);
                 }
@@ -1429,10 +1506,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     ic->nameIdx = d.u32a;
                     size_t missL = a->newLabel(), doneL = a->newLabel();
                     a->storeAttrIC(d.u32a, ic, missL, doneL);
-                    a->bind(missL);
+                    a->bind(missL); a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_store_attr_ic, (uint64_t)(uintptr_t)ic,
                                (uint32_t)(ip + 1), a->errLabel);
-                    a->bind(doneL);
+                    a->bind(doneL); a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] - 2);
                 } else {
                     a->auxCall((void*)&lax_jit_store_attr, d.u32a, (uint32_t)(ip + 1), a->errLabel);
                 }
@@ -1444,10 +1521,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                     mic->nameIdx = d.u32a;
                     size_t missL = a->newLabel(), doneL = a->newLabel();
                     a->loadMethodIC(d.u32a, mic, missL, doneL);
-                    a->bind(missL);
+                    a->bind(missL); a->setStackDepth(depthAt[ip]);
                     a->auxCall((void*)&lax_jit_load_method_ic, (uint64_t)(uintptr_t)mic,
                                (uint32_t)(ip + 1), a->errLabel);
-                    a->bind(doneL);
+                    a->bind(doneL); a->setStackDepth(depthAt[ip] < 0 ? -1 : depthAt[ip] + 1);
                 } else {
                     // 未分配 IC（理论上不会出现：计数阶段必然已分配）时退回通用入口
                     a->auxCall((void*)&lax_jit_load_method, d.u32a, (uint32_t)(ip + 1),
@@ -1511,12 +1588,10 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 break;
             }
             case OP_CALL: case OP_CALL_METHOD: {
-                size_t errL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                a->callInsn(d.op, (uint32_t)ip, d.u16a, d.u16b, errL);
-                a->jump(doneL);
-                a->bind(errL); a->errorExit();
-                a->bind(doneL);
+                a->callInsn(d.op, (uint32_t)ip, d.u16a, d.u16b, a->errLabel);
+                a->setStackDepth(depthAt[ip] < 0 ? -1 :
+                                 depthAt[ip] + insnStackEffect(d, code.data(), ip));
                 break;
             }
             case OP_RETURN: a->ret(); break;
@@ -1528,7 +1603,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                         fn.name.c_str(), ip, opName(d.op));
             break;
         }
-        ip += d.length;
+        ip += advance;
     }
     if (!ok) return nullptr;
 
@@ -1542,6 +1617,7 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
         auto it = ipLabel.find(code.size());
         if (it != ipLabel.end()) {
             a->bind(it->second);
+            a->setStackDepth(0);
             a->pushConstNone();
             a->ret();               // *ret = None; return 0
         }

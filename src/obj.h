@@ -468,6 +468,10 @@ struct FuncObj : Obj {
     // 仅缓存正面结果（已编译的代码指针），JIT 关闭/不可编译时不会用到。
     void* jitEntry = nullptr;
     size_t jitSlots = 0;
+    // IR 静态条件满足极简 JIT 调用（无 cell/闭包自由变量/异常表/泛型/vararg 等），
+    // 在 tryExecJit 写入 jitEntry 时一并算出，免去每次调用逐个检查 IR 字段。
+    bool jitSimple = false;
+    size_t jitLiveStack = 0;    // 精确峰值栈深：极简帧归还池时只扫描这么多栈槽
     // 内建装箱类（Integer/Double/Boolean/String）的 __init__：只做
     // setAttr("value", arg)，构造快路径可直接内联而不必走 CallArgs/native 调用。
     bool boxInit = false;

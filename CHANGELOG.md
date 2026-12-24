@@ -4,6 +4,13 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-24（fib 递归调用专项继续优化与 JIT 静态栈深快路径）
+
+- **`fib` 与联动收益**：`fib(27)` JIT 净耗时由基线 `09ae816` 的约 23.5ms 降至 **12.8ms**（**1.84×**，原始 wall 25.0→14.1ms），30 次放大版 `fib30` 由 683ms 降至 **353ms**（**1.93×**）；净耗时比同机 CPython 快约 1.5×（`fib30` 快 1.66×）。联动收益：`arith` JIT 快 **2.44×**、`call` 快 **1.80×**、`attr` 1.38×、`method` 1.19×；全 19 个基准输出在基线与各 JIT 模式下逐字节一致，解释器模式整体持平。
+- **生成码静态栈深跟踪与直线整数快路径**：编译期计算每条字节码入口栈深并下发后端，静态模式下 `pushSlot`/`popSlot` 零指令、槽寻址直接 `R_STACK + 常量`（调用 C 助手前懒同步 `R_SP`），`clearSlot` 只清 tag；新增 `binaryArithFast`（`ADD/SUB/MUL` 内联两整数快路径）与 `compareBranchFused`（比较与紧邻条件跳转融合）把慢路径延迟到函数尾部 `deferredCold` 集中发射；`setIp` 移入冷块，精简全局 IC 与调用的重复跳转/重读。
+- **极简 JIT 帧池与单层调用入口**：`FuncObj` 缓存 `jitSimple` 与精确峰值栈深 `jitLiveStack`；新增零常量初始化的 POD `local-exec` TLS 定长帧池（无 `__tls_init` 包装调用、只扫描实际峰值槽位）；`OP_CALL` 对静态栈深且 `TAG_OBJ` 非内建内联函数直连单层 `noexcept` `lax_jit_call_args`（直接传 `argv` 与被调槽下标、结果直写父栈槽），配合 `no_stack_protector` 与冷路径 `noinline` 守卫消除热调用层的 EH/canary/溢出。`VM::callDepth`/`prog`/`inGoroutine` 标量 TLS 改 `local-exec` 寻址。
+- **修复与验证**：修复 `loadGlobalIC`/`loadMethodIC` 内联快路径中兄弟分支共享编译期 `spSlots` 未恢复导致内建函数/实例方法写错栈槽的问题，并在 `tests/jit_semantics.x` 增加回归断言。`make test` 全绿（含 41 个文件 JIT 三模式逐字节一致）；ASan+UBSan 独立构建多模式抽检无新增内存错误/UB。详见 `docs/PERF.md` §10。
+
 ### 2026-12-23（五基准继续专项优化：fib / exc / bgraph / cordis / box）
 
 与基线提交 `3e707d6` 做同机交替对比（11 轮取最小、扣除约 1ms 启动开销）：

@@ -119,6 +119,10 @@ JitWord lax_jit_call(VM* vm, Frame* frame, JitWord spBytes, JitWord packed);
 // nkw == 0 的 OP_CALL / OP_CALL_METHOD 专用入口（npos 直接由生成码传入，
 // 不再从字节码读操作数；原生函数直连 + CallArgs 池化）。
 JitWord lax_jit_call_pos(VM* vm, Frame* frame, JitWord spBytes, JitWord npos);
+// OP_CALL 静态栈深专用入口：argv 指向第一个实参（argv[-1] 即被调槽），
+// 机器码已确认被调槽为 TAG_OBJ 且 jitIntrinsic == 0；返回 0 = 结果已写回被调槽，-1 = JIT 错误。
+// packedIdxNpos：低 16 位为 npos，其余高位为被调槽下标 funcIdx
+JitWord lax_jit_call_args(VM* vm, Frame* frame, const Value* argv, JitWord packedIdxNpos);
 JitWord lax_jit_call_method(VM* vm, Frame* frame, JitWord spBytes, JitWord npos);
 // 字符串常量压栈直连（直接写 JIT 定长栈槽 + 复用 strCache 缓存，绕过 lax_jit_op switch）。
 JitWord lax_jit_push_str_const(VM* vm, Frame* frame, JitWord spBytes, JitWord idx);
@@ -189,6 +193,10 @@ public:
     // 标签/跳转（不同后端的标签模型不同 → 全部为虚函数）
     virtual size_t newLabel() = 0;
     virtual void bind(size_t label) = 0;
+    // 通知后端当前指令边界处的精确静态栈深（单位：槽，16B/槽）。
+    // 后端据此把 push/pop 与槽寻址折叠成立即数偏移，省去对 R_SP 的反复加减；
+    // slots < 0 表示控制流未知处，后端退回动态 R_SP 寄存器模式。
+    virtual void setStackDepth(int slots) { (void)slots; }
 
     // ---- 必须实现的原语 ----
     virtual void prologue(int stackBytes) = 0;
@@ -211,6 +219,17 @@ public:
     // 由助手抛出「除零错误」（否则 JIT 会得到 inf，与解释器不一致）。
     virtual void binaryFloatOp(int op, size_t helperL) = 0;
     virtual void binaryHelper(int op) = 0;                 // 调助手 + 错误检查
+    // 直线内联整数快路径（ADD/SUB/MUL）：主代码只生成「两 tag 判 INT → 内联计算」，
+    // 不跳转、不写回 tag（a 槽已是 INT）、不清 b 槽（INT 无引用）；float/混合/helper
+    // 慢路径统一延迟到函数末尾冷区发射。返回 true 表示后端已处理（调用方无需再走
+    // binaryDispatch/intL/floatL/helperL 布局）；返回 false 时后端未生成任何代码。
+    virtual bool binaryArithFast(int op, uint32_t ipOff) { (void)op; (void)ipOff; return false; }
+    // 融合 COMPARE_xx + JUMP_IF_FALSE/TRUE：弹出两操作数，直接比较并按结果跳到
+    // target（或落空继续），不物化 TAG_BOOL 栈槽。仅当 spSlots 静态已知时由后端接管。
+    virtual bool compareBranchFused(int op, bool branchIfTrue, size_t target,
+                                    uint32_t ipOff) {
+        (void)op; (void)branchIfTrue; (void)target; (void)ipOff; return false;
+    }
     virtual void compareDispatch(int op, size_t intL, size_t floatL, size_t helperL) = 0;
     virtual void compareIntOp(int op) = 0;
     virtual void compareFloatOp(int op) = 0;
@@ -294,6 +313,8 @@ public:
     JitFn resolve(const IRFunc* fn, size_t* outSlots);
     // 已编译函数所需的值栈槽数（未编译返回 0）
     size_t stackSlots(const IRFunc* fn);
+    // 函数执行期间可能到达的最大值栈槽数（不含余量），供极简帧池精确清槽
+    static size_t exactMaxStack(const IRFunc* fn);
     // 该函数是否已被标记为"无法 JIT"（线程安全）
     bool isDisabled(const IRFunc* fn);
     void recordCall(const IRFunc* fn);

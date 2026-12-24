@@ -188,4 +188,53 @@ assert (12 | 10) == 14
 assert (12 ^ 10) == 6
 assert (~5) == -6
 
+
+# ---------- IC 兄弟分支静态栈深回归（内建全局 IC 与双形态方法 IC） ----------
+# 全局内建名（不在模块字典中）首次 miss 后命中内建回退快路径，不得因兄弟分支
+# 先前编译期的 pushSlot 而把被调函数写到错误的值栈槽。
+def ic_global_builtin(n):
+    total = 0
+    i = 0
+    while i < n:
+        total = total + len("abcd") + ord("A")
+        i = i + 1
+    return total
+assert ic_global_builtin(50) == 69 * 50
+assert ic_global_builtin(50) == 69 * 50
+
+def ic_global_print(tag):
+    print("== " + tag + " ==")
+ic_global_print("ic-a")
+ic_global_print("ic-b")
+ic_global_print("ic-c")
+
+# 同一函数内同时存在容器方法分支与实例原生属性方法分支，触发 loadMethodIC
+# 两条分支的栈深布局交替，验证静态栈深跟踪下两次分支均访问正确栈槽。
+class IcCtx:
+    def __init__(self):
+        self.base = 10
+    def emit(self, v):
+        return self.base + v
+
+def ic_method_mix(ctx, xs, useInst, n):
+    acc = 0
+    i = 0
+    while i < n:
+        if useInst:
+            acc = acc + ctx.emit(i % 3)
+        else:
+            xs.append(i)
+            acc = acc + len(xs)
+        i = i + 1
+    return acc
+
+ctx_ic = IcCtx()
+xs_ic = []
+r_ic1 = ic_method_mix(ctx_ic, xs_ic, True, 30)
+r_ic2 = ic_method_mix(ctx_ic, xs_ic, False, 30)
+r_ic3 = ic_method_mix(ctx_ic, xs_ic, True, 30)
+assert r_ic1 == 30 * 10 + (0 + 1 + 2) * 10
+assert r_ic2 > 0 and len(xs_ic) == 30
+assert r_ic3 == r_ic1
+
 print("JIT SEMANTICS PASSED")
