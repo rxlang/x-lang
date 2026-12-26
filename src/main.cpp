@@ -1146,14 +1146,20 @@ static int cmdInstall(int argc, char** argv) {
     // C++ 扩展：只取当前平台；包里有扩展但没有当前平台产物时报错
     std::vector<XeFile*> soFiles;
     bool hasAnySo = false;
+    std::string availArches;
     for (auto& f : pkg.files) {
         if (f.kind != 2) continue;
         hasAnySo = true;
+        std::string an = pkgArchName(f.arch);
+        if (availArches.find(an) == std::string::npos) {
+            if (!availArches.empty()) availArches += ", ";
+            availArches += an;
+        }
         if (f.arch == pkgCurrentArch() || f.arch == XE_ARCH_ANY) soFiles.push_back(&f);
     }
     if (hasAnySo && soFiles.empty()) {
-        cli_style::err("包 '%s' 含 C++ 扩展，但没有当前平台(%s)的产物\n",
-                name.c_str(), pkgArchName(pkgCurrentArch()));
+        cli_style::err("包 '%s' 含 C++ 扩展，但没有当前平台(%s)的产物（包内可用平台：%s）\n",
+                name.c_str(), pkgArchName(pkgCurrentArch()), availArches.c_str());
         return 1;
     }
     std::string dest = pkgModuleDir(name, local);
@@ -1206,11 +1212,13 @@ static int cmdInstall(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------- 源缓存 / .xgit 辅助
-// 缓存文件名按 source_hash 前 16 位区分；sidecar 记录完整 source_hash + sha256 + 下载时间。
+// 缓存文件名按 source_hash 前 16 位 + 当前平台区分（同一源不同平台的 .xe 不同，避免串台）；
+// sidecar 记录完整 source_hash + sha256 + 下载时间。
 static std::string srcCacheFile(const std::string& scope, const std::string& name,
-                                const std::string& ver, const std::string& sourceHash) {
+                                const std::string& ver, const std::string& sourceHash,
+                                const std::string& arch) {
     std::string shortHash = sourceHash.size() >= 16 ? sourceHash.substr(0, 16) : (sourceHash.empty() ? "nohash" : sourceHash);
-    return pkgSourceCacheDir(scope, name) + "/" + ver + "-" + shortHash + ".xe";
+    return pkgSourceCacheDir(scope, name) + "/" + ver + "-" + shortHash + "-" + arch + ".xe";
 }
 // 若本地缓存存在且 source_hash 与服务端一致，直接复用（跳过下载）。
 static bool sourceCacheHit(const std::string& cacheXe, const std::string& sourceHash) {
@@ -1332,71 +1340,83 @@ static int cmdAdd(int argc, char** argv) {
     auto urls = vj.value("urls", nlohmann::json::array());
     if (sha.empty() || urls.empty()) { cli_style::err("版本信息缺 sha256/urls\n"); return 1; }
 
-    // ① 本地源缓存：source_hash 与服务端一致 → 直接复用，跳过网络下载
-    std::string cacheXe = srcCacheFile(scope, name, ver, sourceHash);
+    // ① 先挑当前平台对应的下载源，再做缓存/下载与摘要校验。
+    //    优先级：当前平台单平台包 > platform=any 全平台包 > 旧格式(platform=github|gitee)。
+    //    若 urls 明确列出了平台化产物却没有当前平台的条目，直接报错，绝不下载错误架构的包
+    //    （否则可能出现"sha256 校验通过"后才在 install 阶段报无当前平台产物的误导）。
+    std::string curArch = pkgArchName(pkgCurrentArch());
+    std::vector<std::string> picked, exactUrls, anyUrls, legacyUrls;
+    std::string exactSha, anySha, availArches;
+    bool hasPlatformEntries = false;
+    for (auto& u : urls) {
+        std::string p = u.value("platform", "");
+        std::string url = u.value("url", "");
+        if (url.empty()) continue;
+        bool ok = false;
+        uint8_t a = pkgArchFromName(p, &ok);
+        if (!ok) { legacyUrls.push_back(url); continue; }
+        hasPlatformEntries = true;
+        if (a != XE_ARCH_ANY) {
+            if (availArches.find(p) == std::string::npos) {
+                if (!availArches.empty()) availArches += ", ";
+                availArches += p;
+            }
+            if (a == pkgCurrentArch()) {
+                exactUrls.push_back(url);
+                if (exactSha.empty()) exactSha = u.value("sha256", "");
+            }
+        } else if (p == "any") {
+            anyUrls.push_back(url);
+            if (anySha.empty()) anySha = u.value("sha256", "");
+        } else {
+            legacyUrls.push_back(url);
+        }
+    }
+    if (!exactUrls.empty()) {
+        picked = exactUrls;
+        if (!exactSha.empty()) sha = exactSha;   // 单平台包自带摘要，优先于版本级（全平台包）摘要
+    } else if (!anyUrls.empty()) {
+        picked = anyUrls;
+        cli_style::note("当前平台(%s)无单平台包，改用全平台包\n", curArch.c_str());
+        if (!anySha.empty()) sha = anySha;
+    } else if (!hasPlatformEntries) {
+        picked = legacyUrls;                     // 兼容老 registry：platform=github|gitee 或缺失
+    } else {
+        cli_style::err("包 '%s' %s 没有当前平台(%s)的预编译产物（可用平台：%s）\n",
+                name.c_str(), ver.c_str(), curArch.c_str(), availArches.c_str());
+        return 1;
+    }
+    if (picked.empty()) { cli_style::err("版本信息缺可用下载源\n"); return 1; }
+
+    // ② 本地源缓存：source_hash 与服务端一致且摘要匹配目标平台 → 直接复用，跳过网络下载
+    std::string cacheXe = srcCacheFile(scope, name, ver, sourceHash, curArch);
     std::string xe = tmp + "/pkg.xe";
-    bool fromCache = sourceCacheHit(cacheXe, sourceHash);
-    if (fromCache) {
+    bool fromCache = false;
+    if (sourceCacheHit(cacheXe, sourceHash)) {
         std::vector<uint8_t> cb;
         if (pkgReadFile(cacheXe, cb)) {
             std::string actual = pkgSha256Hex(std::string(cb.begin(), cb.end()));
             if (actual == sha) {
                 cli_style::note("命中本地源缓存 %s\n", cacheXe.c_str());
                 pkgWriteFile(xe, cb.data(), cb.size());
-            } else fromCache = false;
-        } else fromCache = false;
+                fromCache = true;
+            }
+        }
     }
 
     if (!fromCache) {
         // GitHub 源自动走镜像（国内直连常失败）：镜像前缀 + 原 URL；镜像全失败再回退原站。
-        // Gitee 源直连。sha256 对所有源同一 .xe 生效，故先通者即可。
+        // Gitee 源直连。同一平台各源对应同一 .xe，sha256 一致，故先通者即可。
         const char* envMir = getenv("XEN_MIRRORS");
         std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
-
-        // 单平台分发：urls 里 platform 字段是 arch 名（如 armv7-bionic）时，只挑当前平台，
-        // 避免 Termux/Android 下载其它平台的 .so（体积可差 6 倍）。没有 arch 匹配的条目
-        // 才回退到全部 url（兼容旧的多平台合一包 / platform=github|gitee）。
-        std::string curArch = pkgArchName(pkgCurrentArch());
-        std::vector<std::string> matched;
-        std::string matchedSha;  // 单平台包自带摘要，命中时优先用它校验
-        for (auto& u : urls) {
-            std::string p = u.value("platform", "");
-            bool ok = false;
-            uint8_t a = pkgArchFromName(p, &ok);
-            if (ok && a != XE_ARCH_ANY && a == pkgCurrentArch()) {
-                std::string url = u.value("url", "");
-                if (!url.empty()) {
-                    matched.push_back(url);
-                    if (matchedSha.empty()) matchedSha = u.value("sha256", "");
-                }
-            }
-        }
-        // 命中单平台源 → 用该源自带 sha256 覆盖版本级（版本级是全平台包摘要）
-        if (!matchedSha.empty()) sha = matchedSha;
         std::vector<std::string> candidates;
-        if (!matched.empty()) {
-            for (auto& url : matched) {
-                if (url.find("github.com") != std::string::npos) {
-                    std::istringstream ss(mirrors); std::string m;
-                    while (ss >> m) { if (m.back() != '/') m += '/'; candidates.push_back(m + url); }
-                }
-                candidates.push_back(url);
-            }
-        } else {
-        for (auto& u : urls) {
-            std::string url = u.value("url", "");
-            if (url.empty()) continue;
+        for (auto& url : picked) {
             if (url.find("github.com") != std::string::npos) {
-                std::istringstream ss(mirrors);
-                std::string m;
-                while (ss >> m) {
-                    if (m.back() != '/') m += '/';
-                    candidates.push_back(m + url);
-                }
+                std::istringstream ss(mirrors); std::string m;
+                while (ss >> m) { if (m.back() != '/') m += '/'; candidates.push_back(m + url); }
             }
-            candidates.push_back(url);  // 原站兜底
+            candidates.push_back(url);
         }
-        }  // end else (无平台匹配，回退全部 url)
         bool got = false;
         for (auto& url : candidates) {
             cli_style::note("下载 %s\n", url.c_str());
@@ -1407,7 +1427,7 @@ static int cmdAdd(int argc, char** argv) {
         if (!got) { cli_style::err("所有下载源均失败\n"); return 1; }
     }
 
-    // 校验 sha256
+    // 校验 sha256（针对所选平台包）
     {
         std::vector<uint8_t> b;
         pkgReadFile(xe, b);
