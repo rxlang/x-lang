@@ -6,7 +6,7 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 |------|------|
 | C++17 标准库直接包装 | `sys` `os`（含 `os.path`） `time` `random` `math` `re` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil` `uuid` `urllib` `urllib.parse` |
 | header-only 单文件库 | `json`（[nlohmann/json v3.11.3]）、`hashlib` `base64` `binascii`（[xhash.h]，自写单文件，MD5/SHA1/SHA256/SHA512/CRC32）、`sql` `registry`（SQLite amalgamation，WAL；registry 为类 Windows 注册表） |
-| 语言内核 | `argparse` `ast` `tokenize` |
+| 语言内核 | `argparse` `ast` `tokenize` `cmd` |
 | 愿望清单能力层 | `peg` `quote` `cordis` `util` `proxy` `buildgraph`（别名 `incremental`） `sourcemap`（7 个实现 / 8 个模块名） |
 
 > 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
@@ -444,6 +444,29 @@ from tokenize import tokenize
 toks = tokenize("x = 1")
 print([t.type for t in toks])                  # ["NAME", "OP", "NUMBER", "NEWLINE", "EOF"]
 ```
+
+## 36. `cmd` — 全局指令管理
+
+读写**全局**指令注册表（`$X_HOME/cmds.json`）：C++ 扩展指令（`xen cmd register`）与 x-lang 脚本指令（`xen_cmd` 语句）同表。
+
+| 成员 | 说明 |
+|------|------|
+| `cmd.list()` | 全部已注册指令：`[{name, help, kind, path}, ...]`，`kind` 为 `"so"`（C++ 扩展）或 `"script"`（x-lang 脚本） |
+| `cmd.info(name)` | 单条指令的同结构字典；不存在返回 `None` |
+| `cmd.exists(name)` | 是否已注册 |
+| `cmd.remove(name)` | 移除一条，返回是否移除成功；`so` 型顺带删掉复制过去的 `.so` |
+| `cmd.registry_path()` | 注册表文件路径 |
+
+```python
+import cmd
+
+for c in cmd.list():
+    print(c["name"], c["kind"], c["help"])
+
+cmd.remove("stale-tool")     # 清掉一条过期指令
+```
+
+C++ 扩展侧有对等接口（扩展 ABI 3 的 `lax_command_*`），CLI 侧是 `xen cmd list|remove` —— 三方操作的是同一张表。
 
 ## 模块导入形式
 

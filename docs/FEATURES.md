@@ -199,15 +199,15 @@ Exception
 - 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径）、
   `dir(mod)`/`getattr(mod, name)` 枚举模块常量、函数、类、concept 与类型别名，
   因此 `if __name__ == "__main__": main()` 可直接使用
-- **40 个内置模块名**（满血版，含别名与愿望清单能力层，见 [标准库](api/STDLIB.md)）：
-  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`，另含 `os.path` 命名空间别名（基础 10 + 别名 1）
+- **41 个内置模块名**（满血版，含别名与愿望清单能力层，见 [标准库](api/STDLIB.md)）：
+  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`，另含 `os.path` 命名空间别名与 `cmd`（全局指令管理）（基础 11 + 别名 1）
   - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`（6 个）
   - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`（6 个）
   - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`（7 个）
   - 数据与配置：`sql`（内嵌 SQLite 3.49，Connection/Statement）、`registry`（类 Windows
     根/子键/值树，global / project / `x-uid:` 临时注册表，SQLite WAL + 每进程独立连接）（2 个）
   - 愿望清单能力层：`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（`incremental`）、`sourcemap`（8 个模块名 / 7 个实现）
-  - 合计：基础 11 + 编码/哈希 6 + 数据结构 6 + 函数式与文本 7 + 数据与配置 2 + 能力层 8 = **40 个模块名**
+  - 合计：基础 12 + 编码/哈希 6 + 数据结构 6 + 函数式与文本 7 + 数据与配置 2 + 能力层 8 = **41 个模块名**
 - 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
 - 标准输入输出：`print`、`input`
 
@@ -244,6 +244,8 @@ Exception
 | SQL API | `sql` 模块（SQLite 3.49 内嵌单文件）：Connection/Statement、exec/query/prepare/bind/step |
 | 注册表 API | `registry` 模块（类 Windows 根/子键/值树）：global / project（x.json `registry` 段编译期焊入种子）/ `create_temp()` 临时 `x-uid:`；SQLite WAL + 每进程独立连接 |
 | 扩展 CLI | `lax_register_command` 注册全局指令，`xen cmd` 管理，`xen <name>` dlopen 派发 `lax_cmd_main` |
+| 脚本全局指令 | `xen_cmd "name" ["help"]:` + 缩进块，把脚本注册成**全局** `xen` 指令（不限于项目目录，不必写 C++ 扩展）；指令体拿到 `args` 与 `sys.argv`；与 C++ 扩展指令同表（`$X_HOME/cmds.json`），`xen cmd list/remove` 一并管理 |
+| 全局指令管理 | 注册表（`$X_HOME/cmds.json`）三侧互通：CLI `xen cmd list/remove`；x 侧内置 `cmd` 模块（`list/info/exists/remove/registry_path`）；C++ 侧扩展 ABI 3 的 `lax_command_count/name_at/help_at/kind_at/path_at/exists/remove` |
 | 发行版 | `x.install.sh` 一键安装（多镜像 + sha256）、`xen update` 自更新、CI 六平台自动发布 release（含 `latest.json` 清单） |
 | 错误诊断 | 带文件/行/列的 `XError`；运行时错误附调用回溯，并按位置表列范围用 `^~~~` 标出出错 span（与反汇编源码范围、sourcemap 同一口径） |
 | 调试 | `--trace` 执行跟踪、`LAX_JIT_STATS=1` 编译统计（成功/失败原因）、`--jit-threshold N` 阈值调节、`LAX_JIT_DUMP` 编译诊断、`LAX_SAMPLE=1` 采样剖析、`LAX_PROF=1` 指令频次统计 |

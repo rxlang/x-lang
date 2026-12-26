@@ -2668,6 +2668,18 @@ void VM::run(const IRProgram& program) {
     // 最外层：propagateExc 判定「无人接手」时已直接抛 UncaughtException，
     // 走到这里只剩 goroutine 线程体（inGoroutine）交回 join() 的情况。
     if (isExcMark(r)) throw RaisedException(takePendingExc());
+    // 已注册指令（xen_cmd）：模块体跑完后回调指令体。
+    // 放在模块体之后，是为了让「注册」与「执行」两种模式共用同一份脚本顶层代码，
+    // 而指令体一定最后跑（顶层若有 print，输出顺序 = 顶层 → 指令体）。
+    if (cmdHandlerFound) {
+        Value handler = std::move(pendingCmdHandler);
+        pendingCmdHandler = Value();
+        CallArgs ca;
+        ca.pos = std::move(pendingCmdArgs);
+        pendingCmdArgs.clear();
+        Value hr = callValue(handler, ca);
+        if (isExcMark(hr)) throw RaisedException(takePendingExc());
+    }
 }
 
 

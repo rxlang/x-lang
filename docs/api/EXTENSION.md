@@ -6,11 +6,12 @@ x-lang 允许用 C/C++ 编写动态扩展库（`.so`），向运行时注册函�
 
 - **ABI 1**：标量构造与读取（表前 14 项，布局永久固定）。
 - **ABI 2**（`#define LAX_ABI_VERSION 2`）：追加容器 / 字节 / 可调用类型、类型谓词、调用回调 / 迭代 / 异常扩展点、引用管理与 JSON。所有新字段追加在 `LaxApi` 末尾，v1 扩展只访问前缀，二进制兼容。头文件 `src/abi.h`（ABI 2）、`src/abi2.h`（自动导出助手）。
+- **ABI 3**（`#define LAX_ABI_VERSION 3`）：追加**全局指令管理**（注册表列举 / 查询 / 移除，见 §9）。同样追加在表末尾，v1/v2 扩展只访问前缀，二进制兼容。
 
 ## 1. 头文件与两种写法
 
 ```cpp
-#include "abi.h"    // ABI 2 函数指针表 + 全部 lax_* 宏
+#include "abi.h"    // ABI 3 函数指针表 + 全部 lax_* 宏
 #include "abi2.h"   // 可选：XenABI 自动导出模板 + XEN_EXPORT_FN 宏
 ```
 
@@ -20,7 +21,7 @@ x-lang 允许用 C/C++ 编写动态扩展库（`.so`），向运行时注册函�
 ## 2. ABI 类型
 
 ```c
-#define LAX_ABI_VERSION 2
+#define LAX_ABI_VERSION 3
 enum {
     LAX_T_NONE=0, LAX_T_BOOL=1, LAX_T_INT=2, LAX_T_FLOAT=3, LAX_T_OBJ=4,
     LAX_T_LIST=5, LAX_T_DICT=6, LAX_T_TUPLE=7, LAX_T_SET=8,
@@ -235,6 +236,33 @@ extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv);
 ```
 
 注册信息由 xen 持久化到 `$X_HOME/cmds.json` + `.so` 副本，`xen <name>` 即可派发（退出码即 `lax_cmd_main` 返回值）。注意派发时扩展的 `lax_extension_register` 会再次执行，不要原地截断重写自身 `.so`（xen 内部已做同文件跳过 + 原子替换）。
+
+### 9.1 管理全局指令（ABI 3）
+
+注册表（`$X_HOME/cmds.json`）里既有 C++ 扩展指令，也有 x-lang 脚本用 `xen_cmd` 语句注册的指令 —— 同一张表。扩展可以自己查看与清理它：
+
+```c
+int lax_command_count(void);                    // 已注册指令数
+const char* lax_command_name_at(int i);         // 第 i 条的指令名
+const char* lax_command_help_at(int i);         // 第 i 条的说明
+const char* lax_command_kind_at(int i);         // "so"（扩展）/ "script"（x-lang 脚本）
+const char* lax_command_path_at(int i);         // .so 路径 / 脚本路径
+int lax_command_exists(const char* name);       // 是否已注册
+int lax_command_remove(const char* name);       // 移除一条（1 成功 / 0 不存在）
+```
+
+遍历协议：先调 `lax_command_count()`（顺带刷新快照），再用 `*_at(i)` 按下标取。返回的字符串指针活到下一次 `lax_command_count()` 为止，**要立刻复制**（别存着等以后用）。
+
+```cpp
+extern "C" void lax_extension_register(LaxVM* vm) {
+    int n = lax_command_count();
+    for (int i = 0; i < n; i++)
+        printf("%s (%s)\n", lax_command_name_at(i), lax_command_kind_at(i));
+    lax_command_remove("stale-cmd");     // 清掉一条过期指令
+}
+```
+
+x 侧有对等接口：内置 `cmd` 模块的 `cmd.list()` / `cmd.info(name)` / `cmd.exists(name)` / `cmd.remove(name)`；CLI 侧是 `xen cmd list|remove`。三方操作的是同一张表。
 
 ## 10. 注意事项
 

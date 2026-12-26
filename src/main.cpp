@@ -11,6 +11,7 @@
 #include "sampler.h"
 #include "vm.h"
 #include "pkg.h"
+#include "cmds.h"
 #include "cli_style.h"
 #include "cli_text.h"
 #include <nlohmann/json.hpp>
@@ -291,11 +292,14 @@ static IRProgram compileWithCache(const std::string& file, bool noOpt, bool expo
     return prog;
 }
 
+// commandDispatch 非空：以「已注册指令」模式运行（xen <name> ...）。
+// 脚本里的 xen_cmd 语句此时不再注册，而是把指令体交给 VM，模块体跑完后回调。
 static int runIR(const IRProgram& prog, std::vector<std::string> args,
                  const std::vector<std::string>& extPaths, bool noJit, uint32_t jitThreshold,
-                 bool trace) {
+                 bool trace, const std::string& commandDispatch = std::string()) {
     VM vm;
     vm.argv = std::move(args);
+    vm.commandDispatch = commandDispatch;
     vm.traceMode = trace;
     vm.profOn = getenv("LAX_PROF") != nullptr;
     if (noJit && vm.jit) vm.jit->enabled = false;
@@ -306,6 +310,12 @@ static int runIR(const IRProgram& prog, std::vector<std::string> args,
         vm.loadEmbeddedExtensions(prog.extensions);
         vm.run(prog);
         if (vm.profOn) vm.profDump();
+        // 已注册指令模式：脚本里必须有一条对应的 xen_cmd，否则这条指令是空的
+        if (!vm.commandDispatch.empty() && !vm.cmdHandlerFound) {
+            cli_style::err("脚本 %s 里没有 xen_cmd \"%s\" 指令\n",
+                           prog.source_name.c_str(), vm.commandDispatch.c_str());
+            return 1;
+        }
     } catch (UncaughtException& e) {
         printRuntimeError(vm, "未捕获的异常", e.what());
         return 1;
@@ -2037,36 +2047,22 @@ static int cmdPublish(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------- cmd（全局注册指令）
-static std::string cmdsJsonPath() { return pkgHome() + "/cmds.json"; }
-
-static nlohmann::json loadCmdsJson() {
-    std::string s = readSmallFile(cmdsJsonPath());
-    if (s.empty()) return nlohmann::json::object();
-    try {
-        return nlohmann::json::parse(s);
-    } catch (...) {
-        return nlohmann::json::object();
-    }
-}
-
-static void saveCmdsJson(const nlohmann::json& j) {
-    pkgMkdirs(pkgHome());
-    std::string s = j.dump(2);
-    pkgWriteFile(cmdsJsonPath(), s.data(), s.size());
-}
-
+// 注册表的读写统一在 cmds.cpp（~/.x/cmds.json）：
+// C++ 扩展指令（xen cmd register）与 x-lang 脚本指令（xen_cmd 语句）共用一张表。
 static int cmdCmd(int argc, char** argv) {
     if (argc < 3) {
         printUsageError("cmd");
         return 2;
     }
     std::string sub = argv[2];
-    auto j = loadCmdsJson();
     if (sub == "list") {
-        if (j.empty()) { printf("（无注册指令）\n"); return 0; }
-        for (auto it = j.begin(); it != j.end(); ++it) {
-            printf("%-16s %s\n", it.key().c_str(),
-                   it.value().value("help", it.value().value("so", "")).c_str());
+        std::vector<CmdEntry> entries;
+        cmdsLoad(entries);
+        if (entries.empty()) { printf("（无注册指令）\n"); return 0; }
+        for (auto& e : entries) {
+            std::string desc = e.help;
+            if (desc.empty()) desc = (e.kind == "script") ? e.script : e.so;
+            printf("%-16s %s\n", e.name.c_str(), desc.c_str());
         }
         return 0;
     }
@@ -2076,28 +2072,34 @@ static int cmdCmd(int argc, char** argv) {
             cli_style::err("扩展 '%s' 不可读\n", so.c_str());
             return 1;
         }
-        // 复制到 ~/.x/cmds/ 以便全局使用
-        std::string destDir = pkgHome() + "/cmds";
-        pkgMkdirs(destDir);
-        std::string dest = destDir + "/" + name + ".so";
-        std::vector<uint8_t> bytes;
-        pkgReadFile(so, bytes);
-        pkgWriteFile(dest, bytes.data(), bytes.size());
-        j[name] = {{"so", dest}, {"help", argc >= 6 ? argv[5] : ""}};
-        saveCmdsJson(j);
-        cli_style::ok("已注册全局指令 xen %s → %s\n", name.c_str(), dest.c_str());
+        std::string err;
+        if (!cmdsRegisterSo(name, so, argc >= 6 ? argv[5] : "", &err)) {
+            cli_style::err("%s\n", err.c_str());
+            return 1;
+        }
+        cli_style::ok("已注册全局指令 xen %s → %s\n", name.c_str(),
+                      (pkgHome() + "/cmds/" + name + ".so").c_str());
+        return 0;
+    }
+    if (sub == "info" && argc >= 4) {
+        CmdEntry e;
+        if (!cmdsFind(argv[3], e)) {
+            cli_style::err("没有注册指令 '%s'\n", argv[3]);
+            return 1;
+        }
+        printf("name: %s\n", e.name.c_str());
+        printf("kind: %s\n", e.kind.c_str());
+        printf("help: %s\n", e.help.c_str());
+        printf("path: %s\n", (e.kind == "script" ? e.script : e.so).c_str());
         return 0;
     }
     if (sub == "remove" && argc >= 4) {
         std::string name = argv[3];
-        if (!j.contains(name)) {
-            cli_style::err("没有注册指令 '%s'\n", name.c_str());
+        std::string err;
+        if (!cmdsRemove(name, &err)) {
+            cli_style::err("%s\n", err.c_str());
             return 1;
         }
-        std::string so = j[name].value("so", "");
-        j.erase(name);
-        saveCmdsJson(j);
-        if (!so.empty()) unlink(so.c_str());
         cli_style::ok("已移除全局指令 %s\n", name.c_str());
         return 0;
     }
@@ -2267,10 +2269,27 @@ static int tryScript(const std::string& name, int argc, char** argv) {
     return system(cmd.c_str()) == 0 ? 0 : 1;
 }
 
+// 已注册的脚本指令（xen_cmd 语句注册的）：重新运行脚本，
+// 由脚本里的 xen_cmd 语句把指令体交给 VM，模块体跑完后回调该指令体。
+static int runScriptCommand(const CmdEntry& e, int argc, char** argv) {
+    const std::string& script = e.script;
+    if (script.empty() || access(script.c_str(), R_OK) != 0) {
+        cli_style::err("注册指令 '%s' 的脚本不可用（%s）\n", e.name.c_str(), script.c_str());
+        return 1;
+    }
+    IRProgram prog;
+    compileOrDie(script, false, false, prog);
+    std::vector<std::string> args;
+    args.push_back(e.name);
+    for (int i = 2; i < argc; i++) args.push_back(argv[i]);
+    return runIR(prog, args, {}, false, 0, false, e.name);
+}
+
 static int tryExtCommand(const std::string& name, int argc, char** argv) {
-    auto j = loadCmdsJson();
-    if (!j.contains(name)) return -1;
-    std::string so = j[name].value("so", "");
+    CmdEntry e;
+    if (!cmdsFind(name, e)) return -1;
+    if (e.kind == "script") return runScriptCommand(e, argc, argv);
+    std::string so = e.so;
     if (so.empty() || access(so.c_str(), R_OK) != 0) {
         cli_style::err("注册指令 '%s' 的扩展不可用（%s）\n", name.c_str(), so.c_str());
         return 1;

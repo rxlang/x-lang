@@ -3,6 +3,7 @@
 #include "abi.h"
 #include "vm.h"
 #include "pkg.h"
+#include "cmds.h"
 #include <nlohmann/json.hpp>
 #include <dlfcn.h>
 #include <cstdio>
@@ -28,6 +29,26 @@ thread_local FfiCapture g_ffiCapture;
 // 全局注册指令（xen 管理：~/.x/cmds.json + ~/.x/cmds/<name>.so）
 void registerGlobalCommand(const std::string& name, const std::string& help,
                            const std::string& soPath);
+// ---------------------------------------------------------------- 全局指令表快照
+// 扩展侧通过 ABI 3 的 command_* 接口读注册表。返回的字符串指针必须活到下一次
+// command_count() 为止 —— 用线程局部快照持有，别名指向快照里的 std::string。
+namespace {
+thread_local std::vector<CmdEntry> g_cmdSnap;
+thread_local bool g_cmdSnapLoaded = false;
+
+void refreshCmdSnapshot() {
+    g_cmdSnap.clear();
+    cmdsLoad(g_cmdSnap);
+    g_cmdSnapLoaded = true;
+}
+
+// 取快照第 i 条；快照还没加载时先加载一次。
+const CmdEntry* cmdSnapAt(int i) {
+    if (!g_cmdSnapLoaded) refreshCmdSnapshot();
+    if (i < 0 || i >= (int)g_cmdSnap.size()) return nullptr;
+    return &g_cmdSnap[i];
+}
+} // namespace
 // ffi 内建模块构造（builtins.cpp 转发调用）
 ModuleObj* createFfiModule(VM& vm);
 }
@@ -391,6 +412,40 @@ void lax_register_command(LaxVM* vm, const char* name, const char* help,
     lax::registerGlobalCommand(name, help ? help : "", lax::g_currentExtPath);
 }
 
+// ---------------------------------------------------------------- ABI 3：全局指令管理
+// 注册表 = $X_HOME/cmds.json（C++ 扩展指令与 x-lang 的 xen_cmd 脚本指令同表）。
+// 遍历协议：先调 lax_command_count()，再用 lax_command_name_at(i) 等按下标取。
+int lax_command_count(void) {
+    refreshCmdSnapshot();
+    return (int)g_cmdSnap.size();
+}
+const char* lax_command_name_at(int i) {
+    const CmdEntry* e = cmdSnapAt(i);
+    return e ? e->name.c_str() : "";
+}
+const char* lax_command_help_at(int i) {
+    const CmdEntry* e = cmdSnapAt(i);
+    return e ? e->help.c_str() : "";
+}
+const char* lax_command_kind_at(int i) {
+    const CmdEntry* e = cmdSnapAt(i);
+    return e ? e->kind.c_str() : "";
+}
+const char* lax_command_path_at(int i) {
+    const CmdEntry* e = cmdSnapAt(i);
+    if (!e) return "";
+    return e->kind == "script" ? e->script.c_str() : e->so.c_str();
+}
+int lax_command_exists(const char* name) {
+    if (!name || !*name) return 0;
+    return cmdsExists(name) ? 1 : 0;
+}
+int lax_command_remove(const char* name) {
+    if (!name || !*name) return 0;
+    std::string err;
+    return cmdsRemove(name, &err) ? 1 : 0;
+}
+
 } // extern "C"
 
 // ---------------------------------------------------------------- dlopen 加载
@@ -455,7 +510,15 @@ static LaxApi g_extApi = {
     &lax_value_release,
     // JSON
     &lax_value_from_json,
-    &lax_value_to_json
+    &lax_value_to_json,
+    // ABI 3：全局指令管理
+    &lax_command_count,
+    &lax_command_name_at,
+    &lax_command_help_at,
+    &lax_command_kind_at,
+    &lax_command_path_at,
+    &lax_command_exists,
+    &lax_command_remove
 };
 
 void VM::loadExtension(const std::string& path) {
@@ -510,52 +573,13 @@ void VM::loadEmbeddedExtensions(const std::vector<std::pair<std::string, std::ve
 void registerGlobalCommand(const std::string& name, const std::string& help,
                            const std::string& soPath) {
     if (name.empty() || soPath.empty()) return;
-    std::string home = pkgHome();
-    pkgMkdirs(home + "/cmds");
-    std::string dest = home + "/cmds/" + name + ".so";
-
-    // 源与目标是同一个文件（或同 inode）时跳过复制：
-    // 派发 `xen <name>` 时扩展的 lax_extension_register 会再次注册，
-    // 此时 soPath 就是已 dlopen 映射的 cmds/<name>.so，原地截断重写会
-    // 破坏其内存映射，导致 SIGSEGV。
-    bool sameFile = (dest == soPath);
-    if (!sameFile) {
-        struct stat sa{}, sb{};
-        if (::stat(soPath.c_str(), &sa) == 0 && ::stat(dest.c_str(), &sb) == 0)
-            sameFile = (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
-    }
-    if (!sameFile) {
-        // 原子替换：写临时文件后 rename。rename 不破坏已映射旧 inode
-        // 的内存映射（即使目标 .so 正被 dlopen 使用）。
-        std::vector<uint8_t> bytes;
-        if (pkgReadFile(soPath, bytes)) {
-            std::string tmp = dest + ".tmp";
-            if (pkgWriteFile(tmp, bytes.data(), bytes.size())) {
-                if (::rename(tmp.c_str(), dest.c_str()) != 0) {
-                    pkgWriteFile(dest, bytes.data(), bytes.size());
-                    ::unlink(tmp.c_str());
-                }
-            }
-        } else {
-            dest = soPath;
-        }
-    }
-
-    std::string jp = home + "/cmds.json";
-    nlohmann::json j = nlohmann::json::object();
-    {
-        std::vector<uint8_t> old;
-        if (pkgReadFile(jp, old)) {
-            try {
-                j = nlohmann::json::parse(std::string(old.begin(), old.end()));
-            } catch (...) {
-                j = nlohmann::json::object();
-            }
-        }
-    }
-    j[name] = {{"so", dest}, {"help", help}};
-    std::string js = j.dump(2);
-    pkgWriteFile(jp, js.data(), js.size());
+    // 注册表的读写统一在 cmds.cpp（$X_HOME/cmds.json）：
+    // C++ 扩展指令与 x-lang 的 xen_cmd 脚本指令同表。
+    // .so 的复制走原子替换（临时文件 + rename），不原地截断 ——
+    // 派发 xen <name> 时扩展会再次注册，此时源就是正被 dlopen 映射的
+    // cmds/<name>.so，截断重写会破坏映射（SIGSEGV）。
+    std::string err;
+    cmdsRegisterSo(name, soPath, help, &err);
 }
 
 // 扩展 CLI 指令派发：加载 .so → 注入 API → 初始化注册表 → 调 lax_cmd_main
@@ -652,7 +676,8 @@ const char* embeddedAbiHeader() {
 //
 // ABI 1（v1）：标量构造与读取（表前 14 项，布局永久固定）。
 // ABI 2（v2）：追加容器/字节/可调用类型、类型谓词、调用回调、迭代、异常与 JSON。
-//             所有新增字段追加在 LaxApi 末尾，v1 扩展只访问前缀，二进制兼容。
+// ABI 3（v3）：追加全局指令管理（注册表列举 / 查询 / 移除）。
+//             所有新增字段追加在 LaxApi 末尾，v1/v2 扩展只访问前缀，二进制兼容。
 //
 //   #include "abi.h"
 //   static LaxValue* my_fn(LaxVM* vm, LaxValue** args, int argc, void* ud) {
@@ -666,7 +691,7 @@ const char* embeddedAbiHeader() {
 #pragma once
 #include <stdint.h>
 
-#define LAX_ABI_VERSION 2
+#define LAX_ABI_VERSION 3
 
 #ifdef __cplusplus
 extern "C" {
@@ -764,6 +789,17 @@ typedef struct LaxApi {
     // JSON
     LaxValue* (*value_from_json)(const char* s, int len);    // JSON 文本 → Value
     const char* (*value_to_json)(LaxValue* v, int* len);     // Value → JSON 文本（线程局部缓冲）
+    // ===== ABI 3：全局指令管理 =====
+    // 注册表 = $X_HOME/cmds.json（C++ 扩展指令与 x-lang 的 xen_cmd 脚本指令同表）。
+    // 遍历协议：先调 command_count()，再用 command_name_at(i) 等按下标取。
+    // 返回的字符串在下一次 command_count() 之前有效（线程局部快照）。
+    int (*command_count)(void);                       // 已注册指令数
+    const char* (*command_name_at)(int i);            // 第 i 条的指令名
+    const char* (*command_help_at)(int i);            // 第 i 条的说明
+    const char* (*command_kind_at)(int i);            // "so"（C++ 扩展）/ "script"（x-lang 脚本）
+    const char* (*command_path_at)(int i);            // .so 路径 / 脚本路径
+    int (*command_exists)(const char* name);          // 是否已注册
+    int (*command_remove)(const char* name);          // 移除一条（1 成功 / 0 不存在）
 } LaxApi;
 
 // 宿主（实现这些 API 的 VM 侧代码）在 include 前定义 LAX_ABI_HOST，
@@ -829,6 +865,14 @@ inline LAX_USED void lax_set_api(LaxApi* api) { lax_api = api; }
 #define lax_value_release      (lax_api->value_release)
 #define lax_value_from_json    (lax_api->value_from_json)
 #define lax_value_to_json      (lax_api->value_to_json)
+// ABI 3
+#define lax_command_count      (lax_api->command_count)
+#define lax_command_name_at    (lax_api->command_name_at)
+#define lax_command_help_at    (lax_api->command_help_at)
+#define lax_command_kind_at    (lax_api->command_kind_at)
+#define lax_command_path_at    (lax_api->command_path_at)
+#define lax_command_exists     (lax_api->command_exists)
+#define lax_command_remove     (lax_api->command_remove)
 #endif // !LAX_ABI_HOST
 
 // ---- 扩展入口（每个扩展必须导出）----

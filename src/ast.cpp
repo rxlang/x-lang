@@ -288,7 +288,7 @@ std::vector<std::string> allNodeTypes() {
             "TypeAlias", "TypeAssert", "TypeNonNull", "TypeQuery", "Await", "Go",
             "Defer", "Select", "SelectCase", "ChanType", "Switch", "SwitchCase",
             "Labeled", "ListComp", "DictComp", "SetComp", "GenExpr", "Comprehension",
-            "Instanceof", "ConceptDef", "ConstexprDecl",
+            "Instanceof", "ConceptDef", "ConstexprDecl", "XenCmdStmt",
             "TypeName", "TypeLiteral", "TypeOptional", "TypeUnion", "TypeIntersect",
             "TypeKeyof", "TypeConditional", "TypeMapped", "TypeInfer", "TypeTemplate",
             "Try", "ExceptHandler", "Raise", "With", "WithItem", "Del"};

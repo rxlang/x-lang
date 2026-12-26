@@ -18,6 +18,8 @@ static const std::vector<std::string> KEYWORDS = {
     "try", "except", "finally", "raise",
     // 删除语句
     "del",
+    // 全局指令注册（xen_cmd）
+    "xen_cmd",
 };
 
 bool isKeyword(const std::string& s) {

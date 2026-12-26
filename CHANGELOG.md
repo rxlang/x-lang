@@ -4,6 +4,33 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-26（全局指令管理：x 侧 cmd 模块 + 扩展 ABI 3）
+
+补上「注册」之外的「管理」—— 三侧操作同一张注册表（`$X_HOME/cmds.json`）：
+
+- **x 侧**：新增内置模块 `cmd`（第 41 个内置模块名）：`cmd.list()` 列出全部已注册指令（`{name, help, kind, path}`，`kind` 为 `"so"`/`"script"`）、`cmd.info(name)` 查单条、`cmd.exists(name)` 判断存在、`cmd.remove(name)` 移除（`so` 型顺带删掉复制过去的 `.so`）、`cmd.registry_path()` 取注册表路径。
+- **C++ 侧**：新增**扩展 ABI 3**（`LAX_ABI_VERSION` 由 2 升到 3），7 个接口追加在 `LaxApi` 末尾，v1/v2 扩展只访问前缀、二进制兼容：`lax_command_count` / `lax_command_name_at` / `lax_command_help_at` / `lax_command_kind_at` / `lax_command_path_at` / `lax_command_exists` / `lax_command_remove`。遍历协议是先 `count()` 再按下标取，返回字符串活到下一次 `count()` 为止（线程局部快照）。
+- **注册表归一**：扩展运行期自注册（`lax_register_command`）原先在 `ext_api.cpp` 里自带一份 `cmds.json` 读写，现在统一走 `src/cmds.cpp`；`.so` 的复制改为**原子替换**（临时文件 + rename）——原先的原地截断在目标 `.so` 正被 dlopen 映射时会有破坏映射的风险（SIGSEGV）。
+- **防漂移**：`ext_api.cpp` 里内嵌了一份 `abi.h`（`xen build/pack` 时写给扩展作者），那是手工副本。`make test` 新增「扩展 ABI 头文件同步」检查，强制它与 `src/abi.h` 逐字节一致，避免扩展拿到旧 ABI。
+- **验证**：新增 `tests/cmd_api_demo.cpp`（C++ 扩展，ABI 3）+ `tests/cmd_api_test.x`：x 侧与 C++ 侧互相看到、互相移除同一条指令。全量 `make test` 通过（146 项断言全绿）。
+- **文档**：`EXTENSION.md` 新增 §9.1「管理全局指令（ABI 3）」，`LANGUAGE.md 新增 8.3「全局指令管理（`cmd` 模块）」，`STDLIB.md` 新增第 36 节；内置模块名 40 → 41。
+
+### 2026-12-26（语言级全局指令注册：`xen_cmd` 语句）
+
+此前注册全局 `xen` 指令只有两条路：写 C++ 扩展（`lax_register_command` / `xen cmd register`），或在 `x.json` 的 `scripts` 里挂项目级脚本 —— 后者只在项目目录内可见，且只能指向脚本文件，不能是一段内联逻辑。现在语言本身有了注册语句：
+
+```python
+xen_cmd "hello" "打招呼":
+    print("hello")
+```
+
+- **语言与编译**：新增关键字 `xen_cmd`、AST 节点 `XenCmdStmt` 与解析函数 `parseXenCmd`；指令体在解析期被合成成一个 `FunctionDef`（形参固定为 `args`），编译器为它建独立函数作用域并生成 `OP_MAKE_FUNCTION`，再调用内建 `__xen_cmd_register(name, help, script, func, handler)` 完成注册。指令名与说明必须是字符串字面量，`xen_cmd` 只能写在模块顶层（函数内使用是编译错误）。
+- **运行期**：内建 `__xen_cmd_register` 把 `(脚本绝对路径, 指令体函数名)` 写进全局指令表 `$X_HOME/cmds.json`；脚本每运行一次即注册一次（同 `xen run` 的语义）。
+- **派发**：`xen <name> [args...]` 命中脚本型指令时，VM 进入命令派发模式（`VM::commandDispatch`），重跑该脚本并跳过注册写入；脚本里的 `xen_cmd` 语句把指令体交给 VM，**模块体执行完毕后**由 `VM::run` 回调 —— 指令体因此拿到干净的现场，且 `args`（指令名之后的参数）与 `sys.argv` 都可用。脚本里没有同名 `xen_cmd` 时明确报错并以退出码 1 结束。
+- **注册表统一**：新增 `src/cmds.cpp`（`$X_HOME/cmds.json` 的唯一读写口），C++ 扩展指令（`so`）与脚本指令（`script`）同表共存；`xen cmd list` 两类都列出，`xen cmd remove` 都能移除（移除 `so` 型时顺带删掉复制过去的 `.so`）。
+- **验证**：新增 `tests/xen_cmd.x` 与 `make test` 的「xen_cmd 全局指令」块（注册 / 派发 / 参数透传 / JIT 三模式逐字节一致），测试全程用独立 `X_HOME` 隔离，不碰开发者自己的 `~/.x`；全量 `make test` 通过（144 项断言全绿）。
+- **文档**：`docs/api/LANGUAGE.md` 新增 4.7「注册全局指令（xen_cmd）」，`docs/api/CLI.md` 第 13 节改为「全局指令」并说明两种来源，README 与 FEATURES 同步。
+
 ### 2026-12-24（exc / strcat / closure 专项优化与 JIT 异常静态分发）
 
 对比基线 `9c10334` 同机随机交替 31 轮（中位数扣启动净耗时）：

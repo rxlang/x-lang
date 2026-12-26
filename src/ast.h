@@ -68,7 +68,7 @@ public:
     X(TypeAlias) X(TypeAssert) X(TypeNonNull) X(TypeQuery) X(Await) X(Go) \
     X(Defer) X(Select) X(SelectCase) X(ChanType) X(Switch) X(SwitchCase) \
     X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(GenExpr) X(Comprehension) \
-    X(Instanceof) X(ConceptDef) X(ConstexprDecl) \
+    X(Instanceof) X(ConceptDef) X(ConstexprDecl) X(XenCmdStmt) \
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
     X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
     X(ChanRecv) X(ChanSend) \
@@ -113,6 +113,7 @@ public:
     LAX_VISIT_DEFAULT(Labeled) LAX_VISIT_DEFAULT(ListComp) LAX_VISIT_DEFAULT(DictComp)
     LAX_VISIT_DEFAULT(SetComp) LAX_VISIT_DEFAULT(GenExpr) LAX_VISIT_DEFAULT(Comprehension)
     LAX_VISIT_DEFAULT(Instanceof) LAX_VISIT_DEFAULT(ConceptDef) LAX_VISIT_DEFAULT(ConstexprDecl)
+    LAX_VISIT_DEFAULT(XenCmdStmt)
     LAX_VISIT_DEFAULT(TypeName) LAX_VISIT_DEFAULT(TypeLiteral) LAX_VISIT_DEFAULT(TypeOptional)
     LAX_VISIT_DEFAULT(TypeUnion) LAX_VISIT_DEFAULT(TypeIntersect)
     LAX_VISIT_DEFAULT(TypeKeyof) LAX_VISIT_DEFAULT(TypeConditional) LAX_VISIT_DEFAULT(TypeMapped)
@@ -1479,6 +1480,28 @@ public:
     LAX_SETFIELD("is_function", isFunction) LAX_SETFIELD_END
 };
 
+// xen_cmd 语句：把一段脚本注册为全局 xen 指令。
+// handler 是解析期合成的 FunctionDef（函数体即指令体，形参固定为 args）。
+class XenCmdStmt : public AST {
+public:
+    std::string name;              // 指令名（xen 之后的那个名字）
+    std::string help;              // 说明文本（xen cmd list 里显示）
+    AST* handler = nullptr;        // handler*：合成的处理函数
+    const char* clsName() const override { return "XenCmdStmt"; }
+    LAX_ACCEPT(XenCmdStmt)
+    std::vector<std::string> fields() const override { return {"name", "help", "handler"}; }
+    std::vector<std::string> fieldTypes() const override {
+        return {"identifier", "string", "stmt*"};
+    }
+    std::vector<AST*> children() const override {
+        return handler ? std::vector<AST*>{handler} : std::vector<AST*>{};
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("help", help)
+    LAX_GETFIELD("handler", handler) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("help", help)
+    LAX_SETFIELD("handler", handler) LAX_SETFIELD_END
+};
+
 // ==================== 类型表达式节点 ====================
 class TypeName : public AST {
 public:
@@ -1704,6 +1727,7 @@ LAX_VISIT_IMPL(ChanType) LAX_VISIT_IMPL(Switch) LAX_VISIT_IMPL(SwitchCase)
 LAX_VISIT_IMPL(Labeled) LAX_VISIT_IMPL(ListComp) LAX_VISIT_IMPL(DictComp)
 LAX_VISIT_IMPL(SetComp) LAX_VISIT_IMPL(GenExpr) LAX_VISIT_IMPL(Comprehension)
 LAX_VISIT_IMPL(Instanceof) LAX_VISIT_IMPL(ConceptDef) LAX_VISIT_IMPL(ConstexprDecl)
+LAX_VISIT_IMPL(XenCmdStmt)
 LAX_VISIT_IMPL(TypeName) LAX_VISIT_IMPL(TypeLiteral) LAX_VISIT_IMPL(TypeOptional)
 LAX_VISIT_IMPL(TypeUnion) LAX_VISIT_IMPL(TypeIntersect)
 LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMapped)

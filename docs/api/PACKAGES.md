@@ -247,7 +247,7 @@ $X_HOME/
 
 `import` 的解析顺序：
 
-1. **内置模块**（40 个模块名，含 `sql`/`registry` 与能力层 `peg`/`quote`/`cordis`/`util`/`proxy`/`buildgraph`/`sourcemap` 等）
+1. **内置模块**（41 个模块名，含 `sql`/`registry` 与能力层 `peg`/`quote`/`cordis`/`util`/`proxy`/`buildgraph`/`sourcemap` 等）
 2. **内嵌包**：`xen build` 焊入产物的 `embeddedPkgs`（离线可用的关键）
 3. **项目源码**：同目录 `.x` 文件
 4. **项目本地包**：`./.x/module/<name>/`

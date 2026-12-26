@@ -202,7 +202,7 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 
 **SQL / 注册表**：`sql` 与 `registry` 为内置模块（`sqlmod.cpp`）：SQLite 3.49 amalgamation（公有领域，`third_party/sqlite/`）按 C 编译；注册表为类 Windows 的根/子键/值树，SQLite WAL 存储、每进程独立连接，支持 global / project（registrySeed 播种）/ `x-uid:` 临时注册表。
 
-`createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），提供 23 个满血标准库模块；连同内核模块（`sys`/`argparse`/`ast`/`tokenize`/`re`）、`os.path` 别名、`sqlmod.cpp` 的 `sql`/`registry` 以及能力层 7 个模块（`pegmod.cpp` 的 `peg` 与 `ast.parse(grammar=)` 支撑、`quotemod.cpp` 的 `quote`、`cordismod.cpp` 的 `cordis`、`utilmod.cpp` 的 `util`、`proxymod.cpp` 的 `proxy`、`buildgraphmod.cpp` 的 `buildgraph`/`incremental`、`sourcemapmod.cpp` 的 `sourcemap`），合计 **40 个可导入模块名**。其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque、SourceMap Builder、Cordis Context、ServiceLoader、Proxy 等）复用 `InstanceObj` + `shared_ptr` 状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
+`createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），提供 23 个满血标准库模块；连同内核模块（`sys`/`argparse`/`ast`/`tokenize`/`re`/`cmd`）、`os.path` 别名、`sqlmod.cpp` 的 `sql`/`registry` 以及能力层 7 个模块（`pegmod.cpp` 的 `peg` 与 `ast.parse(grammar=)` 支撑、`quotemod.cpp` 的 `quote`、`cordismod.cpp` 的 `cordis`、`utilmod.cpp` 的 `util`、`proxymod.cpp` 的 `proxy`、`buildgraphmod.cpp` 的 `buildgraph`/`incremental`、`sourcemapmod.cpp` 的 `sourcemap`），合计 **41 个可导入模块名**。其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque、SourceMap Builder、Cordis Context、ServiceLoader、Proxy 等）复用 `InstanceObj` + `shared_ptr` 状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
 
 ### 6.2 扩展 ABI
 

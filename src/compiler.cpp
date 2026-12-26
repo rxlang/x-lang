@@ -18,6 +18,8 @@ bool isBuiltinModuleName(const std::string& name) {
         "re", "sys", "os", "os.path", "argparse", "ast", "tokenize", "peg", "quote",
         "cordis", "util", "proxy", "buildgraph", "incremental", "sourcemap",
         "math", "json", "time", "random",
+        // 全局指令管理（cmd 模块）
+        "cmd",
         // 满血标准库（stdlib.cpp，单文件 C++ 库包装）
         "base64", "binascii", "hashlib", "uuid", "urllib", "urllib.parse",
         "struct", "csv", "pathlib", "collections", "itertools",
@@ -467,6 +469,27 @@ public:
         auto* prev = cur;
         cur = child;
         visit(n.body);
+        cur = prev;
+    }
+
+    // xen_cmd：指令体是解析期合成的 FunctionDef。
+    // 这里为它建一个函数作用域（形参 args），但不把函数名绑进外层作用域
+    // —— 指令体不是模块可见的名字，它只作为函数对象交给注册内建。
+    void visitXenCmdStmt(XenCmdStmt& n) override {
+        auto* fd = dynamic_cast<FunctionDef*>(n.handler);
+        if (!fd) return;
+        auto* args = dynamic_cast<arguments*>(fd->args);
+        if (args) {
+            for (auto* d : args->defaults) visit(d);
+            for (auto* a : args->args)
+                if (auto* A = dynamic_cast<arg*>(a))
+                    if (A->annotation) visit(A->annotation);
+        }
+        auto* child = makeChild(fd, Compiler::Scope::Kind::Function, fd->name);
+        bindParams(child->scope, fd->args);
+        auto* prev = cur;
+        cur = child;
+        visit(fd->body);
         cur = prev;
     }
 
@@ -2001,6 +2024,32 @@ void Compiler::genStmt(AST* node, Gen& g) {
             err(strfmt("constexpr '", s->name, "' 必须是编译期常量表达式"), s->line);
         emitConst(g, fv);
         emitStoreName(g, s->name, s->line);
+        return;
+    }
+
+    if (auto* s = dynamic_cast<XenCmdStmt*>(node)) {
+        // xen_cmd 只能出现在模块顶层：它要往全局注册表里写一条指令
+        if (!g.ctx->isModule)
+            err("xen_cmd 只能在模块顶层使用", s->line);
+        auto* fd = dynamic_cast<FunctionDef*>(s->handler);
+        if (!fd) err("内部错误：xen_cmd 缺少指令体", s->line);
+        auto* ctx = findCtxFor(g.ctx, fd);
+        if (!ctx) err("内部错误：找不到 xen_cmd 指令体上下文", s->line);
+        // 调用约定 [func, pos...]：先压可调用对象与常量参数，最后压指令体函数对象
+        emitLoadName(g, "__xen_cmd_register", s->line);
+        emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(s->name));
+        emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(s->help));
+        emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(curFile));
+        emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(fd->name));
+        // 指令体函数对象（闭包自由变量处理同普通 def）
+        auto& fnScope = *ctx->scope;
+        emit(g, OP_MAKE_FUNCTION);
+        emitU32(g, ctx->irIdx);
+        emitU16(g, 0);   // nDefaults = 0
+        emitU16(g, (uint16_t)fnScope.freevars.size());
+        for (auto& fv : fnScope.freevars) emitU32(g, prog.addName(fv));
+        emit(g, OP_CALL); emitU16(g, 5); emitU16(g, 0);
+        emit(g, OP_POP);   // 语句位置：注册结果不用
         return;
     }
 

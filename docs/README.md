@@ -36,7 +36,7 @@
 | [包机制](api/PACKAGES.md) | 清单、导出面与 import 2、`.xe` 容器、安装与解析顺序 |
 | [语言参考](api/LANGUAGE.md) | 语法、数据类型、表达式、语句、类型系统、并发 |
 | [内置函数](api/BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
-| [标准库](api/STDLIB.md) | 40 个内置模块名：基础 `sys` `os` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize`，满血库 `hashlib` `base64` `uuid` `pathlib` `collections` `sql` `registry` …，能力层 `peg` `quote` `cordis` `util` `proxy` `buildgraph`/`incremental` `sourcemap` |
+| [标准库](api/STDLIB.md) | 41 个内置模块名：基础 `sys` `os` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize`，满血库 `hashlib` `base64` `uuid` `pathlib` `collections` `sql` `registry` …，能力层 `peg` `quote` `cordis` `util` `proxy` `buildgraph`/`incremental` `sourcemap` |
 | [内建类型方法](api/TYPES.md) | str / list / dict / set / int / float / file / chan / regex 等方法 |
 | [扩展 ABI](api/EXTENSION.md) | C 接口、`lax_extension_register`、编译与打包 |
 

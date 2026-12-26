@@ -122,6 +122,7 @@ private:
     ast::AST* parseTypeAlias();
     ast::AST* parseConceptDef();
     ast::AST* parseConstexprDecl();
+    ast::AST* parseXenCmd();
     std::vector<ast::AST*> parseComprehensions();
 
     // ---- 类型表达式 ----

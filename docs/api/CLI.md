@@ -24,10 +24,10 @@ xen <command> [options] [arguments]
 | `xen publish [dir] [--to github,gitee] [--ci\|--local] [--force\|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]` | 打包并发 release + 提交 registry |
 | `xen unpublish @scope/name [@ver]` | 从 registry 删除版本 / 整包（需二次确认） |
 | `xen update` | 更新 x 语言到最新 release（Gitee 镜像 / 官方 / 镜像前缀 + sha256） |
-| `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（扩展 CLI） |
+| `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（C++ 扩展与 `xen_cmd` 脚本指令同表） |
 | `xen version` | 打印版本、构建 commit 与支持的 JIT 平台 |
 
-内置命令未命中时的动态派发顺序：**x.json `scripts`**（npm 式脚本，`.x` 直跑 / 其余 `sh -c`）→ **全局注册指令**（`xen cmd register` 注册的扩展，dlopen 调 `lax_cmd_main`）。
+内置命令未命中时的动态派发顺序：**x.json `scripts`**（npm 式脚本，`.x` 直跑 / 其余 `sh -c`）→ **全局注册指令**（`xen cmd register` 注册的 C++ 扩展，dlopen 调 `lax_cmd_main`；或脚本里的 `xen_cmd` 语句注册的脚本指令）。
 
 ## 1. `xen run`
 
@@ -299,16 +299,29 @@ xen update            # 源顺序与 x.install.sh 一致
 `.sha256` 也按同一顺序回退获取（官方不可达时不会放弃校验）；校验不通过视为该源失败、继续下一个。
 Termux / Android 自动选 `*-bionic` 构建（glibc 二进制会被 bionic seccomp 以 SIGSYS 杀掉）。
 
-## 13. `xen cmd`（扩展 CLI 全局指令）
+## 13. `xen cmd`（全局指令）
 
 ```bash
-xen cmd register <name> <so>   # 注册：复制 .so 到 ~/.x/cmds/ 并写 ~/.x/cmds.json
-xen cmd list
-xen cmd remove <name>
-xen <name> [args...]           # 派发：dlopen → lax_set_api → lax_extension_register → lax_cmd_main
+xen cmd register <name> <so>   # 注册 C++ 扩展：复制 .so 到 ~/.x/cmds/ 并写 ~/.x/cmds.json
+xen cmd list                   # 列出全部注册指令
+xen cmd info <name>            # 查看单条（名称 / 类型 / 说明 / 路径）
+xen cmd remove <name>          # 移除
+xen <name> [args...]           # 派发
 ```
 
-扩展也可以在运行期自注册（`lax_register_command` API，见 [扩展文档](EXTENSION.md)），由 xen 统一持久化。派发时返回进程退出码。
+两种注册方式共用同一张表（`$X_HOME/cmds.json`）：
+
+| 来源 | 注册方式 | 表里的内容 |
+|------|----------|-----------|
+| C++ 扩展 | `xen cmd register <name> <so>`（或扩展运行期 `lax_register_command`） | `kind=so` + `so` 路径 |
+| x-lang 脚本 | 脚本里的 `xen_cmd` 语句 | `kind=script` + `script` 绝对路径 + `func` 函数名 |
+
+派发时按 `kind` 分两路：
+
+- `so`：dlopen → `lax_set_api` → `lax_extension_register` → `lax_cmd_main`
+- `script`：重新运行该脚本，脚本里的 `xen_cmd` 语句把指令体交给 VM，模块体跑完后回调；指令体拿到 `args`（指令名之后的参数）与 `sys.argv`
+
+脚本侧的写法与语义见 [语言文档](LANGUAGE.md#47-注册全局指令xen_cmd)，x 侧的管理接口见内置 `cmd` 模块（[语言文档](LANGUAGE.md#83-全局指令管理cmd-模块)）。派发时返回进程退出码。
 
 ## 14. `xen version`
 

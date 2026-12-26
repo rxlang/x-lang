@@ -28,7 +28,7 @@ x-lang 的对外接口分为四层：
 | 包机制 | [PACKAGES.md](PACKAGES.md) | 清单格式、导出面与 import 2、`.xe` 容器、安装布局、解析顺序、`_x_` 缓存 |
 | 语言 | [LANGUAGE.md](LANGUAGE.md) | 词法、数据类型、运算符、表达式、语句、函数、类、类型系统、并发 |
 | 内置 | [BUILTINS.md](BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
-| 标准库 | [STDLIB.md](STDLIB.md) | 40 个内置模块名的函数与常量（满血版 + 愿望清单能力层，含 `sql` / `registry` / `peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph` / `sourcemap`） |
+| 标准库 | [STDLIB.md](STDLIB.md) | 41 个内置模块名的函数与常量（满血版 + 愿望清单能力层，含 `sql` / `registry` / `peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph` / `sourcemap`） |
 | 类型方法 | [TYPES.md](TYPES.md) | str / list / dict / set / 数值 / 文件 / 通道 / 正则等方法 |
 | 扩展 | [EXTENSION.md](EXTENSION.md) | C ABI、注册入口、编译与使用流程 |
 

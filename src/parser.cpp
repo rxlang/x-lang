@@ -138,6 +138,7 @@ std::vector<AST*> Parser::parseStatementInner() {
     if (checkName("switch")) return {parseSwitch()};
     if (checkName("concept")) return {parseConceptDef()};
     if (checkName("constexpr")) return {parseConstexprDecl()};
+    if (checkName("xen_cmd")) return {parseXenCmd()};
     // type Name = ...（类型别名；type 后必须跟 NAME 且其后为 '='）
     if (checkName("type") && peek().type == TokType::NAME &&
         peek(2).type == TokType::OP && peek(2).text == "=") {
@@ -1674,6 +1675,51 @@ AST* Parser::parseConstexprDecl() {
     expectOp("=");
     n->value = parseTest();
     expectNewline();
+    return n;
+}
+
+// ==================== xen_cmd（注册全局 xen 指令） ====================
+// 语法：
+//     xen_cmd "name" ["help"]:
+//         <指令体>
+// 指令体被解析成一个合成函数（形参固定为 args），注册时把函数对象交给内建
+// __xen_cmd_register；真正被调用时由内建回调该函数。
+static std::string sanitizeCmdName(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_';
+        out += ok ? c : '_';
+    }
+    return out;
+}
+
+AST* Parser::parseXenCmd() {
+    XenCmdStmt* n = make<XenCmdStmt>();
+    pos++;   // xen_cmd
+    if (!checkType(TokType::STRING) || cur().fstring)
+        err("xen_cmd 后面必须是字符串字面量（指令名）");
+    n->name = cur().strVal;
+    if (n->name.empty()) err("xen_cmd 指令名不能为空");
+    if (n->name.find_first_of(" \t/\\") != std::string::npos)
+        err("xen_cmd 指令名不能包含空格、斜杠或反斜杠");
+    pos++;
+    if (checkType(TokType::STRING) && !cur().fstring) {
+        n->help = cur().strVal;
+        pos++;
+    }
+    // 合成处理函数：形参 args（命令名之后的参数列表），函数体即指令体
+    FunctionDef* fd = make<FunctionDef>();
+    fd->line = n->line;
+    fd->col = n->col;
+    fd->name = "__xen_cmd_" + sanitizeCmdName(n->name);
+    arguments* args = make<arguments>();
+    arg* a = make<arg>();
+    a->name = "args";
+    args->args.push_back(a);
+    fd->args = args;
+    fd->body = parseBlock();
+    n->handler = fd;
     return n;
 }
 

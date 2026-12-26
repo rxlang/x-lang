@@ -153,7 +153,7 @@ struct Gen {
 
 ### 5.4 import 处理
 
-`isBuiltinModuleName()` 判断 40 个内置模块名；文件模块按源码位置查找并调用 `compileModuleSource()`，结果缓存于 `moduleCache`（path → func idx）与 `moduleNameCache`（name → func idx，相对名以「起点目录 + 原名」为键避免同名串扰）。编译期把 AST 节点映射到模块表索引，生成 `OP_IMPORT_MODULE`（u32 module_idx）、`OP_IMPORT_ATTR`（u32 name_idx）与 `OP_IMPORT_STAR`（u32 module_idx）。
+`isBuiltinModuleName()` 判断 41 个内置模块名；文件模块按源码位置查找并调用 `compileModuleSource()`，结果缓存于 `moduleCache`（path → func idx）与 `moduleNameCache`（name → func idx，相对名以「起点目录 + 原名」为键避免同名串扰）。编译期把 AST 节点映射到模块表索引，生成 `OP_IMPORT_MODULE`（u32 module_idx）、`OP_IMPORT_ATTR`（u32 name_idx）与 `OP_IMPORT_STAR`（u32 module_idx）。
 
 **解析算法（2.6 / 4.4 包模型）**：
 

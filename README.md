@@ -10,13 +10,14 @@
 
 ## 特性速览
 
-- **语法**：缩进块、`if/elif/else`、`for/while`（含 `else`）、`break/continue`（含标签 break）、`match/case` 模式匹配（含 `{**rest}` 字典剩余模式）、`switch/case`、可选链 `?.` 与空值合并 `??`、字典展开 `{**d}`、列表/字典/集合推导式、生成器表达式（`sum(x for x in y)`）、`lambda`、闭包、生成器、`global/nonlocal`、装饰器、`with` 上下文管理器（`__enter__`/`__exit__`）、`super()` 父类调用、`del`（全局名 / 属性 / 下标元素）、相对 import / 目录包 / `__all__`。
+- **语法**：缩进块、`if/elif/else`、`for/while`（含 `else`）、`break/continue`（含标签 break）、`match/case` 模式匹配（含 `{**rest}` 字典剩余模式）、`switch/case`、可选链 `?.` 与空值合并 `??`、字典展开 `{**d}`、列表/字典/集合推导式、生成器表达式（`sum(x for x in y)`）、`lambda`、闭包、生成器、`global/nonlocal`、装饰器、`with` 上下文管理器（`__enter__`/`__exit__`）、`super()` 父类调用、`del`（全局名 / 属性 / 下标元素）、相对 import / 目录包 / `__all__`、`xen_cmd`（把脚本注册成全局 `xen` 指令）。
 - **异常**：`try/except/else/finally`（类型继承匹配、元组类型、`as` 绑定、裸 `except`）、`raise` / 裸 `raise`，内建异常层次（`Exception` → `ArithmeticError` / `LookupError` / `TypeError` / `ValueError` / `RuntimeError` …），运行时错误与 `assert` 同样可捕获，未捕获时打印回溯并以退出码 1 结束。帧间传播走状态位而非 C++ 栈展开，`raise`+`except` 热路径与 CPython 同量级。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
-- **标准库**：约 50 个内置函数与类型，**40 个内置模块名**（满血版）。除基础模块 `os`（含 `os.path`） `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，`sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表），以及能力层 `peg`（PEG/解析组合子 + 带位置通用节点） `quote`（准引用 / hygienic codegen） `cordis`（插件框架） `util`（SPI ServiceLoader） `proxy`（子类代理/动态代理/AOP） `buildgraph`（`incremental` 增量构建 DAG） `sourcemap`（Source Map v3 生成）；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
+- **标准库**：约 50 个内置函数与类型，**41 个内置模块名**（满血版）。除基础模块 `os`（含 `os.path`） `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，`sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表）、`cmd`（全局指令管理），以及能力层 `peg`（PEG/解析组合子 + 带位置通用节点） `quote`（准引用 / hygienic codegen） `cordis`（插件框架） `util`（SPI ServiceLoader） `proxy`（子类代理/动态代理/AOP） `buildgraph`（`incremental` 增量构建 DAG） `sourcemap`（Source Map v3 生成）；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
 - **工程能力**：IR 可序列化为二进制（当前 v6：v4 起含导出面/注册表种子/内嵌包等包段，v5 增加仅关键字参数槽，v6 位置表含列与结束位置），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`add`/`search`/`info`/`publish`/`unpublish`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
+- **全局指令**：脚本里写 `xen_cmd "name" "说明":` + 缩进块，就能把一段脚本注册成**全局** `xen` 指令 —— `xen <name>` 在任意目录可调用，不必写 C++ 扩展，也不像 `x.json` 的 `scripts` 那样只在项目目录内可见。指令体里可拿到 `args`（指令名之后的参数）与 `sys.argv`。C++ 扩展（`xen cmd register`）与脚本指令共用同一张全局表（`$X_HOME/cmds.json`），**注册与管理三侧互通**：CLI 的 `xen cmd list|remove`、x 侧内置 `cmd` 模块（`cmd.list()` / `cmd.info()` / `cmd.exists()` / `cmd.remove()`）、C++ 扩展侧扩展 ABI 3 的 `lax_command_*`。详见 [语言文档](docs/api/LANGUAGE.md#47-注册全局指令xen_cmd)。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
 
@@ -96,7 +97,7 @@ xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）
 | `xen publish [dir] [--to github,gitee] [--ci\|--local] [--force\|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]` | 打包并发 release + 提交 registry |
 | `xen unpublish @scope/name [@ver]` | 从 registry 删除版本 / 整包（需二次确认） |
 | `xen update` | 更新 x 语言到最新 release（多镜像 + sha256 校验） |
-| `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（`xen <name>` 派发扩展 CLI） |
+| `xen cmd list\|info <name>\|register <name> <so>\|remove <name>` | 管理全局注册指令（C++ 扩展与 `xen_cmd` 脚本指令同表，`xen <name>` 派发） |
 | `xen version` | 版本、构建 commit 与平台信息 |
 
 `run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。registry 相关环境变量：`XEN_REGISTRY_URL`（API 地址）、`XEN_REGISTRY_TOKEN`（publish/unpublish 鉴权）、`XEN_GITHUB_TOKEN` / `XEN_GITEE_TOKEN`（发 release）、`XEN_MIRRORS`（下载镜像前缀）。详细接口见 [CLI 文档](docs/api/CLI.md)。

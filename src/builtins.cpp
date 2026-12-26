@@ -4,6 +4,7 @@
 #include "lexer.h"
 #include "parser.h"
 #include "ast.h"
+#include "cmds.h"
 #include <cmath>
 #include <regex>
 #include <chrono>
@@ -230,6 +231,35 @@ void registerBuiltins(VM& vm) {
         auto* dst = target.as<DictObj>();
         for (auto& e : src.as<DictObj>()->entries) dst->set(e.first, e.second);
         return target;
+    });
+
+    // xen_cmd 语句的落地：把指令体注册进全局指令表（~/.x/cmds.json）。
+    // 以「已注册指令」模式运行时（xen <name> ...），不写注册表，
+    // 而是把指令体登记为待调用处理器，由 VM::run 在模块体结束后回调。
+    vm.registerBuiltin("__xen_cmd_register", [](VM& vm2, CallArgs& a) -> Value {
+        std::string name = strValue(argAt(a, 0, "name"));
+        std::string help = strValue(argAt(a, 1, "help"));
+        std::string script = strValue(argAt(a, 2, "script"));
+        std::string func = strValue(argAt(a, 3, "func"));
+        Value handler = argAt(a, 4, "handler");
+        if (!vm2.commandDispatch.empty()) {
+            // 已注册指令模式：只认本次要跑的那条指令，其余直接跳过
+            if (name != vm2.commandDispatch) return Value();
+            vm2.pendingCmdHandler = handler;
+            auto* lst = new ListObj();
+            for (size_t i = 1; i < vm2.argv.size(); i++)
+                lst->items.push_back(Value(new StrObj(vm2.argv[i])));
+            vm2.pendingCmdArgs.push_back(Value(lst));
+            vm2.cmdHandlerFound = true;
+            return Value();
+        }
+        std::string err;
+        std::string abs = cmdsAbsPath(script);
+        if (!cmdsRegisterScript(name, abs, func, help, &err))
+            vm2.runtimeError(strfmt("RuntimeError: 注册全局指令失败: ", err));
+        printf("已注册全局指令 xen %s → %s\n", name.c_str(), abs.c_str());
+        fflush(stdout);
+        return Value();
     });
 
     // 内部辅助：match 模式 {**rest} —— 返回去掉已匹配键后的剩余字典
@@ -851,6 +881,16 @@ void registerBuiltins(VM& vm) {
 // ---------------------------------------------------------------- 内置模块创建
 static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->setGlobal(k, v); }
 
+// 全局指令表条目 → dict（cmd 模块用）
+static Value cmdEntryDict(const CmdEntry& e) {
+    auto* d = new DictObj();
+    d->setStr("name", Value(new StrObj(e.name)));
+    d->setStr("help", Value(new StrObj(e.help)));
+    d->setStr("kind", Value(new StrObj(e.kind)));
+    d->setStr("path", Value(new StrObj(e.kind == "script" ? e.script : e.so)));
+    return Value(d);
+}
+
 // 满血标准库扩展（stdlib.cpp）：优先接管升级/新增的模块；返回 nullptr 走下方原有实现
 ModuleObj* createExtendedModule(VM& vm, const std::string& name);
 // SQL 与注册表（sqlmod.cpp）：sqlite 包装 + 类 Windows 注册表 API
@@ -881,6 +921,42 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (name == "buildgraph" || name == "incremental") return createBuildGraphModule(vm, name);
     if (name == "sourcemap") return createSourceMapModule(vm);
     if (name == "ffi") return createFfiModule(vm);
+    if (name == "cmd") {
+        // 全局指令管理：读写全局注册表 $X_HOME/cmds.json
+        // （C++ 扩展指令与 x-lang 的 xen_cmd 脚本指令同表）。
+        auto* m = new ModuleObj("cmd");
+        // cmd.list() -> list[dict]：全部已注册指令
+        vm.registerBuiltinInModule(m, "list", [](VM&, CallArgs&) -> Value {
+            std::vector<CmdEntry> entries;
+            cmdsLoad(entries);
+            auto* r = new ListObj();
+            for (auto& e : entries) r->items.push_back(cmdEntryDict(e));
+            return Value(r);
+        });
+        // cmd.info(name) -> dict | None
+        vm.registerBuiltinInModule(m, "info", [](VM&, CallArgs& a) -> Value {
+            if (a.pos.empty()) return Value();
+            CmdEntry e;
+            if (!cmdsFind(strValue(a.pos[0]), e)) return Value();
+            return cmdEntryDict(e);
+        });
+        // cmd.exists(name) -> bool
+        vm.registerBuiltinInModule(m, "exists", [](VM&, CallArgs& a) -> Value {
+            if (a.pos.empty()) return Value(false);
+            return Value(cmdsExists(strValue(a.pos[0])));
+        });
+        // cmd.remove(name) -> bool：移除一条；so 型顺带删掉复制过去的 .so
+        vm.registerBuiltinInModule(m, "remove", [](VM&, CallArgs& a) -> Value {
+            if (a.pos.empty()) return Value(false);
+            std::string err;
+            return Value(cmdsRemove(strValue(a.pos[0]), &err));
+        });
+        // cmd.registry_path() -> str：注册表文件路径
+        vm.registerBuiltinInModule(m, "registry_path", [](VM&, CallArgs&) -> Value {
+            return Value(new StrObj(cmdsPath()));
+        });
+        return m;
+    }
     if (name == "sys") {
         auto* m = new ModuleObj("sys");
         auto* argv = new ListObj();

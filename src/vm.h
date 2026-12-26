@@ -264,6 +264,15 @@ public:
     // 线程进入时继承创建者的程序，之后各自的切换互不可见。
     static thread_local LAX_TLS_IE const IRProgram* prog;
     std::vector<std::string> argv;        // 命令行参数（sys.argv）
+
+    // ---- 全局指令派发（xen_cmd） ----
+    // commandDispatch 非空：当前进程是以「已注册指令」模式运行的（xen <name> ...）。
+    // 此时 xen_cmd 语句不再往注册表写条目，而是把指令体登记为待调用处理器；
+    // 模块体执行完毕后由 VM::run 回调（此时顶层代码已跑完，指令体拿到干净的现场）。
+    std::string commandDispatch;
+    Value pendingCmdHandler;
+    std::vector<Value> pendingCmdArgs;
+    bool cmdHandlerFound = false;   // 本次运行是否找到了对应的 xen_cmd 指令体
     // 活动帧（回溯）——thread_local：goroutine 线程各自独立
     static thread_local std::vector<Frame*> callStack;
     // 调用深度（thread_local：每个 goroutine 独立计数）。

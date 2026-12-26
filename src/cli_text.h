@@ -349,21 +349,24 @@ XEN_GITEE_TOKEN（发对应平台 release）。CI 环境自动读取 GITHUB_REPO
     },
     {
         "cmd",
-        "xen cmd list|register <name> <so>|remove <name>",
-        "管理全局注册指令（扩展 CLI）",
+        "xen cmd list|info <name>|register <name> <so>|remove <name>",
+        "管理全局注册指令（C++ 扩展 / xen_cmd 脚本指令）",
         4,
         R"HELP(xen cmd — 管理全局注册指令
 
 用法:
   xen cmd list
+  xen cmd info <name>
   xen cmd register <name> <so>
   xen cmd remove <name>
 
-说明: 注册的扩展指令存入 $X_HOME/cmds.json，之后可直接 xen <name> 调用。
+说明: 注册的指令存入 $X_HOME/cmds.json，之后可直接 xen <name> 调用。
+两种来源共用一张表：C++ 扩展（xen cmd register，或脚本里的 xen_cmd 语句）。
 
 示例:
   xen cmd register hello ./hello.so
   xen cmd list
+  xen cmd info hello
   xen cmd remove hello)HELP"
     },
     {

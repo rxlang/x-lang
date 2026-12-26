@@ -185,6 +185,48 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
 	done
+	@echo "== xen_cmd 全局指令 =="
+	@# xen_cmd 语句把脚本注册成全局 xen 指令。注册写的是 $X_HOME/cmds.json，
+	@# 属于全局副作用 —— 用独立的 X_HOME 隔离，绝不碰开发者自己的 ~/.x。
+	@rm -rf $(BUILD)/xcmd_home && mkdir -p $(BUILD)/xcmd_home
+	@out=$$(X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen run tests/xen_cmd.x 2>&1); \
+	if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] xen_cmd 语句执行"; \
+	else echo "  [FAIL] xen_cmd 语句执行: $$out"; exit 1; fi
+	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen cmd list | grep -q "xlang-selftest" || \
+	 { echo "  [FAIL] xen_cmd 没有注册进全局指令表"; exit 1; }
+	@out=$$(X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen xlang-selftest foo 2>&1); \
+	if echo "$$out" | grep -q "SELFTEST-OK"; then echo "  [PASS] xen_cmd 指令派发"; \
+	else echo "  [FAIL] xen_cmd 指令派发: $$out"; exit 1; fi
+	@# 指令体必须拿到命令名之后的参数
+	@out=$$(X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen xlang-selftest foo 2>&1); \
+	if echo "$$out" | grep -q 'SELFTEST-ARG foo'; then echo "  [PASS] xen_cmd 指令参数"; \
+	else echo "  [FAIL] xen_cmd 指令参数: $$out"; exit 1; fi
+	@# 三种 JIT 模式输出一致（注册语句在模块体里，会被 JIT 编译）
+	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen run --jit-threshold 1 tests/xen_cmd.x > /tmp/xen_xcmd_hot.txt 2>&1
+	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen run tests/xen_cmd.x > /tmp/xen_xcmd_on.txt 2>&1
+	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen run --no-jit tests/xen_cmd.x > /tmp/xen_xcmd_off.txt 2>&1
+	@if diff -q /tmp/xen_xcmd_hot.txt /tmp/xen_xcmd_off.txt >/dev/null && \
+	    diff -q /tmp/xen_xcmd_on.txt  /tmp/xen_xcmd_off.txt >/dev/null; then \
+		echo "  [PASS] xen_cmd JIT 一致"; \
+	else echo "  [FAIL] xen_cmd JIT 不一致"; \
+		diff /tmp/xen_xcmd_hot.txt /tmp/xen_xcmd_off.txt | head -20; exit 1; fi
+	@out=$$(X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen cmd info xlang-selftest 2>&1); \
+	if echo "$$out" | grep -q "自检命令"; then echo "  [PASS] xen cmd info"; \
+	else echo "  [FAIL] xen cmd info: $$out"; exit 1; fi
+	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen cmd remove xlang-selftest >/dev/null
+	@echo "== 全局指令管理（x 侧 cmd 模块 / C++ 侧 ABI 3） =="
+	@rm -rf $(BUILD)/xcmd_api_home && mkdir -p $(BUILD)/xcmd_api_home
+	@g++ -std=c++17 -shared -fPIC -Isrc -o $(BUILD)/cmd_api_demo.so tests/cmd_api_demo.cpp
+	@out=$$(X_HOME=$(BUILD)/xcmd_api_home $(BUILD)/xen run --ext $(BUILD)/cmd_api_demo.so tests/cmd_api_test.x 2>&1); \
+	if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] ABI 3 全局指令管理"; \
+	else echo "  [FAIL] ABI 3 全局指令管理: $$out"; exit 1; fi
+	@echo "== 扩展 ABI 头文件同步 =="
+	@# ext_api.cpp 里内嵌了一份 abi.h（xen build/pack 时写给扩展作者）。
+	@# 那是手工副本，必须与 src/abi.h 逐字节一致，否则扩展拿到的头文件是旧的。
+	@sed -n '/R"LAXABI(/,/^)LAXABI"/p' src/ext_api.cpp | sed '1s/.*R"LAXABI(//' | sed '$$d' > /tmp/xen_abi_embed.h
+	@diff -q /tmp/xen_abi_embed.h src/abi.h >/dev/null || \
+	 { echo "  [FAIL] ext_api.cpp 内嵌的 abi.h 与 src/abi.h 不一致"; exit 1; }
+	@echo "  [PASS] 内嵌 abi.h 与 src/abi.h 一致"
 	@echo "== 包机制端到端 =="
 	@sh tests/pkg_e2e.sh $(BUILD)/xen
 	@echo "== ffi 动态加载 =="

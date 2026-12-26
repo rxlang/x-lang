@@ -31,6 +31,7 @@ global nonlocal assert True False None Object as
 async await go defer select chan implements
 satisfies instanceof switch concept constexpr
 try except finally raise with del
+xen_cmd
 ```
 
 ### 1.3 数字
@@ -272,6 +273,43 @@ def outer():
     return inner
 ```
 
+### 4.7 注册全局指令（xen_cmd）
+
+`xen_cmd` 把一段脚本注册成 **全局** 的 xen 指令 —— 不需要写 C++ 扩展，也不受项目目录限制，注册后在任意目录都能用 `xen <name>` 调用。
+
+```python
+xen_cmd "hello" "打招呼":
+    print("hello")
+```
+
+| 位置 | 含义 |
+|------|------|
+| `"hello"` | 指令名（字符串字面量，必填）。不能含空格、斜杠 |
+| `"打招呼"` | 说明文本（字符串字面量，可选），显示在 `xen cmd list` 里 |
+| 缩进块 | 指令体。执行 `xen hello` 时运行 |
+
+指令体里可以拿到：
+
+| 名字 | 内容 |
+|------|------|
+| `args` | 指令名之后的参数列表（`xen hello a b` → `["a", "b"]`） |
+| `sys.argv` | 完整命令行（`argv[0]` 是指令名本身） |
+
+**执行时机**：脚本每运行一次，就把指令写进全局指令表（`$X_HOME/cmds.json`）：
+
+```bash
+$ xen run tools/hello.x
+已注册全局指令 xen hello → /abs/path/tools/hello.x
+
+$ xen hello world          # 任意目录
+hello
+```
+
+- **注册是全局副作用**：`xen run` 会写 `$X_HOME/cmds.json`（默认 `~/.x/cmds.json`）。
+- `xen cmd list` 列出全部注册指令（C++ 扩展与脚本指令同表），`xen cmd remove <name>` 移除。
+- `xen <name>` 派发时，脚本的**顶层代码也会执行**（与 `xen run` 一致），指令体在顶层之后跑。
+- `xen_cmd` 只能写在模块顶层；写在函数里是编译错误。
+
 ## 5. 函数
 
 ### 5.1 定义与调用
@@ -509,7 +547,7 @@ from os import getcwd, listdir
 print(os.getcwd(), osp.join("a", "b"), argv, m.sqrt(4))
 ```
 
-- 内置模块（40 个模块名）：`sys`、`os`（含 `os.path`）、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`、`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`、`incremental`、`sourcemap`
+- 内置模块（41 个模块名）：`sys`、`os`（含 `os.path`）、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`、`cmd`、`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`、`incremental`、`sourcemap`
 - 文件模块：`import mymodule` 会在当前目录（及编译搜索目录）查找 `mymodule.x`
 - 包模块：未命中内置与源码时，依次查「内嵌包 → 项目 `.x/module/` → 全局 `~/.x/module/`」
 - `from` 导入的名单可以用括号包裹并跨行书写（允许尾逗号与 `as` 别名）：
@@ -601,6 +639,30 @@ if __name__ == "__main__":
 - 这是 `if __name__ == "__main__": main()` 能正常工作的基础：被导入时该条件为假，
   直接运行时为真。
 - 打包后的可执行文件里 `__file__` 指向编译时记录的源码路径（不是可执行文件自身）。
+
+### 8.3 全局指令管理（`cmd` 模块）
+
+`xen_cmd` 语句（见 [4.7](#47-注册全局指令xen_cmd)）负责**注册**全局指令；内置 `cmd` 模块负责**管理**它们 —— 读写的是同一张全局注册表（`$X_HOME/cmds.json`），C++ 扩展指令（`xen cmd register`）与 x-lang 脚本指令同表。
+
+```python
+import cmd
+
+for c in cmd.list():
+    print(c["name"], c["kind"], c["help"])
+
+if cmd.exists("old-tool"):
+    cmd.remove("old-tool")
+```
+
+| 成员 | 说明 |
+|------|------|
+| `cmd.list()` | 全部已注册指令：`[{name, help, kind, path}, ...]` |
+| `cmd.info(name)` | 单条指令的同结构字典；不存在返回 `None` |
+| `cmd.exists(name)` | 是否已注册 |
+| `cmd.remove(name)` | 移除一条，返回是否成功（`so` 型顺带删掉复制过去的 `.so`） |
+| `cmd.registry_path()` | 注册表文件路径 |
+
+`kind` 为 `"so"`（C++ 扩展）或 `"script"`（x-lang 脚本）。CLI 侧的对等命令是 `xen cmd list` / `xen cmd remove`；C++ 扩展侧是扩展 ABI 3 的 `lax_command_*`（见 [扩展文档](EXTENSION.md)）。
 
 ## 9. 并发
 

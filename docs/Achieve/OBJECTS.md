@@ -256,9 +256,9 @@ vm.builtins["int"]   = builtinTypeClass(ObjType::Int);
 
 ## 9. 内置模块注册
 
-`createBuiltinModule(vm, name)` 按模块名创建 `ModuleObj` 并注册函数。当前共 40 个内置模块名：
+`createBuiltinModule(vm, name)` 按模块名创建 `ModuleObj` 并注册函数。当前共 41 个内置模块名：
 
-- 基础/内核模块（`sys` / `os` / `os.path` / `math` / `json` / `time` / `random` / `re` / `argparse` / `ast` / `tokenize`）在 `builtins.cpp`；
+- 基础/内核模块（`sys` / `os` / `os.path` / `math` / `json` / `time` / `random` / `re` / `argparse` / `ast` / `tokenize` / `cmd`）在 `builtins.cpp`；
 - 满血模块（`hashlib` / `base64` / `binascii` / `uuid` / `urllib` / `urllib.parse` / `pathlib` / `collections` / `itertools` / `datetime` …）在 `stdlib.cpp`；
 - `sql` / `registry` 在 `sqlmod.cpp`；
 - 能力层 `peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph`（`incremental` 别名）/ `sourcemap` 分别在 `pegmod.cpp` / `quotemod.cpp` / `cordismod.cpp` / `utilmod.cpp` / `proxymod.cpp` / `buildgraphmod.cpp` / `sourcemapmod.cpp`。
