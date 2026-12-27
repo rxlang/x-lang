@@ -184,7 +184,8 @@ Gitee 国内镜像（release 附件，tag latest）
 
 ### 改动没生效？先看构建 commit
 
-`xen version` 会打印编译时注入的源码 commit：
+`xen version` 会打印编译时注入的源码 commit（以下为**示例输出**，其中 commit 与构建日期
+是当时的快照，不代表当前构建；请以你本机实际输出为准）：
 
 ```text
 $ xen version

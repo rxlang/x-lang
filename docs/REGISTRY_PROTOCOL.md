@@ -796,8 +796,8 @@ registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGIS
 
 1. **协议（本文档）** ✅ —— API 契约、D1 schema、元信息格式、鉴权、发布流程、CI 模板
 2. **服务端** ✅ —— Workers API + D1 + token + OAuth 会话 + 用户管理端点，已部署到 `api.rtcnnavext.de5.net`
-3. **Web UI** —— Pages 包浏览市场 + 用户中心（OAuth 登录、token/scope/包管理），接 API
-4. **客户端** —— `xen search/info/add/publish/unpublish`
+3. **Web UI** ✅ —— Pages 包浏览市场 + 用户中心（OAuth 登录、token/scope/包管理），已接入 API
+4. **客户端** ✅ —— `xen search/info/add/publish/unpublish`（`source_hash` 缓存、逐源下载、`XEN_REGISTRY_URL` 覆盖，`.xe` 安装链路已实测；详见 [CLI.md](api/CLI.md)）
 5. **发布 Action + CI 模板** —— 官方包发布即同步
 6. **安全增强（后置）** —— ed25519 签名（v2）
 
@@ -805,7 +805,7 @@ registry 地址内置默认 `https://api.rtcnnavext.de5.net`，可用 `XEN_REGIS
 
 ## 13. 待办与开放问题
 
-- [ ] 域名 DNS 与 Cloudflare 账号接入（`registry.rtcnnavext.de5.net` Web UI / `api.*` API）
+- [x] 域名 DNS 与 Cloudflare 账号接入（`registry.rtcnnavext.de5.net` Web UI / `api.*` API）—— 见 §2，服务端已线上部署
 - [ ] OAuth App 注册：GitHub OAuth App、Gitee 应用，配置 client id/secret 到 Workers secrets；
       确定组织成员校验用哪个平台 API（GitHub `/user/orgs`、Gitee 对应端点）
 - [ ] JWT 签名 secret 生成与配置（轮换规则见 §4.6：7 天有效、每天最多轮换一次、无服务端吊销）
