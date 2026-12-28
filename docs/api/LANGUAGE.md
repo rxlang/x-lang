@@ -307,7 +307,7 @@ hello
 
 - **注册是全局副作用**：`xen run` 会写 `$X_HOME/cmds.json`（默认 `~/.x/cmds.json`）。
 - `xen cmd list` 列出全部注册指令（C++ 扩展与脚本指令同表），`xen cmd remove <name>` 移除。
-- `xen <name>` 派发时，脚本的**顶层代码也会执行**（与 `xen run` 一致），指令体在顶层之后跑。
+- `xen <name>` 派发时，脚本的**顶层代码也会执行**（与 `xen run` 一致），指令体在顶层之后跑；此时 `__name__` 为**指令名**而非 `"__main__"`，因此脚本里的 `if __name__ == "__main__": main()` 保护块不会与指令体重复执行（顶层其余代码、import 与 `xen_cmd` 注册语句照常执行）。
 - `xen_cmd` 只能写在模块顶层；写在函数里是编译错误。
 
 ## 5. 函数

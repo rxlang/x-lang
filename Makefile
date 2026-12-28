@@ -190,7 +190,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	@# 属于全局副作用 —— 用独立的 X_HOME 隔离，绝不碰开发者自己的 ~/.x。
 	@rm -rf $(BUILD)/xcmd_home && mkdir -p $(BUILD)/xcmd_home
 	@out=$$(X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen run tests/xen_cmd.x 2>&1); \
-	if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] xen_cmd 语句执行"; \
+	if echo "$$out" | grep -q "PASSED" && echo "$$out" | grep -q "MAIN-RAN"; \
+		then echo "  [PASS] xen_cmd 语句执行"; \
 	else echo "  [FAIL] xen_cmd 语句执行: $$out"; exit 1; fi
 	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen cmd list | grep -q "xlang-selftest" || \
 	 { echo "  [FAIL] xen_cmd 没有注册进全局指令表"; exit 1; }
@@ -201,6 +202,11 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	@out=$$(X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen xlang-selftest foo 2>&1); \
 	if echo "$$out" | grep -q 'SELFTEST-ARG foo'; then echo "  [PASS] xen_cmd 指令参数"; \
 	else echo "  [FAIL] xen_cmd 指令参数: $$out"; exit 1; fi
+	@# 派发模式下 __name__ 是指令名，__main__ 保护块不得与指令体重复执行
+	@out=$$(X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen xlang-selftest foo 2>&1); \
+	if echo "$$out" | grep -q "PASSED" && ! echo "$$out" | grep -q "MAIN-RAN"; \
+		then echo "  [PASS] xen_cmd 派发不触发 __main__ 保护块"; \
+	else echo "  [FAIL] xen_cmd 派发 __name__ 语义: $$out"; exit 1; fi
 	@# 三种 JIT 模式输出一致（注册语句在模块体里，会被 JIT 编译）
 	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen run --jit-threshold 1 tests/xen_cmd.x > /tmp/xen_xcmd_hot.txt 2>&1
 	@X_HOME=$(BUILD)/xcmd_home $(BUILD)/xen run tests/xen_cmd.x > /tmp/xen_xcmd_on.txt 2>&1

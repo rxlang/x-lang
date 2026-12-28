@@ -17,4 +17,9 @@ xen_cmd "xlang-selftest" "自检命令":
     if len(args) > 0:
         print("SELFTEST-ARG", args[0])
 
+# 派发模式下 __name__ 是指令名，不是 "__main__"：
+# 顶层这段保护块只在 `xen run` 时跑，不会与指令体重复执行。
+if __name__ == "__main__":
+    print("MAIN-RAN")
+
 print("PASSED")

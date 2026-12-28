@@ -319,7 +319,7 @@ xen <name> [args...]           # 派发
 派发时按 `kind` 分两路：
 
 - `so`：dlopen → `lax_set_api` → `lax_extension_register` → `lax_cmd_main`
-- `script`：重新运行该脚本，脚本里的 `xen_cmd` 语句把指令体交给 VM，模块体跑完后回调；指令体拿到 `args`（指令名之后的参数）与 `sys.argv`
+- `script`：重新运行该脚本，脚本里的 `xen_cmd` 语句把指令体交给 VM，模块体跑完后回调；此时 `__name__` 是指令名（不是 `"__main__"`，避免顶层 `if __name__ == "__main__"` 入口重复执行），指令体拿到 `args`（指令名之后的参数）与 `sys.argv`
 
 脚本侧的写法与语义见 [语言文档](LANGUAGE.md#47-注册全局指令xen_cmd)，x 侧的管理接口见内置 `cmd` 模块（[语言文档](LANGUAGE.md#83-全局指令管理cmd-模块)）。派发时返回进程退出码。
 

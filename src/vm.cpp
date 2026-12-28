@@ -2653,7 +2653,9 @@ void VM::run(const IRProgram& program) {
     auto* mainMod = new ModuleObj(program.source_name);
     mainMod->path = program.source_name;
     // 主脚本按 Python 惯例是 __main__：`if __name__ == "__main__": main()` 才能生效。
-    mainMod->setGlobal("__name__", Value(makeStr("__main__")));
+    // 已注册指令（xen_cmd）派发模式下改用指令名，使脚本顶层的 __main__ 保护块
+    // 不会与指令体重复执行；顶层其它代码照常运行，指令体在模块体之后回调。
+    mainMod->setGlobal("__name__", Value(makeStr(commandDispatch.empty() ? "__main__" : commandDispatch)));
     if (!program.source_name.empty())
         mainMod->setGlobal("__file__", Value(makeStr(program.source_name)));
     // 概念类型对象由模块体里的 OP_MAKE_CONCEPT 绑定到各自模块命名空间；
