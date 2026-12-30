@@ -26,6 +26,8 @@ struct ProgScope {
 // builtins.cpp 提供
 void registerBuiltins(VM& vm);
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name);
+void registerNativeBuiltin(VM& vm, const std::string& name);
+bool isNativeBuiltinModule(const std::string& name);
 
 // YIELD 返回的值（跨 execute 边界传递）
 thread_local Value g_yieldedValue;
@@ -2485,6 +2487,16 @@ ModuleObj* VM::builtinModule(const std::string& name) {
     if (it != builtinModules.end()) {
         it->second.u.obj->incref();   // 调用方持有独立引用
         return it->second.as<ModuleObj>();
+    }
+    // fiso / socket / openssl 已与 xen 一体编译：直接注册为内置标准库，
+    // 不再需要 xen add @rxlang/<name> 或 dlopen 任何 .so。
+    if (isNativeBuiltinModule(name)) {
+        registerNativeBuiltin(*this, name);
+        it = builtinModules.find(name);
+        if (it != builtinModules.end()) {
+            it->second.u.obj->incref();
+            return it->second.as<ModuleObj>();
+        }
     }
     ModuleObj* mod = createBuiltinModule(*this, name);
     bool fromNativePkg = false;  // .so 加载路径：模块已由 register_function 缓存，勿重复接管

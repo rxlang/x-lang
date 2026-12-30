@@ -8,6 +8,7 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 | header-only 单文件库 | `json`（[nlohmann/json v3.11.3]）、`hashlib` `base64` `binascii`（[xhash.h]，自写单文件，MD5/SHA1/SHA256/SHA512/CRC32）、`sql` `registry`（SQLite amalgamation，WAL；registry 为类 Windows 注册表） |
 | 语言内核 | `argparse` `ast` `tokenize` `cmd` |
 | 愿望清单能力层 | `peg` `quote` `cordis` `util` `proxy` `buildgraph`（别名 `incremental`） `sourcemap`（7 个实现 / 8 个模块名） |
+| 与 xen 一体编译的原生库 | `fiso`（文件 / IPC / shm+sem / 信号）、`socket`（TCP/UDP/TLS/HTTP/WS/SSE/FTP）、`openssl`（OpenSSL 3 密码学 / X.509）；直接链接宿主 VM，无需 `xen add`、无需 ABI2 动态扩展 |
 
 > 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
 

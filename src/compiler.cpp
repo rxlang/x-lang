@@ -27,6 +27,8 @@ bool isBuiltinModuleName(const std::string& name) {
         "textwrap", "datetime", "shutil",
         // SQL 与注册表（sqlmod.cpp：SQLite WAL + 类 Windows 注册表）
         "sql", "registry",
+        // 与 xen 一体编译的原生标准库（native_builtins.cpp，无需安装包）
+        "fiso", "socket", "openssl",
     };
     for (auto* b : builtins)
         if (name == b) return true;

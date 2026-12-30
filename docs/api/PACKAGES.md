@@ -282,7 +282,30 @@ $X_HOME/
             └── 1.2.0-<...>.xe.meta   # source_hash / sha256 / size / cached_at
 ```
 
-命中条件：`.meta` 里的 `source_hash` 与服务端一致，且本地 `.xe` 的 sha256 等于服务端 `sha256`；命中则跳过下载。GitHub 源下载前自动套 `XEN_MIRRORS` 镜像前缀，镜像全失败再回退原站。
+命中条件：`.meta` 里的 `source_hash` 与服务端一致，且本地 `.xe` 的 sha256 等于服务端 `sha256`；命中则跳过下载。GitHub 源下载前自动套镜像前缀，镜像全失败再回退原站。
+
+### 7.1 自定义下载器与 `.x/d/` 配置
+
+`xen add` / `xen update` 的下载链按以下顺序尝试：
+
+1. **自定义 `.x/d/d.x`**：默认只有注释，其 sha256 作为「未改动」基线。文件被修改后（哈希变化），下次 `xen add` / `xen update` 会询问 `是否使用自定义下载逻辑？(y/n)`；同意后同哈希不再询问，之后一直使用这份 x-lang 脚本。再改哈希会重新询问；自定义失败时自动回退后续下载器。非交互环境（`XEN_DL_ASSUME_YES=1` 除外）会跳过并提示，不阻塞。
+2. **`.x/d/d.json` 的 `downloaders`**：默认 `["wget", "curl", "builtin"]`，即先试 `wget`，再试 `curl`，最后用内置下载器（POSIX socket + HTTP/1.1，HTTPS 通过 `dlopen` libssl，不依赖外部命令）。
+3. 下载器逐个尝试 URL 候选（镜像 + 原站 + Gitee 兜底），任一成功即止。
+
+项目级 `.x/d/d.json` / `.x/d/d.x` 优先于全局 `$X_HOME/d/d.json` / `$X_HOME/d/d.x`；首次下载时自动生成默认配置与仅含注释的 `d.x` 模板，审批状态记在同目录 `d.state.json`。所有原先硬编码的镜像、Gitee 源、下载器优先级也已搬入 `d.json`：
+
+```json
+{
+  "github_official": "https://github.com/",
+  "github_mirrors": ["https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"],
+  "gitee_repo": "gitrtcn/x-lang",
+  "gitee_base": "https://gitee.com/gitrtcn/x-lang",
+  "use_gitee": true,
+  "downloaders": ["wget", "curl", "builtin"]
+}
+```
+
+`d.x` 的调用约定：`xen run <d.x> <输出路径> <url1> [url2 ...]`，环境变量 `XEN_DL_OUT` / `XEN_DL_URLS` / `XEN_DL_SHA256` / `XEN_DL_MIRRORS`；把内容写入输出路径并以 0 退出即视为成功。环境变量 `XEN_MIRRORS` / `XEN_GITEE_REPO` / `XEN_GITEE_BASE` / `XEN_NO_GITEE=1` 仍可临时覆盖 `d.json`。
 
 项目根目录的 `.xgit/` 是本地版本账本（与 `.git` 对应）：
 

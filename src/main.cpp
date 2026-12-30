@@ -14,6 +14,7 @@
 #include "cmds.h"
 #include "cli_style.h"
 #include "cli_text.h"
+#include "dl.h"
 #include <nlohmann/json.hpp>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1053,27 +1054,9 @@ static int cmdPack(int argc, char** argv) {
 // ---------------------------------------------------------------- install
 static std::string xenRegistryBase();      // 前置声明：registry API 地址（优先 XEN_REGISTRY_URL）
 static int cmdAdd(int argc, char** argv);  // 前置声明：installProjectDeps 复用其下载/落地流程
+static bool xenHttpGet(const std::string& url, const std::string& out, int timeout = 60);
 static void xgitRecord(const std::string& op, const std::string& scope, const std::string& name,
                        const std::string& ver, const std::string& sourceHash);  // 前置声明
-
-// 统一 curl 下载参数：慢网络下自动重试 + 低速切换镜像，可用环境变量覆盖。
-//   XEN_NET_CONNECT  连接超时秒（默认 10）
-//   XEN_NET_MAXTIME  单个 URL 总超时秒（默认 300）
-//   XEN_NET_RETRY    重试次数（默认 3）
-//   XEN_NET_SPEED    低速阈值 KB/s，持续 30s 低于它则换下一个镜像（默认 1）
-static std::string xenCurlNetOpts() {
-    auto envInt = [](const char* k, int def) -> int {
-        const char* v = getenv(k);
-        if (!v || !*v) return def;
-        int n = atoi(v);
-        return n > 0 ? n : def;
-    };
-    return "--connect-timeout " + std::to_string(envInt("XEN_NET_CONNECT", 10))
-         + " --max-time " + std::to_string(envInt("XEN_NET_MAXTIME", 300))
-         + " --retry " + std::to_string(envInt("XEN_NET_RETRY", 3))
-         + " --retry-delay 2 --retry-connrefused"
-         + " --speed-time 30 --speed-limit " + std::to_string(envInt("XEN_NET_SPEED", 1) * 1024);
-}
 
 // 无参数 install：解析项目 x.json / x.mod.json 的 deps，逐个从 registry 安装并生成 x.lock.json。
 // 依赖键支持 "scope/name"、"@scope/name"、"@scope/name@ver"；值可为版本或 range（暂按精确版本处理，"*"/"latest"/range 取 latest）。
@@ -1319,9 +1302,9 @@ static int cmdAdd(int argc, char** argv) {
 
     // 未指定版本 → 取 latest
     if (ver.empty()) {
-        std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tmp + "/meta' '" +
-                          base + "/v1/pkgs/" + scope + "/" + name + "' 2>/dev/null";
-        if (system(cmd.c_str()) != 0) { cli_style::err("查询包信息失败\n"); return 1; }
+        if (!xenHttpGet(base + "/v1/pkgs/" + scope + "/" + name, tmp + "/meta")) {
+            cli_style::err("查询包信息失败\n"); return 1;
+        }
         try {
             auto j = nlohmann::json::parse(readSmallFile(tmp + "/meta"));
             auto vs = j.value("versions", nlohmann::json::array());
@@ -1332,9 +1315,9 @@ static int cmdAdd(int argc, char** argv) {
 
     // 取版本详情（urls / sha256 / size）
     {
-        std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tmp + "/ver' '" +
-                          base + "/v1/pkgs/" + scope + "/" + name + "/" + ver + "' 2>/dev/null";
-        if (system(cmd.c_str()) != 0) { cli_style::err("查询版本 %s 失败\n", ver.c_str()); return 1; }
+        if (!xenHttpGet(base + "/v1/pkgs/" + scope + "/" + name + "/" + ver, tmp + "/ver")) {
+            cli_style::err("查询版本 %s 失败\n", ver.c_str()); return 1;
+        }
     }
     nlohmann::json vj;
     try { vj = nlohmann::json::parse(readSmallFile(tmp + "/ver")); }
@@ -1415,26 +1398,12 @@ static int cmdAdd(int argc, char** argv) {
     }
 
     if (!fromCache) {
-        // GitHub 源自动走镜像（国内直连常失败）：镜像前缀 + 原 URL；镜像全失败再回退原站。
-        // Gitee 源直连。同一平台各源对应同一 .xe，sha256 一致，故先通者即可。
-        const char* envMir = getenv("XEN_MIRRORS");
-        std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
-        std::vector<std::string> candidates;
-        for (auto& url : picked) {
-            if (url.find("github.com") != std::string::npos) {
-                std::istringstream ss(mirrors); std::string m;
-                while (ss >> m) { if (m.back() != '/') m += '/'; candidates.push_back(m + url); }
-            }
-            candidates.push_back(url);
+        // 镜像、下载器优先级与自定义下载逻辑统一由 .x/d/d.json + .x/d/d.x 决定
+        DlConfig dlCfg = dlConfigLoad();
+        std::vector<std::string> candidates = dlMirrorUrls(dlCfg, picked);
+        if (!dlDownloadCandidates(candidates, xe, sha)) {
+            cli_style::err("所有下载源均失败\n"); return 1;
         }
-        bool got = false;
-        for (auto& url : candidates) {
-            cli_style::note("下载 %s\n", url.c_str());
-            std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + xe + "' '" + url + "' 2>/dev/null";
-            if (system(cmd.c_str()) == 0 && access(xe.c_str(), R_OK) == 0) { got = true; break; }
-            unlink(xe.c_str());
-        }
-        if (!got) { cli_style::err("所有下载源均失败\n"); return 1; }
     }
 
     // 校验 sha256（针对所选平台包）
@@ -1609,12 +1578,10 @@ static bool xenParseSpec(const std::string& spec, std::string& scope, std::strin
     return true;
 }
 
-// curl GET 到文件
-static bool xenHttpGet(const std::string& url, const std::string& out, int timeout = 60) {
-    (void)timeout;  // 网络参数统一走 xenCurlNetOpts（可用环境变量覆盖）
-    std::string cmd = "curl -fsSL " + xenCurlNetOpts()
-                    + " -o '" + out + "' '" + url + "' 2>/dev/null";
-    return system(cmd.c_str()) == 0 && access(out.c_str(), R_OK) == 0;
+// GET 到文件：走 .x/d/d.json 配置的下载器链（wget / curl / builtin）
+static bool xenHttpGet(const std::string& url, const std::string& out, int timeout) {
+    (void)timeout;
+    return dlHttpGet(url, out);
 }
 
 // 带 Bearer token 的请求，响应写文件，body 可选回传
@@ -2154,31 +2121,16 @@ static int cmdUpdate(int argc, char** argv) {
         return 1;
     }
     std::string asset = "xen-" + arch + ".tar.gz";
-    // 多源回退：官方 GitHub → 镜像前缀 → Gitee 兜底（与 x.install.sh 同源策略）。
-    // GitHub 资产最新；Gitee 异步同步有延迟，放最后兜底。
-    const char* envMir = getenv("XEN_MIRRORS");
-    std::string mirrors = envMir ? envMir : "https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/";
-    const char* envGitee = getenv("XEN_GITEE_REPO");
-    std::string giteeRepo = envGitee ? envGitee : "gitrtcn/x-lang";
-    const char* envGiteeBase = getenv("XEN_GITEE_BASE");
-    std::string giteeBase = envGiteeBase ? envGiteeBase : ("https://gitee.com/" + giteeRepo);
-    const char* envNoGitee = getenv("XEN_NO_GITEE");
-    bool useGitee = !(envNoGitee && std::string(envNoGitee) == "1");
+    // 官方 → .x/d/d.json 的镜像前缀 → Gitee 兜底；下载器与自定义逻辑由 dl.cpp 统一处理。
+    DlConfig dlCfg = dlConfigLoad();
     // 用 releases/download/latest（按 tag 名命中滚动构建），不要用 releases/latest/download
     // （后者指「最近发布的正式 release」，会拿到旧包）。
-    std::string official = "https://github.com/rxlang/x-lang/releases/download/latest/";
+    std::string official = dlCfg.githubOfficial + "rxlang/x-lang/releases/download/latest/";
     std::vector<std::string> urls;
-    // GitHub 官方优先，接着镜像前缀，Gitee 兜底（异步同步有延迟）。
     urls.push_back(official + asset);
-    {
-        std::istringstream ss(mirrors);
-        std::string m;
-        while (ss >> m) {
-            if (m.back() != '/') m += '/';
-            urls.push_back(m + official + asset);
-        }
-    }
-    if (useGitee) urls.push_back(giteeBase + "/releases/download/latest/" + asset);
+    for (auto& m : dlCfg.githubMirrors) urls.push_back(m + official + asset);
+    if (dlCfg.useGitee)
+        urls.push_back(dlCfg.giteeBase + "/releases/download/latest/" + asset);
     std::string tplS = tmpDir() + "/xen_upd_XXXXXX";
     std::vector<char> tplBuf(tplS.begin(), tplS.end());
     tplBuf.push_back('\0');
@@ -2188,14 +2140,8 @@ static int cmdUpdate(int argc, char** argv) {
     }
     std::string tmp = tplBuf.data();
     std::string tgz = tmp + "/" + asset;
-    bool got = false;
-    for (auto& u : urls) {
-        cli_style::note("下载 %s\n", u.c_str());
-        std::string cmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tgz + "' '" + u + "' 2>/dev/null";
-        if (system(cmd.c_str()) == 0 && access(tgz.c_str(), R_OK) == 0) { got = true; break; }
-    }
-    if (!got) {
-        cli_style::err("所有镜像都下载失败（可用 XEN_MIRRORS=... 指定镜像）\n");
+    if (!dlDownloadCandidates(urls, tgz)) {
+        cli_style::err("所有镜像都下载失败（可修改 .x/d/d.json 或设置 XEN_MIRRORS）\n");
         return 1;
     }
     // 校验 sha256（镜像同源提供 .sha256；拿不到时告警继续）
@@ -2205,9 +2151,7 @@ static int cmdUpdate(int argc, char** argv) {
         std::string actual = pkgSha256Hex(std::string(b.begin(), b.end()));
         // 校验文件同样按镜像回退获取（官方不可达时别放弃校验）
         for (auto& u : urls) {
-            std::string sumCmd = "curl -fsSL " + xenCurlNetOpts() + " -o '" + tmp + "/sum' '" +
-                                 u + ".sha256' 2>/dev/null";
-            if (system(sumCmd.c_str()) == 0) break;
+            if (dlHttpGet(u + ".sha256", tmp + "/sum")) break;
             unlink((tmp + "/sum").c_str());
         }
         std::string expectLine = readSmallFile(tmp + "/sum");

@@ -42,6 +42,9 @@ LDFLAGS = -static -ldl -lm
 else
 LDFLAGS = -ldl -lm -rdynamic
 endif
+# fiso/socket/openssl 已内嵌为标准库，xen 需要直接链接 OpenSSL。
+# 交叉目标若提供自己的 libssl/libcrypto，可覆盖 OPENSSL_LDLIBS。
+OPENSSL_LDLIBS ?= -lssl -lcrypto
 
 # ---------- 目标平台（交叉编译） ----------
 TARGET ?= native
@@ -98,8 +101,8 @@ SLJIT_DIR := third_party/sljit
 STDLIB_INC := -Ithird_party -Ithird_party/xhash
 SLJIT_INC := -I$(SLJIT_DIR) $(STDLIB_INC)
 
-SRCS := $(wildcard src/*.cpp)
-OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o)
+SRCS := $(wildcard src/*.cpp) $(wildcard src/native/*.cpp) $(wildcard src/native/*/*.cpp)
+OBJS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 
 # 构建标识：`xen --version` 会打印出来，用来区分「源码已更新但二进制还是旧的」
@@ -114,9 +117,10 @@ ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS) $(BUILD_INFO_FLAGS)
 all: $(BUILD)/xen
 
 $(BUILD)/xen: $(OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o
-	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ $(OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o $(LDFLAGS)
+	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ $(OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o $(LDFLAGS) $(OPENSSL_LDLIBS)
 
 $(BUILD)/%.o: src/%.cpp | $(BUILD)
+	@mkdir -p $(dir $@)
 	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -MMD -MP -c -o $@ $<
 
 # SLJIT 以独立编译单元构建（它是一个大文件，且内部使用条件编译选择架构后端）
@@ -161,10 +165,11 @@ UNIT_OBJS := $(UNIT_SRCS:src/%.cpp=$(BUILD)/test_%.o)
 UNIT_DEPS := $(UNIT_OBJS:.o=.d)
 
 $(BUILD)/test_%.o: src/%.cpp | $(BUILD)
+	@mkdir -p $(dir $@)
 	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -MMD -MP -c -o $@ $<
 
 $(BUILD)/unit_tests: tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o
-	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o $(LDFLAGS)
+	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o $(LDFLAGS) $(OPENSSL_LDLIBS)
 
 # make test：构建 + 单元测试 + .x 集成测试 + JIT 一致性
 test: $(BUILD)/xen $(BUILD)/unit_tests
@@ -185,6 +190,11 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
 	done
+	@echo "== 内置原生标准库（fiso / socket / openssl，干净 X_HOME） =="
+	@rm -rf $(BUILD)/native_home && mkdir -p $(BUILD)/native_home
+	@out=$$(X_HOME=$(BUILD)/native_home $(BUILD)/xen run tests/native_builtins.x 2>&1); \
+	if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] tests/native_builtins.x"; \
+	else echo "  [FAIL] tests/native_builtins.x: $$out"; exit 1; fi
 	@echo "== xen_cmd 全局指令 =="
 	@# xen_cmd 语句把脚本注册成全局 xen 指令。注册写的是 $X_HOME/cmds.json，
 	@# 属于全局副作用 —— 用独立的 X_HOME 隔离，绝不碰开发者自己的 ~/.x。
