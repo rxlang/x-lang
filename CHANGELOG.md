@@ -4,6 +4,13 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-30（文档：明确 attributes / 宏定义 / 方法的设计口径）
+
+- `docs/FEATURES.md` 新增 §12、`docs/ARCHITECTURE.md` 补演进边界：
+  - **attributes**：轻量元数据进元表，编译期或加载期登记，反射 / `cordis` / `util.ServiceLoader` / `proxy` 直接查，不走 Java 注解处理器；
+  - **宏定义**：AST 级卫生宏（编译期 AST → AST），复用 `quote` / `Fragment` / `gensym` / `rewrite`，不做图灵完备宏系统；
+  - **method**：不整套抄 Java（不引入重载决议、检查异常、注解处理），重点是方法元数据 + 扩展方法 / 元方法协议；UFCS 必须编译期脱糖为普通调用或带类型 id 的方法槽，禁止运行时反射扫字符串。
+
 ### 2026-12-30（CI 交叉构建修复：多架构 apt 分仓 + bionic 内嵌 OpenSSL）
 
 修复 `4e33306`（run #108）中 5 个交叉构建 job 失败（内嵌 `src/native/` 后引入的新依赖）：
