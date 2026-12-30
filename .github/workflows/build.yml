@@ -49,7 +49,6 @@ jobs:
             target: arm64
             packages: g++-aarch64-linux-gnu
             openssl_arch: arm64
-            openssl_triplet: aarch64-linux-gnu
             libc: glibc
             os: ubuntu-24.04
           - name: linux-armv7
@@ -57,7 +56,6 @@ jobs:
             packages: g++-arm-linux-gnueabihf
             alt_packages: crossbuild-essential-armhf
             openssl_arch: armhf
-            openssl_triplet: arm-linux-gnueabihf
             libc: glibc
             os: ubuntu-24.04
           - name: linux-i686
@@ -65,7 +63,6 @@ jobs:
             packages: g++-i686-linux-gnu
             alt_packages: crossbuild-essential-i386
             openssl_arch: i386
-            openssl_triplet: i686-linux-gnu
             libc: glibc
             os: ubuntu-24.04
           # bionic 版供 Termux / Android：glibc 二进制在 Android 上被 seccomp
@@ -115,16 +112,17 @@ jobs:
         run: |
           set -uo pipefail
           arch="${{ matrix.openssl_arch }}"
-          triplet="${{ matrix.openssl_triplet }}"
           pkg="libssl-dev:${arch}"
           for attempt in 1 2 3; do
             sudo dpkg --add-architecture "$arch"
             sudo apt-get update -o Acquire::Retries=3 || true
             if sudo apt-get install -y --no-install-recommends "$pkg"; then
-              # 必须校验目标架构的 opensslconf.h（通用路径下是 amd64 的，架构不匹配）
-              test -f "/usr/include/${triplet}/openssl/opensslconf.h" || continue
-              echo "已安装 $pkg"
-              exit 0
+              # 按包清单校验目标架构的 opensslconf.h（多架构目录名与 gcc triplet 不一定一致，
+              # 例如 i386 包在 /usr/include/i386-linux-gnu/，而工具链前缀是 i686-linux-gnu-）
+              if dpkg -L "$pkg" | grep -q '/openssl/opensslconf.h'; then
+                echo "已安装 $pkg"
+                exit 0
+              fi
             fi
             echo "::warning::第 $attempt 次安装 $pkg 失败，15 秒后重试"
             sleep 15
