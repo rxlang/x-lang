@@ -232,10 +232,12 @@ LAX_LIBC=bionic ./scripts/update.sh                                           # 
 **关于链接方式**：
 
 - **glibc 交叉产物**（ARM64 / ARMv7 / i686）为**静态链接**，不依赖目标设备的 glibc 版本或动态加载器，架构匹配即可运行。静态版同样支持 `dlopen` 扩展（扩展 ABI 用函数指针表，`.so` 不依赖宿主符号）。
-- **bionic 产物**（`*-bionic`）用 Android NDK 编译，动态链接 bionic libc、静态链接 libc++，专为 Termux / Android 准备。glibc 版在 Android 上无论静态还是动态都会以 `SIGSYS` 崩溃。
+- **bionic 产物**（`*-bionic`）用 Android NDK 编译，动态链接 bionic libc、静态链接 libc++ 与静态 OpenSSL，专为 Termux / Android 准备。glibc 版在 Android 上无论静态还是动态都会以 `SIGSYS` 崩溃。
 - x86-64 原生版默认动态链接，扩展可用。
 
-本地生成：静态 glibc 用 `make STATIC=1`（交叉目标 `make STATIC=1 arm64`）；bionic 用 `make ANDROID_NDK=/path/to/ndk arm-bionic`（或 `arm64-bionic`），CI 会自动下载并缓存 NDK r27c。
+**Android/bionic 平台限制**：bionic 明确**不支持 System V 信号量**（`semget` / `semop` / `semctl_getval` / `semctl_setval` / `semctl_cmd`），也不支持 System V 消息队列（`msgget` / `msgsnd` / `msgrcv` / `msgctl` / `msg_stat`）、System V 共享内存（`shmget` / `shmat` / `shmctl_rm`）及 `ftok_key`，另外 bionic 无 POSIX mqueue（`mq_*`）与 `shm_open`（`shm_create` / `shm_attach` / `shm_open_fd` / `shm_unlink`）。这些函数仍保留在 `fiso` 导出面中，调用时抛出 `OSError` 并指明平台不支持；`pipe` / `epoll` / `poll` / `flock` / 信号 / Unix domain socket / POSIX 命名信号量（`sem_open` 等）/`shm_map_fd` 均可用。`openssl` 与 `socket`（含 TLS）在 bionic 上完整内嵌，详见 [STDLIB 平台差异](docs/api/STDLIB.md#平台差异androidbionic)。
+
+本地生成：静态 glibc 用 `make STATIC=1`（交叉目标 `make STATIC=1 arm64`）；bionic 需先按 `scripts/build-android-openssl.sh` 交叉编译静态 OpenSSL 并指定前缀，例如 `make ANDROID_NDK=/path/to/ndk BIONIC_OPENSSL_DIR=/path/to/openssl-android-arm64 arm64-bionic`（CI 会自动下载并缓存 NDK r27c 与静态 OpenSSL）。如需关闭内嵌原生库，可显式 `make BUILTIN_NATIVE=0`。
 
 交叉编译目标见 Makefile（`make arm` / `make arm64` / `make x86-32` / `make arm-bionic` / `make arm64-bionic`）。
 

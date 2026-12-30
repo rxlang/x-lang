@@ -13,8 +13,10 @@
 #   make CROSS_COMPILE=xxx-linux-gnu-   自定义工具链前缀
 #
 #   bionic 构建需要 ANDROID_NDK 指向 NDK 根目录（如 ~/android-ndk-r27c），
-#   CI 会自动下载并缓存 NDK；产物供 Termux / Android 使用（glibc 二进制在
+#   以及 BIONIC_OPENSSL_DIR 指向静态 OpenSSL 前缀（由 scripts/build-android-openssl.sh
+#   生成，CI 自动构建并缓存）；产物供 Termux / Android 使用（glibc 二进制在
 #   Android 上会被 seccomp 以 SIGSYS 杀掉，静态/动态都不行）。
+#   bionic 不支持 System V 信号量/消息队列/共享内存（见 docs/api/STDLIB.md）。
 #
 # 测试
 # ----
@@ -40,7 +42,7 @@ BUILD  := build/$(TARGET)
 #     "cannot execute: required file not found"。
 #   - native：动态链接，保留 dlopen 扩展能力。
 ifneq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
-LDFLAGS = -ldl -lm -static-libstdc++
+LDFLAGS = -ldl -lm -pthread -static-libstdc++
 else ifeq ($(STATIC),1)
 # 静态链接 OpenSSL 的 libcrypto.a 需要 pthread / dl
 LDFLAGS = -static -ldl -lm -pthread
@@ -99,23 +101,32 @@ SLJIT_DIR := third_party/sljit
 STDLIB_INC := -Ithird_party -Ithird_party/xhash
 SLJIT_INC := -I$(SLJIT_DIR) $(STDLIB_INC) -Isrc/native
 
-# fiso/socket/openssl 在 x86-64 原生与 glibc 交叉构建中内嵌为标准库，需目标架构的
-# libssl-dev（CI 按架构分仓配置 apt：x86 走 archive，arm64/armhf 走 ports.ubuntu.com）。
-# Android/bionic（NDK）不提供 OpenSSL 开发库，也不提供 System V IPC，
-# 因此该目标不内嵌原生库（运行时仍可通过 xen add 安装目标架构的 .xe 包）。
-ifeq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
+# fiso/socket/openssl 全平台内嵌为标准库（含 Android/bionic）。
+# - 原生与 glibc 交叉：链接系统/多架构 libssl-dev（CI 按架构分仓配置 apt：
+#   x86 走 archive，arm64/armhf 走 ports.ubuntu.com）。
+# - bionic：NDK 不附带 OpenSSL 开发库，由 BIONIC_OPENSSL_DIR 指向
+#   scripts/build-android-openssl.sh 交叉编译出的静态 OpenSSL 前缀。
+#   bionic 另不支持 System V 信号量/消息队列/共享内存，fiso 对应函数会抛 OSError。
+# 如需关闭内嵌（例如本地无 OpenSSL），可显式 make BUILTIN_NATIVE=0。
 BUILTIN_NATIVE ?= 1
-else
-BUILTIN_NATIVE ?= 0
+ifeq ($(BUILTIN_NATIVE),1)
+ifneq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
+BIONIC_OPENSSL_DIR ?=
+ifeq ($(BIONIC_OPENSSL_DIR),)
+$(error arm-bionic/arm64-bionic 内嵌原生库需要 BIONIC_OPENSSL_DIR（静态 OpenSSL 前缀）；请运行 scripts/build-android-openssl.sh 生成，或 make BUILTIN_NATIVE=0 关闭)
 endif
-ifeq ($(BUILTIN_NATIVE),0)
+OPENSSL_INC := -I$(BIONIC_OPENSSL_DIR)/include
+OPENSSL_LDLIBS := $(BIONIC_OPENSSL_DIR)/lib/libssl.a $(BIONIC_OPENSSL_DIR)/lib/libcrypto.a
+else
+OPENSSL_LDLIBS ?= -lssl -lcrypto
+endif
+NATIVE_SRCS := $(wildcard src/native/*.cpp) $(wildcard src/native/*/*.cpp)
+NATIVE_FLAGS :=
+else
+OPENSSL_INC :=
 OPENSSL_LDLIBS :=
 NATIVE_SRCS :=
 NATIVE_FLAGS := -DXEN_NO_BUILTIN_NATIVE
-else
-OPENSSL_LDLIBS ?= -lssl -lcrypto
-NATIVE_SRCS := $(wildcard src/native/*.cpp) $(wildcard src/native/*/*.cpp)
-NATIVE_FLAGS :=
 endif
 
 SRCS := $(wildcard src/*.cpp) $(NATIVE_SRCS)
@@ -129,7 +140,7 @@ ifneq ($(LAX_COMMIT),)
 BUILD_INFO_FLAGS := -DLAX_COMMIT='"$(LAX_COMMIT)"' -DLAX_BUILD_DATE='"$(LAX_BUILD_DATE)"'
 endif
 
-ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS) $(BUILD_INFO_FLAGS) $(NATIVE_FLAGS)
+ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS) $(BUILD_INFO_FLAGS) $(NATIVE_FLAGS) $(OPENSSL_INC)
 
 all: $(BUILD)/xen
 

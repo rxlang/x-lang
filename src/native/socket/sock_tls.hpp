@@ -9,7 +9,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <net/if.h>
+#ifdef __ANDROID__
+#include <linux/if_packet.h>   // bionic 无 glibc 的 <netpacket/packet.h>
+#else
 #include <netpacket/packet.h>
+#endif
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>

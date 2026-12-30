@@ -12,6 +12,22 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 
 > 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
 
+### 平台差异（Android/bionic）
+
+`fiso`、`socket`、`openssl` 在全部六个构建目标（含 `*-bionic`）中与 `xen` 一体编译内嵌，无需 `xen add`。但 Android/bionic libc **明确不支持 System V 信号量及整套 System V IPC**，对应函数仍保留在 `fiso` 的导出面中，调用时抛 `OSError` 并给出具体函数名与原因，不会导致加载或 import 失败：
+
+| 能力 | bionic 状态 | 涉及函数 |
+|------|------------|----------|
+| **System V 信号量** | **不支持** | `semget`、`semop`、`semctl_getval`、`semctl_setval`、`semctl_cmd` |
+| System V 消息队列 | 不支持 | `msgget`、`msgsnd`、`msgrcv`、`msgctl`、`msg_stat`、`ftok_key` |
+| System V 共享内存 | 不支持 | `shmget`、`shmat`、`shmctl_rm` |
+| POSIX mqueue / 命名 shm | 不支持（bionic 无 `mqueue.h` / `shm_open`） | `mq_*`、`shm_create`、`shm_attach`、`shm_open_fd`、`shm_unlink` |
+| POSIX 命名信号量 | 支持 | `sem_open`、`sem_wait`、`sem_post`、`sem_value`、`sem_close`、`sem_unlink` |
+| 管道 / FIFO / epoll / poll / flock / 信号 / Unix domain socket / `shm_map_fd` | 支持 | `pipe*`、`mkfifo`、`epoll_*`、`poll`、`flock`、`kill`/`sigwait`/`signalfd_*`、`unix_*`、`shm_map_fd` 等 |
+| `socket`（TCP/UDP/TLS/HTTP/WS/SSE/FTP）与 `openssl` | 支持（静态链接 OpenSSL 3） | 全部导出 |
+
+bionic 目标由 `BIONIC_OPENSSL_DIR` 提供用 Android NDK 交叉编译的静态 OpenSSL（`scripts/build-android-openssl.sh`）；Glibc 目标使用系统/多架构 `libssl-dev`。需要自行关闭内嵌时使用 `make BUILTIN_NATIVE=0`（此时 `import fiso/socket/openssl` 走 `xen add` 加载目标架构 `.xe` 包）。
+
 ## 1. `sys` — 解释器状态
 
 | 成员 | 说明 |

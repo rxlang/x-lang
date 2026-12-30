@@ -198,10 +198,35 @@ jobs:
           unzip -q android-ndk-r27c-linux.zip
           test -x android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++
 
+      # NDK 不附带 OpenSSL 开发库，bionic 目标需静态 OpenSSL 才能内嵌
+      # fiso / socket / openssl；按架构缓存，避免每次 CI 重复编译。
+      - name: Cache Android OpenSSL
+        if: matrix.libc == 'bionic'
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: openssl-${{ matrix.name }}
+          key: android-openssl-3.0.16-${{ matrix.name }}-v1
+
+      - name: Build Android OpenSSL
+        if: matrix.libc == 'bionic' && steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          arch="${{ matrix.name }}"
+          case "$arch" in
+            linux-aarch64-bionic) openssl_arch=aarch64 ;;
+            linux-armv7-bionic)   openssl_arch=armv7 ;;
+            *) echo "::error::未知 bionic 架构 $arch"; exit 1 ;;
+          esac
+          bash scripts/build-android-openssl.sh \
+            --ndk "$PWD/android-ndk-r27c" \
+            --arch "$openssl_arch" \
+            --out "$PWD/openssl-${{ matrix.name }}"
+
       - name: Build
         run: |
           if [ "${{ matrix.libc }}" = "bionic" ]; then
-            make -j"$(nproc)" ANDROID_NDK="$PWD/android-ndk-r27c" "${{ matrix.target }}"
+            make -j"$(nproc)" ANDROID_NDK="$PWD/android-ndk-r27c" \
+              BIONIC_OPENSSL_DIR="$PWD/openssl-${{ matrix.name }}" "${{ matrix.target }}"
           elif [ "${{ matrix.target }}" = "native" ]; then
             make -j"$(nproc)"
           else

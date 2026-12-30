@@ -21,22 +21,27 @@
 #include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
-#include <sys/ipc.h>
 #include <sys/mman.h>
+#ifndef __ANDROID__
+// bionic 不提供 System V IPC（msgget/semget/shmget 等）与 <sys/ipc.h>。
+#include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
+#endif
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <thread>
 
+#ifndef __ANDROID__
 #ifdef _SEM_SEMUN_UNDEFINED
 union semun {
     int val;
     struct semid_ds* buf;
     unsigned short* array;
 };
+#endif
 #endif
 
 #ifndef MSG_NOSIGNAL
@@ -72,12 +77,23 @@ const std::unordered_map<std::string, int64_t>& constTable() {
         add("PROT_EXEC", PROT_EXEC); add("PROT_NONE", PROT_NONE);
         add("MAP_SHARED", MAP_SHARED); add("MAP_PRIVATE", MAP_PRIVATE);
         add("MAP_ANONYMOUS", MAP_ANONYMOUS);
+#ifndef __ANDROID__
         add("IPC_CREAT", IPC_CREAT); add("IPC_EXCL", IPC_EXCL); add("IPC_NOWAIT", IPC_NOWAIT);
         add("IPC_RMID", IPC_RMID); add("IPC_SET", IPC_SET); add("IPC_STAT", IPC_STAT);
         add("MSG_NOERROR", MSG_NOERROR); add("MSG_COPY", 040000);
         add("GETVAL", GETVAL); add("SETVAL", SETVAL); add("GETPID", GETPID);
         add("GETNCNT", GETNCNT); add("GETZCNT", GETZCNT);
         add("SEM_UNDO", SEM_UNDO);
+#else
+        // bionic 无 <sys/ipc.h>/<sys/msg.h>/<sys/sem.h>，保留 Linux 兼容数值常量；
+        // 对应 SysV IPC 函数在 Android/bionic 下调用会抛 OSError。
+        add("IPC_CREAT", 01000); add("IPC_EXCL", 02000); add("IPC_NOWAIT", 04000);
+        add("IPC_RMID", 0); add("IPC_SET", 1); add("IPC_STAT", 2);
+        add("MSG_NOERROR", 010000); add("MSG_COPY", 040000);
+        add("GETVAL", 12); add("SETVAL", 16); add("GETPID", 11);
+        add("GETNCNT", 13); add("GETZCNT", 14);
+        add("SEM_UNDO", 02000);
+#endif
         add("AF_UNIX", AF_UNIX); add("AF_LOCAL", AF_LOCAL);
         add("SOCK_STREAM", SOCK_STREAM); add("SOCK_DGRAM", SOCK_DGRAM);
         add("SOCK_SEQPACKET", SOCK_SEQPACKET);
@@ -687,7 +703,8 @@ XW_FN(fn_mq_notify)
 XW_END
 #endif
 
-// ---------------- SysV 消息队列 ----------------
+// ---------------- SysV 消息队列（Android/bionic 不支持） ----------------
+#ifndef __ANDROID__
 key_t ipcKey(XwVal* v, int proj = 1) {
     if (xw_is_int(v)) return (key_t)toInt(v);
     std::string s = toStr(v);
@@ -767,6 +784,23 @@ XW_FN(fn_msg_stat)
     d.setI("lspid", (int64_t)ds.msg_lspid); d.setI("lrpid", (int64_t)ds.msg_lrpid);
     return d.raw();
 XW_END
+#else
+XW_FN(fn_msgget)
+    fail("OSError", "msgget: Android/bionic 不支持 System V 消息队列");
+XW_END
+XW_FN(fn_msgsnd)
+    fail("OSError", "msgsnd: Android/bionic 不支持 System V 消息队列");
+XW_END
+XW_FN(fn_msgrcv)
+    fail("OSError", "msgrcv: Android/bionic 不支持 System V 消息队列");
+XW_END
+XW_FN(fn_msgctl)
+    fail("OSError", "msgctl: Android/bionic 不支持 System V 消息队列");
+XW_END
+XW_FN(fn_msg_stat)
+    fail("OSError", "msg_stat: Android/bionic 不支持 System V 消息队列");
+XW_END
+#endif
 
 // ---------------- 共享内存（POSIX mmap + SysV shmat 统一句柄） ----------------
 struct ShmRegion : HandleBase {
@@ -778,8 +812,11 @@ struct ShmRegion : HandleBase {
 
     ~ShmRegion() override {
         if (addr && size) {
+#ifndef __ANDROID__
             if (sysv) shmdt(addr);
-            else munmap(addr, size);
+            else
+#endif
+                munmap(addr, size);
         }
         if (fd >= 0) ::close(fd);
     }
@@ -958,7 +995,8 @@ XW_FN(fn_shm_unlink)
 XW_END
 #endif
 
-// SysV shm
+// SysV shm（Android/bionic 不支持）
+#ifndef __ANDROID__
 XW_FN(fn_shmget)
     need(argc, 2, "shmget");
     key_t key = ipcKey(args[0]);
@@ -987,6 +1025,17 @@ XW_FN(fn_shmctl_rm)
     if (shmctl((int)toInt(args[0]), IPC_RMID, nullptr) != 0) failOSError("shmctl(IPC_RMID)");
     return retBool(true);
 XW_END
+#else
+XW_FN(fn_shmget)
+    fail("OSError", "shmget: Android/bionic 不支持 System V 共享内存");
+XW_END
+XW_FN(fn_shmat)
+    fail("OSError", "shmat: Android/bionic 不支持 System V 共享内存");
+XW_END
+XW_FN(fn_shmctl_rm)
+    fail("OSError", "shmctl_rm: Android/bionic 不支持 System V 共享内存");
+XW_END
+#endif
 
 // ---------------- 信号量 Semaphore ----------------
 struct SemHandle : HandleBase {
@@ -1060,7 +1109,8 @@ XW_FN(fn_sem_unlink)
     return retBool(true);
 XW_END
 
-// SysV sem
+// SysV sem（Android/bionic 不支持 System V 信号量）
+#ifndef __ANDROID__
 XW_FN(fn_semget)
     need(argc, 2, "semget");
     key_t key = ipcKey(args[0]);
@@ -1126,6 +1176,23 @@ XW_FN(fn_semctl_cmd)
     if (rc < 0) failOSError("semctl");
     return retInt(rc);
 XW_END
+#else
+XW_FN(fn_semget)
+    fail("OSError", "semget: Android/bionic 不支持 System V 信号量");
+XW_END
+XW_FN(fn_semop)
+    fail("OSError", "semop: Android/bionic 不支持 System V 信号量");
+XW_END
+XW_FN(fn_semctl_val)
+    fail("OSError", "semctl_getval: Android/bionic 不支持 System V 信号量");
+XW_END
+XW_FN(fn_semctl_setval)
+    fail("OSError", "semctl_setval: Android/bionic 不支持 System V 信号量");
+XW_END
+XW_FN(fn_semctl_cmd)
+    fail("OSError", "semctl_cmd: Android/bionic 不支持 System V 信号量");
+XW_END
+#endif
 
 // ---------------- 信号 ----------------
 volatile sig_atomic_t g_sigCounts[NSIG];
@@ -1619,10 +1686,16 @@ XW_FN(fn_pipe_nonblock)
     return l.raw();
 XW_END
 
+#ifndef __ANDROID__
 XW_FN(fn_ftok_key)
     need(argc, 1, "ftok_key");
     return retInt((int64_t)ipcKey(args[0], (int)optInt(args, argc, 1, 1)));
 XW_END
+#else
+XW_FN(fn_ftok_key)
+    fail("OSError", "ftok_key: Android/bionic 不支持 System V IPC（ftok）");
+XW_END
+#endif
 
 const Entry kEntries[] = {
     {"get_const", fn_get_const}, {"version", fn_version},

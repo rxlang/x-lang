@@ -4,13 +4,15 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
-### 2026-12-30（CI 交叉构建修复：多架构 apt 分仓 + bionic 可选内嵌原生库）
+### 2026-12-30（CI 交叉构建修复：多架构 apt 分仓 + bionic 内嵌 OpenSSL）
 
 修复 `4e33306`（run #108）中 5 个交叉构建 job 失败（内嵌 `src/native/` 后引入的新依赖）：
 
 - **根因**：内嵌 `src/native/openssl/openssl.cpp` 需要目标架构 `openssl/opensslconf.h` 与 `libssl.a/libcrypto.a`。Ubuntu 24.04 runner 的默认源是 `mirror+file` 镜像链（azure.archive → archive → security），只发布 amd64/i386 索引，`dpkg --add-architecture arm64/armhf` 后 apt 拿 x86 镜像链请求 `binary-arm64`/`binary-armhf` 必然 404，报错落在最后一跳 `security.ubuntu.com`；ARM 索引实际只在 `ports.ubuntu.com`。Android NDK 另缺 System V 信号量（`semget`/`semop`/`semctl`）。
 - **修复**：新增 `Configure apt sources for cross build` 步骤，作为第一个碰 apt 的 step 用 deb822 重写源：x86 源显式 `Architectures: amd64`（i386 为 `amd64 i386`），ARM 源指向 `ports.ubuntu.com/ubuntu-ports/` 并限定 `Architectures: arm64|armhf`，清空 `sources.list` 残留；随后安装 `libssl-dev:arm64|armhf|i386`，`STATIC=1` 链接补 `-pthread`。glibc 交叉产物恢复内嵌 fiso/socket/openssl。
-- **bionic**：Makefile 保留 `BUILTIN_NATIVE` 开关，仅 `arm-bionic`/`arm64-bionic` 默认关闭（不编译 `src/native/**`、定义 `XEN_NO_BUILTIN_NATIVE`、不链接 `-lssl -lcrypto`）；`src/native_builtins.cpp` 在该宏下提供空实现，`isNativeBuiltinModule` 返回 false，运行时仍可通过 `xen add` 加载目标架构的 `.xe` 原生包。
+- **bionic 内嵌 OpenSSL**：Android NDK 不附带 OpenSSL 开发库，新增 `scripts/build-android-openssl.sh` 用 NDK 交叉编译静态 OpenSSL 3.0.16（`libssl.a`/`libcrypto.a` + 头文件），CI 按架构缓存并通过 `BIONIC_OPENSSL_DIR` 传给 Makefile；`fiso`/`socket`/`openssl` 现全平台内嵌（含 bionic，静态链接 OpenSSL，`-pthread`）。`sock_tls.hpp` 在 bionic 下改引 `<linux/if_packet.h>`。
+- **bionic 平台限制（已写入 README 与 docs/api/STDLIB.md）**：bionic 明确**不支持 System V 信号量**（`semget`/`semop`/`semctl_*`），也不支持 System V 消息队列/共享内存、`ftok_key`、POSIX mqueue 与 `shm_open`；这些导出函数在 Android 下以 stub 抛 `OSError`（导出面与常量保持一致），POSIX 命名信号量、pipe/epoll/信号/Unix socket 与 `shm_map_fd` 正常可用。
+- `BUILTIN_NATIVE` 开关保留：`make BUILTIN_NATIVE=0` 可关闭内嵌，运行时走 `xen add` 加载目标架构 `.xe` 原生包。
 
 ### 2026-12-27（++/--、re 命名组、csv.read 列表、Counter 下标自增、chan 迭代、可读报错）
 
