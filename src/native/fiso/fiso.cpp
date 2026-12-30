@@ -5,7 +5,7 @@
 //       SCM_RIGHTS 文件描述符传递）、epoll / poll / flock / fcntl。
 // 设计：fd/mqd/msqid/semid 直接返回真实 OS 整数描述符，便于跨进程、跨语言互操作；
 //       mmap 共享内存区与 sem_t* 用 C++ 句柄管理，杜绝野指针与重复 close。
-#include "../xwrap.hpp"
+#include "xwrap.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -131,10 +131,10 @@ std::string posixObjName(const std::string& raw) {
     return s;
 }
 
-int openFlagsFromArg(LaxValue* v, int defFlags) {
+int openFlagsFromArg(XwVal* v, int defFlags) {
     if (!v || isNone(v)) return defFlags;
     if (isDict(v)) return defFlags;
-    if (!lax_is_string(v)) return (int)toInt(v);
+    if (!xw_is_string(v)) return (int)toInt(v);
     std::string s = toStr(v);
     int fl = -1;
     if (s.find("rw") != std::string::npos || s.find("r+") != std::string::npos || s.find("+") != std::string::npos)
@@ -154,7 +154,7 @@ int openFlagsFromArg(LaxValue* v, int defFlags) {
     return fl;
 }
 
-sigset_t sigsetFromList(LaxValue* v) {
+sigset_t sigsetFromList(XwVal* v) {
     sigset_t set;
     sigemptyset(&set);
     if (isList(v)) {
@@ -425,7 +425,7 @@ XW_FN(fn_fifo_open)
     need(argc, 1, "fifo_open");
     std::string path = toStr(args[0]);
     int fl;
-    if (argc >= 2 && lax_is_string(args[1])) {
+    if (argc >= 2 && xw_is_string(args[1])) {
         std::string m = toStr(args[1]);
         if (m.find("rw") != std::string::npos || m.find("r+") != std::string::npos) fl = O_RDWR;
         else if (m.find('w') != std::string::npos) fl = O_WRONLY;
@@ -472,26 +472,26 @@ XW_END
 // ---------------- poll / epoll ----------------
 XW_FN(fn_poll)
     need(argc, 1, "poll");
-    LaxValue* lv = args[0];
+    XwVal* lv = args[0];
     if (!isList(lv)) fail("TypeError", "poll 第一个参数应为 fd 或 [fd, events] 列表");
     bool isL = typeIs(lv, "list");
-    int n = isL ? lax_list_len(lv) : lax_tuple_len(lv);
+    int n = isL ? xw_list_len(lv) : xw_tuple_len(lv);
     std::vector<struct pollfd> pfds((size_t)n);
     for (int i = 0; i < n; i++) {
-        LaxValue* it = isL ? lax_list_get(lv, i) : lax_tuple_get(lv, i);
+        XwVal* it = isL ? xw_list_get(lv, i) : xw_tuple_get(lv, i);
         if (it && isList(it)) {
             bool subL = typeIs(it, "list");
-            LaxValue* a = subL ? lax_list_get(it, 0) : lax_tuple_get(it, 0);
-            LaxValue* b = subL ? lax_list_get(it, 1) : lax_tuple_get(it, 1);
+            XwVal* a = subL ? xw_list_get(it, 0) : xw_tuple_get(it, 0);
+            XwVal* b = subL ? xw_list_get(it, 1) : xw_tuple_get(it, 1);
             pfds[i].fd = (int)toInt(a);
             pfds[i].events = (short)(b ? toInt(b) : POLLIN);
-            if (a) lax_value_release(a);
-            if (b) lax_value_release(b);
+            if (a) xw_value_release(a);
+            if (b) xw_value_release(b);
         } else {
             pfds[i].fd = (int)toInt(it);
             pfds[i].events = POLLIN | POLLOUT;
         }
-        if (it) lax_value_release(it);
+        if (it) xw_value_release(it);
     }
     int timeoutMs = (int)optInt(args, argc, 1, -1);
     int rc = poll(pfds.data(), (nfds_t)n, timeoutMs);
@@ -556,7 +556,7 @@ XW_FN(fn_mq_open)
     need(argc, 1, "mq_open");
     std::string name = posixObjName(toStr(args[0]));
     int oflags;
-    bool isStr = argc >= 2 && lax_is_string(args[1]);
+    bool isStr = argc >= 2 && xw_is_string(args[1]);
     if (isStr) {
         std::string s = toStr(args[1]);
         if (s.find("rw") != std::string::npos || s.find('+') != std::string::npos) oflags = O_RDWR;
@@ -688,8 +688,8 @@ XW_END
 #endif
 
 // ---------------- SysV 消息队列 ----------------
-key_t ipcKey(LaxValue* v, int proj = 1) {
-    if (lax_is_int(v)) return (key_t)toInt(v);
+key_t ipcKey(XwVal* v, int proj = 1) {
+    if (xw_is_int(v)) return (key_t)toInt(v);
     std::string s = toStr(v);
     if (s.empty()) fail("ValueError", "key 不能为空");
     bool numeric = s[0] == '-' || s[0] == '+' || (s[0] >= '0' && s[0] <= '9');
@@ -1074,25 +1074,25 @@ XW_END
 XW_FN(fn_semop)
     need(argc, 2, "semop");
     int semid = (int)toInt(args[0]);
-    LaxValue* lv = args[1];
+    XwVal* lv = args[1];
     if (!isList(lv)) fail("TypeError", "semop ops 应为 [[semnum, op, flag], ...]");
-    int n = typeIs(lv, "list") ? lax_list_len(lv) : lax_tuple_len(lv);
+    int n = typeIs(lv, "list") ? xw_list_len(lv) : xw_tuple_len(lv);
     std::vector<struct sembuf> ops((size_t)n);
     for (int i = 0; i < n; i++) {
-        LaxValue* row = typeIs(lv, "list") ? lax_list_get(lv, i) : lax_tuple_get(lv, i);
+        XwVal* row = typeIs(lv, "list") ? xw_list_get(lv, i) : xw_tuple_get(lv, i);
         bool rl = typeIs(row, "list");
-        int rn = rl ? lax_list_len(row) : lax_tuple_len(row);
+        int rn = rl ? xw_list_len(row) : xw_tuple_len(row);
         auto cell = [&](int k) -> int64_t {
-            LaxValue* c = rl ? lax_list_get(row, k) : lax_tuple_get(row, k);
+            XwVal* c = rl ? xw_list_get(row, k) : xw_tuple_get(row, k);
             int64_t v = c ? toInt(c) : 0;
-            if (c) lax_value_release(c);
+            if (c) xw_value_release(c);
             return v;
         };
         if (rn < 2) fail("ValueError", "semop 每项需 [semnum, op[, flag]]");
         ops[i].sem_num = (unsigned short)cell(0);
         ops[i].sem_op = (short)cell(1);
         ops[i].sem_flg = (short)(rn >= 3 ? cell(2) : 0);
-        if (row) lax_value_release(row);
+        if (row) xw_value_release(row);
     }
     int rc;
     do { rc = semop(semid, ops.data(), (size_t)n); } while (rc != 0 && errno == EINTR);
@@ -1166,7 +1166,7 @@ XW_END
 XW_FN(fn_sigprocmask)
     need(argc, 2, "sigprocmask");
     int how;
-    if (lax_is_string(args[0])) {
+    if (xw_is_string(args[0])) {
         std::string h = toStr(args[0]);
         how = (h == "block") ? SIG_BLOCK : (h == "unblock") ? SIG_UNBLOCK : SIG_SETMASK;
     } else {
@@ -1266,7 +1266,7 @@ XW_FN(fn_on_signal)
     need(argc, 1, "on_signal");
     int sig = (int)toInt(args[0]);
     installCounterHandler(sig);
-    if (argc >= 2 && lax_is_callable(args[1])) {
+    if (argc >= 2 && xw_is_callable(args[1])) {
         int timeoutMs = (int)optInt(args, argc, 2, 1000);
         auto t0 = std::chrono::steady_clock::now();
         int handled = 0;
@@ -1275,11 +1275,11 @@ XW_FN(fn_on_signal)
                    std::chrono::steady_clock::now() - t0).count() < timeoutMs) {
             sig_atomic_t n = __atomic_exchange_n(&g_sigCounts[sig], 0, __ATOMIC_SEQ_CST);
             for (int i = 0; i < (int)n; i++) {
-                LaxValue* argv[1] = { lax_value_int(sig) };
+                XwVal* argv[1] = { xw_value_int(sig) };
                 const char* err = nullptr;
-                LaxValue* r = lax_call(vm, args[1], argv, 1, &err);
-                lax_value_release(argv[0]);
-                if (r) lax_value_release(r);
+                XwVal* r = xw_call(vm, args[1], argv, 1, &err);
+                xw_value_release(argv[0]);
+                if (r) xw_value_release(r);
                 if (!r && err && *err) fail("RuntimeError", std::string("signal 回调异常: ") + err);
                 handled++;
             }
@@ -1302,8 +1302,8 @@ XW_END
 XW_FN(fn_signal_dispatch)
     // signal_dispatch(cb[, max_per_sig])：在当前调用内借用 cb 分发所有已计数信号
     need(argc, 1, "signal_dispatch");
-    if (!lax_is_callable(args[0])) fail("TypeError", "signal_dispatch 参数必须可调用");
-    LaxValue* cb = args[0]; // 仅本次调用期间借用，不释放、不跨调用保存
+    if (!xw_is_callable(args[0])) fail("TypeError", "signal_dispatch 参数必须可调用");
+    XwVal* cb = args[0]; // 仅本次调用期间借用，不释放、不跨调用保存
     int maxPerSig = (int)optInt(args, argc, 1, 16);
     int called = 0;
     for (int s = 1; s < NSIG; s++) {
@@ -1313,11 +1313,11 @@ XW_FN(fn_signal_dispatch)
         int done = 0;
         std::string callErr;
         for (int i = 0; i < times; i++) {
-            LaxValue* argv[1] = { lax_value_int(s) };
+            XwVal* argv[1] = { xw_value_int(s) };
             const char* err = nullptr;
-            LaxValue* r = lax_call(vm, cb, argv, 1, &err);
-            lax_value_release(argv[0]);
-            if (r) lax_value_release(r);
+            XwVal* r = xw_call(vm, cb, argv, 1, &err);
+            xw_value_release(argv[0]);
+            if (r) xw_value_release(r);
             done++;
             if (!r && err && *err) { callErr = err; break; }
             called++;
@@ -1610,7 +1610,7 @@ XW_FN(fn_version)
 XW_END
 
 // ---------------- 注册表 ----------------
-struct Entry { const char* name; LaxNativeFn fn; };
+struct Entry { const char* name; XwNativeFn fn; };
 
 XW_FN(fn_pipe_nonblock)
     int fds[2];
@@ -1663,10 +1663,10 @@ const Entry kEntries[] = {
 
 } // namespace
 
-// 直接向宿主暴露原生导出表（无 ABI2 函数指针表 / dlopen 入口）
-const std::vector<std::pair<const char*, LaxNativeFn>>& fisoNativeEntries() {
-    static const std::vector<std::pair<const char*, LaxNativeFn>> v = [] {
-        std::vector<std::pair<const char*, LaxNativeFn>> out;
+// 导出原生函数表（供宿主与门面头文件调用）
+const std::vector<std::pair<const char*, XwNativeFn>>& fisoNativeEntries() {
+    static const std::vector<std::pair<const char*, XwNativeFn>> v = [] {
+        std::vector<std::pair<const char*, XwNativeFn>> out;
         for (const auto& e : kEntries) out.emplace_back(e.name, e.fn);
         return out;
     }();

@@ -6,7 +6,7 @@
 
 namespace {
 
-struct Entry { const char* name; LaxNativeFn fn; };
+struct Entry { const char* name; XwNativeFn fn; };
 
 static const Entry kEntries[] = {
     {"get_const", sk::fn_get_const}, {"version", sk::fn_version},
@@ -79,10 +79,10 @@ static const Entry kEntries[] = {
 
 } // namespace
 
-// 直接向宿主暴露原生导出表（无 ABI2 函数指针表 / dlopen 入口）
-const std::vector<std::pair<const char*, LaxNativeFn>>& socketNativeEntries() {
-    static const std::vector<std::pair<const char*, LaxNativeFn>> v = [] {
-        std::vector<std::pair<const char*, LaxNativeFn>> out;
+// 导出原生函数表（供宿主与门面头文件调用）
+const std::vector<std::pair<const char*, XwNativeFn>>& socketNativeEntries() {
+    static const std::vector<std::pair<const char*, XwNativeFn>> v = [] {
+        std::vector<std::pair<const char*, XwNativeFn>> out;
         for (const auto& e : kEntries) out.emplace_back(e.name, e.fn);
         return out;
     }();

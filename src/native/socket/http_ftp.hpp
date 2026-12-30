@@ -19,24 +19,24 @@ inline std::string lowerStr(const std::string& s) {
 }
 
 // dict / list("K: V") / None -> 有序头列表
-inline void collectHeaders(LaxValue* v, std::vector<std::pair<std::string, std::string>>& out) {
-    if (!v || lax_is_none(v)) return;
+inline void collectHeaders(XwVal* v, std::vector<std::pair<std::string, std::string>>& out) {
+    if (!v || xw_is_none(v)) return;
     if (isDict(v)) {
-        LaxValue* keys = lax_dict_keys(v);
+        XwVal* keys = xw_dict_keys(v);
         if (!keys) return;
-        int n = lax_list_len(keys);
+        int n = xw_list_len(keys);
         for (int i = 0; i < n; i++) {
-            LaxValue* k = lax_list_get(keys, i);
+            XwVal* k = xw_list_get(keys, i);
             if (!k) continue;
             std::string ks = toStr(k);
-            LaxValue* val = lax_dict_get(v, ks.c_str());
+            XwVal* val = xw_dict_get(v, ks.c_str());
             if (val) {
                 out.emplace_back(ks, isBytesVal(val) ? toStr(val) : toStr(val));
-                lax_value_release(val);
+                xw_value_release(val);
             }
-            lax_value_release(k);
+            xw_value_release(k);
         }
-        lax_value_release(keys);
+        xw_value_release(keys);
         return;
     }
     if (isList(v)) {
@@ -172,7 +172,7 @@ inline HttpResponseData httpDoRequest(const std::string& methodIn, const std::st
                 if (lowerStr(kv.first) == "connection") hasConn = true;
                 if (lowerStr(kv.first) == "user-agent") hasUa = true;
             }
-            if (!hasUa) req += "User-Agent: xlang-socket/0.1.0\r\n";
+            if (!hasUa) req += "User-Agent: cpp-socket/0.1.0\r\n";
             req += "Accept: */*\r\n";
             if (!hasConn) req += "Connection: close\r\n";
             if (!hasLen && (!body.empty() || m == "POST" || m == "PUT" || m == "PATCH")) {

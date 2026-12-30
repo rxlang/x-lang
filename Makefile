@@ -99,7 +99,7 @@ endif
 SLJIT_DIR := third_party/sljit
 # 满血标准库的单文件 C++ 依赖：nlohmann/json + 自写 header-only xhash
 STDLIB_INC := -Ithird_party -Ithird_party/xhash
-SLJIT_INC := -I$(SLJIT_DIR) $(STDLIB_INC)
+SLJIT_INC := -I$(SLJIT_DIR) $(STDLIB_INC) -Isrc/native
 
 SRCS := $(wildcard src/*.cpp) $(wildcard src/native/*.cpp) $(wildcard src/native/*/*.cpp)
 OBJS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRCS))

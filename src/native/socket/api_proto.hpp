@@ -53,7 +53,7 @@ struct SseClientHandle : HandleBase {
 inline HandleTable g_wsTable;
 inline HandleTable g_sseTable;
 
-static LaxValue* retLinesList(const std::string& raw) {
+static XwVal* retLinesList(const std::string& raw) {
     ListB lb;
     size_t pos = 0;
     while (pos < raw.size()) {
@@ -68,9 +68,9 @@ static LaxValue* retLinesList(const std::string& raw) {
 }
 
 // ---------------- WebSocket ----------------
-static std::string protocolsToCsv(LaxValue* v) {
-    if (!v || lax_is_none(v)) return "";
-    if (lax_is_string(v)) return toStr(v);
+static std::string protocolsToCsv(XwVal* v) {
+    if (!v || xw_is_none(v)) return "";
+    if (xw_is_string(v)) return toStr(v);
     if (isList(v)) {
         std::string out;
         for (auto& p : toStrList(v)) {
@@ -82,7 +82,7 @@ static std::string protocolsToCsv(LaxValue* v) {
     fail("TypeError", "protocols 参数应为字符串或字符串列表");
 }
 
-inline LaxValue* wsEventToValue(const WsEvent& e) {
+inline XwVal* wsEventToValue(const WsEvent& e) {
     DictB d;
     std::string t;
     switch (e.opcode) {
@@ -459,7 +459,7 @@ XW_FN(fn_ws_handshake_check)
 XW_END
 
 // ---------------- SSE ----------------
-static LaxValue* ssePendingToValue(const SseParser::Pending& p, bool eofFlag) {
+static XwVal* ssePendingToValue(const SseParser::Pending& p, bool eofFlag) {
     DictB d;
     d.setS("event", p.event);
     d.setS("data", p.data);
@@ -641,7 +641,7 @@ XW_FN(fn_ftp_connect)
     std::string user = optStr(args, argc, 2, "anonymous");
     std::string pass = optStr(args, argc, 3, "anonymous@");
     std::string tlsMode = "none";
-    if (argc > 4 && !isNone(args[4])) tlsMode = lax_is_bool(args[4]) ? (optBool(args, argc, 4, false) ? "explicit" : "none") : toStr(args[4]);
+    if (argc > 4 && !isNone(args[4])) tlsMode = xw_is_bool(args[4]) ? (optBool(args, argc, 4, false) ? "explicit" : "none") : toStr(args[4]);
     int timeoutMs = (int)optInt(args, argc, 5, 10000);
     std::string sni = optStr(args, argc, 6, "");
     std::string caFile = optStr(args, argc, 7, "");

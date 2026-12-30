@@ -1,4 +1,4 @@
-// consts.h — 由三个原生包 src/export.x 的 get_const 列表生成（内置标准库常量名）
+// consts.h — fiso / socket / openssl 内置标准库的平台常量名清单
 #pragma once
 
 static const char* const kNativeConsts_openssl[] = {

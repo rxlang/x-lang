@@ -5,7 +5,7 @@
 namespace sk {
 
 // 单个地址结构 -> dict
-inline LaxValue* makeSockAddrDict(const struct sockaddr_storage& ss, socklen_t slen) {
+inline XwVal* makeSockAddrDict(const struct sockaddr_storage& ss, socklen_t slen) {
     DictB d;
     d.setI("family", (int64_t)ss.ss_family);
     if (ss.ss_family == AF_UNIX) {
@@ -457,7 +457,7 @@ XW_FN(fn_setsockopt)
     int level = (int)toInt(args[1]);
     int opt = (int)toInt(args[2]);
     int rc = 0;
-    if (isBytesVal(args[3]) || lax_is_string(args[3])) {
+    if (isBytesVal(args[3]) || xw_is_string(args[3])) {
         std::string b = toBytes(args[3]);
         rc = setsockopt(fd, level, opt, b.data(), (socklen_t)b.size());
     } else {
@@ -521,22 +521,22 @@ XW_FN(fn_poll)
     need(argc, 1, "poll");
     if (!isList(args[0])) fail("TypeError", "poll 第一个参数应为 [fd] 或 [[fd, events], ...]");
     int timeoutMs = (int)optInt(args, argc, 1, -1);
-    int n = lax_list_len(args[0]);
+    int n = xw_list_len(args[0]);
     std::vector<struct pollfd> pfds((size_t)n);
     for (int i = 0; i < n; i++) {
-        LaxValue* it = lax_list_get(args[0], i);
+        XwVal* it = xw_list_get(args[0], i);
         pfds[i].events = POLLIN;
         pfds[i].revents = 0;
         if (it && isList(it)) {
-            LaxValue* f0 = lax_list_get(it, 0);
-            LaxValue* f1 = lax_list_len(it) > 1 ? lax_list_get(it, 1) : nullptr;
+            XwVal* f0 = xw_list_get(it, 0);
+            XwVal* f1 = xw_list_len(it) > 1 ? xw_list_get(it, 1) : nullptr;
             pfds[i].fd = (int)(f0 ? toInt(f0) : -1);
-            if (f1) { pfds[i].events = (short)toInt(f1); lax_value_release(f1); }
-            if (f0) lax_value_release(f0);
+            if (f1) { pfds[i].events = (short)toInt(f1); xw_value_release(f1); }
+            if (f0) xw_value_release(f0);
         } else {
             pfds[i].fd = (int)(it ? toInt(it) : -1);
         }
-        if (it) lax_value_release(it);
+        if (it) xw_value_release(it);
     }
     int rc = ::poll(pfds.data(), (nfds_t)n, timeoutMs);
     if (rc < 0 && errno != EINTR) failOSError("poll");
@@ -562,7 +562,7 @@ XW_FN(fn_epoll_ctl)
     need(argc, 3, "epoll_ctl");
     int epfd = (int)toInt(args[0]);
     int op = 0;
-    if (lax_is_string(args[1])) {
+    if (xw_is_string(args[1])) {
         std::string s = toStr(args[1]);
         if (s == "add") op = EPOLL_CTL_ADD;
         else if (s == "mod") op = EPOLL_CTL_MOD;
@@ -588,7 +588,7 @@ XW_FN(fn_epoll_wait)
     std::vector<struct epoll_event> evs((size_t)maxev);
     int n = epoll_wait(epfd, evs.data(), maxev, timeoutMs);
     if (n < 0) {
-        if (errno == EINTR) return lax_value_list();
+        if (errno == EINTR) return xw_value_list();
         failOSError("epoll_wait");
     }
     ListB out;
@@ -706,19 +706,19 @@ XW_FN(fn_tcp_serve)
         std::string phost = (ss.ss_family == AF_UNIX) ? "" : formatHostPort((struct sockaddr*)&ss, slen, &pport);
         pd.setS("host", phost);
         pd.setI("port", pport);
-        LaxValue* p0 = lax_value_int(afd);
-        LaxValue* p1 = pd.raw();
-        LaxValue* pargs[2] = {p0, p1};
+        XwVal* p0 = xw_value_int(afd);
+        XwVal* p1 = pd.raw();
+        XwVal* pargs[2] = {p0, p1};
         const char* err = nullptr;
-        LaxValue* r = lax_call(vm, args[1], pargs, 2, &err);
-        lax_value_release(p0);
-        lax_value_release(p1);
+        XwVal* r = xw_call(vm, args[1], pargs, 2, &err);
+        xw_value_release(p0);
+        xw_value_release(p1);
         bool cbErr = (!r && err && *err);
         std::string cbMsg = cbErr ? err : "";
         bool stopFlag = false;
         if (r) {
-            stopFlag = lax_is_bool(r) && !lax_value_truthy(r);
-            lax_value_release(r);
+            stopFlag = xw_is_bool(r) && !xw_value_truthy(r);
+            xw_value_release(r);
         }
         if (closeEach) close(afd);
         count++;
@@ -1232,13 +1232,13 @@ static std::string extractIpFromBody(const std::string& body) {
     std::string s = trimStr(body);
     uint8_t b[16];
     if (inet_pton(AF_INET, s.c_str(), b) == 1 || inet_pton(AF_INET6, s.c_str(), b) == 1) return s;
-    LaxValue* j = lax_value_from_json(s.data(), (int)s.size());
+    XwVal* j = xw_value_from_json(s.data(), (int)s.size());
     if (j) {
         if (isDict(j)) {
             std::string ip = dictGetStr(j, "ip", "");
-            if (!ip.empty()) { lax_value_release(j); return ip; }
+            if (!ip.empty()) { xw_value_release(j); return ip; }
         }
-        lax_value_release(j);
+        xw_value_release(j);
     }
     return s;
 }
@@ -1265,9 +1265,9 @@ XW_FN(fn_ip_geolocate)
     }
     auto r = httpDoRequest("GET", url, {{"Accept", "application/json"}}, "", timeoutMs, 3, true, "");
     if (r.status != 200) fail("OSError", "ip_geolocate 请求失败 HTTP " + std::to_string(r.status));
-    LaxValue* j = lax_value_from_json(r.body.data(), (int)r.body.size());
+    XwVal* j = xw_value_from_json(r.body.data(), (int)r.body.size());
     if (j && isDict(j)) return j;
-    if (j) lax_value_release(j);
+    if (j) xw_value_release(j);
     DictB d;
     d.setBytes("raw", r.body.data(), r.body.size());
     return d.raw();

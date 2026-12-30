@@ -1,6 +1,6 @@
 // sock_tls.hpp - socket 原生库底层 socket 工具与统一明文/TLS Stream 抽象
 #pragma once
-#include "../xwrap.hpp"
+#include "xwrap.hpp"
 
 #include <algorithm>
 #include <cctype>

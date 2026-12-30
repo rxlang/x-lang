@@ -7,7 +7,7 @@
 //  - 摘要与 MAC：多算法一次性与增量哈希、HMAC、HKDF、PBKDF2。
 //  - 对称加密：CBC/CTR 等通用 cipher + AES-GCM / ChaCha20-Poly1305 AEAD（返回 ct||tag 与认证解密）。
 //  - 其它：安全随机数、base64、hex。
-#include "../xwrap.hpp"
+#include "xwrap.hpp"
 
 #include <arpa/inet.h>
 #include <openssl/aes.h>
@@ -637,7 +637,7 @@ std::string pemOfX509(X509* x) {
     return bioToString(b.get());
 }
 
-LaxValue* certToDict(X509* x) {
+XwVal* certToDict(X509* x) {
     DictB d;
     d.setS("subject", xnameStr(X509_get_subject_name(x)));
     d.setS("issuer", xnameStr(X509_get_issuer_name(x)));
@@ -1012,7 +1012,7 @@ XW_FN(fn_ctx_set_verify)
     need(argc, 2, "ctx_set_verify");
     auto h = g_ctxTable.getAs<CtxHandle>(toInt(args[0]), "ctx");
     int mode = 0;
-    if (lax_is_string(args[1])) {
+    if (xw_is_string(args[1])) {
         std::string m = toStr(args[1]);
         if (m == "peer" || m == "required") mode = SSL_VERIFY_PEER;
         else if (m == "fail_if_no_peer_cert") mode = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
@@ -1069,7 +1069,7 @@ XW_FN(fn_ctx_set_alpn)
     return retBool(true);
 XW_END
 
-std::shared_ptr<SslHandle> newSslSession(LaxVM* /*unused*/, std::shared_ptr<CtxHandle> ch, bool server,
+std::shared_ptr<SslHandle> newSslSession(XwVM* /*unused*/, std::shared_ptr<CtxHandle> ch, bool server,
                                          int fd, const std::string& sni, bool useMemBio) {
     SSL* ssl = SSL_new(ch->ctx);
     if (!ssl) failSsl("SSL_new");
@@ -1353,8 +1353,8 @@ XW_FN(fn_ssl_peer_cert_chain)
     return out.raw();
 XW_END
 
-const std::vector<std::pair<const char*, LaxNativeFn>>& entries() {
-    static const std::vector<std::pair<const char*, LaxNativeFn>> v = {
+const std::vector<std::pair<const char*, XwNativeFn>>& entries() {
+    static const std::vector<std::pair<const char*, XwNativeFn>> v = {
         {"get_const", fn_get_const}, {"version", fn_version},
         {"rand_bytes", fn_rand_bytes}, {"base64_encode", fn_base64_encode}, {"base64_decode", fn_base64_decode},
         {"hex_encode", fn_hex_encode}, {"hex_decode", fn_hex_decode},
@@ -1386,8 +1386,8 @@ const std::vector<std::pair<const char*, LaxNativeFn>>& entries() {
 
 } // namespace
 
-// 直接向宿主暴露原生导出表（无 ABI2 函数指针表 / dlopen 入口）
-const std::vector<std::pair<const char*, LaxNativeFn>>& opensslNativeEntries() {
+// 导出原生函数表（供宿主与门面头文件调用）
+const std::vector<std::pair<const char*, XwNativeFn>>& opensslNativeEntries() {
     return entries();
 }
 
