@@ -774,10 +774,58 @@ RegexMatchObj::~RegexMatchObj() {
     if (pattern) pattern->decref();
 }
 
-// DOTALL：C++ std::regex 的 ECMAScript 语法没有 dotall 选项，
-// 把未转义、不在字符类内的 '.' 换成 [\s\S] 即可等价匹配换行。
+// 提取命名组名表：names[i] 是第 i+1 个捕获组的名字（空串表示匿名）。
+// 与 C++ std::regex 编译后的组编号一一对应，供 m.group("name") / m.groupdict() 使用。
+std::vector<std::string> extractRegexGroupNames(const std::string& pat) {
+    std::vector<std::string> names;
+    bool inClass = false;
+    size_t gidx = 0;   // 捕获组序号（0-based）
+    for (size_t i = 0; i < pat.size(); i++) {
+        char c = pat[i];
+        if (c == '\\' && i + 1 < pat.size()) { i++; continue; }
+        if (inClass) { if (c == ']') inClass = false; continue; }
+        if (c == '[') { inClass = true; continue; }
+        if (c != '(') continue;
+        if (i + 1 < pat.size() && pat[i + 1] == '?') {
+            if (pat.compare(i, 4, "(?P<") == 0) {
+                size_t j = i + 4;
+                std::string name;
+                while (j < pat.size() && pat[j] != '>') name += pat[j++];
+                if (j < pat.size()) {
+                    if (names.size() <= gidx) names.resize(gidx + 1);
+                    names[gidx] = name;
+                }
+                gidx++;
+                i = j;
+                continue;
+            }
+            char k = (i + 2 < pat.size()) ? pat[i + 2] : 0;
+            if (k == ':' || k == '=' || k == '!') continue;   // 非捕获 / 前瞻
+            if (k == '<' && i + 3 < pat.size() && (pat[i + 3] == '=' || pat[i + 3] == '!')) continue;
+            if (k == 'P' && i + 3 < pat.size() && pat[i + 3] == '=') continue;   // 反向引用
+        }
+        gidx++;   // 普通捕获组
+    }
+    return names;
+}
+
+// 模式预处理：
+//   1) C++ std::regex 的 ECMAScript 引擎不支持命名组，把 (?P<name>...) 降级为普通
+//      捕获组 (...)，(?P=name) 降级为数字反向引用 \N；组名映射保留在 PatternObj::groupNames，
+//      由 m.group("name") / m.groupdict() 按编号读取。
+//   2) DOTALL：ECMAScript 无 dotall 选项，把未转义、不在字符类内的 '.' 换成 [\s\S]。
 static std::string preprocessRegexPattern(const std::string& pat, int flags) {
-    if (!(flags & 1)) return pat;
+    bool needDotall = (flags & 1) != 0;
+    bool needNamed = pat.find("(?P<") != std::string::npos ||
+                     pat.find("(?P=") != std::string::npos;
+    if (!needDotall && !needNamed) return pat;
+    std::vector<std::string> names = needNamed ? extractRegexGroupNames(pat)
+                                               : std::vector<std::string>{};
+    auto groupIndexOf = [&](const std::string& name) -> int {
+        for (size_t k = 0; k < names.size(); k++)
+            if (names[k] == name) return (int)k + 1;
+        return -1;
+    };
     std::string out;
     bool inClass = false;
     for (size_t i = 0; i < pat.size(); i++) {
@@ -785,7 +833,25 @@ static std::string preprocessRegexPattern(const std::string& pat, int flags) {
         if (c == '\\' && i + 1 < pat.size()) { out += c; out += pat[++i]; continue; }
         if (c == '[') inClass = true;
         else if (c == ']') inClass = false;
-        if (c == '.' && !inClass) out += "[\\s\\S]";
+        if (!inClass && pat.compare(i, 4, "(?P<") == 0) {
+            out += '(';
+            i += 4;
+            while (i < pat.size() && pat[i] != '>') i++;
+            if (i < pat.size()) i++;   // 消耗 '>'
+            i--;                       // for 循环会 ++i
+            continue;
+        }
+        if (!inClass && pat.compare(i, 4, "(?P=") == 0) {
+            size_t j = i + 4;
+            std::string name;
+            while (j < pat.size() && pat[j] != ')') name += pat[j++];
+            int idx = groupIndexOf(name);
+            if (idx > 0) out += "\\" + std::to_string(idx);
+            else out += "(?";          // 未知组名 → 交给 std::regex 报语法错
+            i = j;                     // 消耗 ')'
+            continue;
+        }
+        if (c == '.' && needDotall && !inClass) out += "[\\s\\S]";
         else out += c;
     }
     return out;
@@ -1220,19 +1286,32 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
     }
     if (container.isObj() && container.u.obj->type == ObjType::Instance) {
         auto* inst = container.as<InstanceObj>();
+        // 与 getIndex 一致：类方法需要注入 self；实例属性上挂的 native 方法
+        // 已闭包捕获状态、只收 (key, value)。
+        Value setter;
+        bool hasSetter = false;
+        bool fromClass = false;
         if (inst->cls) {
             auto it = inst->cls->methods.find(LAX_UID("__setitem__"));
             if (it != inst->cls->methods.end()) {
-                CallArgs a;
-                a.pos.push_back(idx);
-                a.pos.push_back(v);
-                BoundMethodObj* bm = new BoundMethodObj();
-                bm->self = container;
-                bm->func = it->second;
-                Value bmv(bm);
-                vm.callValue(bmv, a);
-                return;
+                setter = it->second;
+                hasSetter = true;
+                fromClass = true;
             }
+        }
+        if (!hasSetter) {
+            if (Value* fv = inst->attr(LAX_UID("__setitem__"))) {
+                setter = *fv;
+                hasSetter = true;
+            }
+        }
+        if (hasSetter) {
+            CallArgs a;
+            if (fromClass) a.pos.push_back(container);
+            a.pos.push_back(idx);
+            a.pos.push_back(v);
+            vm.callValue(setter, a);
+            return;
         }
         vm.runtimeError("TypeError: 对象不支持下标赋值");
     }
@@ -3070,15 +3149,47 @@ const std::unordered_map<std::string, NativeMethod>& patternMethods() {
 }
 
 // 正则匹配结果
+// group/start/end/span 等方法的组参数：整数直接用，字符串按 pattern 的命名组表查组号
+static int regexGroupIndex(const RegexMatchObj* m2, const Value& arg) {
+    if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
+        std::string name = strValue(arg);
+        if (m2->pattern) {
+            auto& names = m2->pattern->groupNames;
+            for (size_t i = 0; i < names.size(); i++)
+                if (names[i] == name) return (int)i + 1;
+        }
+        return -1;
+    }
+    return (int)arg.u.i;
+}
+
 const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"group", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            int g = a.pos.empty() ? 0 : regexGroupIndex(m2, a.pos[0]);
             if (g < 0 || g >= (int)m2->spans.size()) return Value();
             if (!m2->spans[g].first) return Value();
             auto [pos, len] = m2->spans[g].second;
             return Value(new StrObj(m2->subject.substr(pos, len)));
+        }},
+        {"groupdict", [](VM&, Value self, CallArgs&) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            auto* d = new DictObj();
+            if (m2->pattern) {
+                auto& names = m2->pattern->groupNames;
+                for (size_t i = 0; i < names.size(); i++) {
+                    if (names[i].empty()) continue;
+                    int g = (int)i + 1;
+                    Value v;
+                    if (g < (int)m2->spans.size() && m2->spans[g].first) {
+                        auto [pos, len] = m2->spans[g].second;
+                        v = Value(new StrObj(m2->subject.substr(pos, len)));
+                    }
+                    d->set(Value(new StrObj(names[i])), v);
+                }
+            }
+            return Value(d);
         }},
         {"groups", [](VM&, Value self, CallArgs&) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
@@ -3094,14 +3205,14 @@ const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
         // str.find 一致；需要原始 UTF-8 字节偏移时用 byte_start/byte_end/byte_span。
         {"start", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            int g = a.pos.empty() ? 0 : regexGroupIndex(m2, a.pos[0]);
             if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
             if (!m2->spans[g].first) return Value((int64_t)-1);
             return Value((int64_t)utf8CharIndex(m2->subject, m2->spans[g].second.first));
         }},
         {"end", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            int g = a.pos.empty() ? 0 : regexGroupIndex(m2, a.pos[0]);
             if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
             if (!m2->spans[g].first) return Value((int64_t)-1);
             auto [pos, len] = m2->spans[g].second;
@@ -3109,7 +3220,7 @@ const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
         }},
         {"span", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            int g = a.pos.empty() ? 0 : regexGroupIndex(m2, a.pos[0]);
             if (g < 0 || g >= (int)m2->spans.size() || !m2->spans[g].first) {
                 auto* t = new TupleObj();
                 t->items.push_back(Value((int64_t)-1));
@@ -3124,14 +3235,14 @@ const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
         }},
         {"byte_start", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            int g = a.pos.empty() ? 0 : regexGroupIndex(m2, a.pos[0]);
             if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
             if (!m2->spans[g].first) return Value((int64_t)-1);
             return Value((int64_t)m2->spans[g].second.first);
         }},
         {"byte_end", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            int g = a.pos.empty() ? 0 : regexGroupIndex(m2, a.pos[0]);
             if (g < 0 || g >= (int)m2->spans.size()) return Value((int64_t)-1);
             if (!m2->spans[g].first) return Value((int64_t)-1);
             auto [pos, len] = m2->spans[g].second;
@@ -3139,7 +3250,7 @@ const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
         }},
         {"byte_span", [](VM&, Value self, CallArgs& a) -> Value {
             auto* m2 = self.as<RegexMatchObj>();
-            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            int g = a.pos.empty() ? 0 : regexGroupIndex(m2, a.pos[0]);
             auto* t = new TupleObj();
             if (g < 0 || g >= (int)m2->spans.size() || !m2->spans[g].first) {
                 t->items.push_back(Value((int64_t)-1));
@@ -4844,6 +4955,11 @@ Value makeIterator(VM& vm, const Value& v) {
                 it->src = v;
                 return Value(it);
             }
+            case ObjType::Channel: {
+                auto* it = new IteratorObj(IteratorObj::ChanIt);
+                it->src = v;
+                return Value(it);
+            }
             case ObjType::File: {
                 auto* it = new IteratorObj(IteratorObj::ListIt);
                 it->src = v;
@@ -5087,6 +5203,12 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
                 if (inst->cls && find(inst->cls)) return true;
             }
             return false;
+        }
+        case IteratorObj::ChanIt: {
+            auto* ch = it->src.as<ChanObj>();
+            if (!ch->recv(vm, out)) return false;   // 已关闭且空 → 迭代结束
+            hasValue = true;
+            return true;
         }
     }
     return false;
@@ -5447,9 +5569,9 @@ const std::unordered_map<std::string, NativeMethod>& chanMethods() {
             return Value((int64_t)c->buf.size());
         }},
         {"__iter__", [](VM&, Value self, CallArgs&) -> Value {
-            // 迭代通道：直到关闭（简化：包装为迭代器——用 IteratorObj CustomIt 复杂）
-            // 简化：返回 self（依赖 next协议——此处不支持，报错更清晰）
-            throw RuntimeError("通道不可直接迭代，请用 for + <-ch 或 recv()");
+            auto* it = new IteratorObj(IteratorObj::ChanIt);
+            it->src = self;
+            return Value(it);
         }},
     };
     return m;

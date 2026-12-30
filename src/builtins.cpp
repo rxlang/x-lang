@@ -1239,6 +1239,7 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             void* rx = compileRegexWithFlags(pat, flags);
             auto* p = new PatternObj();
             p->pattern = pat; p->flags = flags; p->regex = rx;
+            p->groupNames = extractRegexGroupNames(pat);
             return Value(p);
         };
         setMod(m, "compile", vm.makeNative("compile", compileFn));
@@ -1261,6 +1262,7 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             void* rx = compileRegexWithFlags(pat, flags);
             auto* p = new PatternObj();
             p->pattern = pat; p->flags = flags; p->regex = rx;
+            p->groupNames = extractRegexGroupNames(pat);
             return Value(p);
         };
 

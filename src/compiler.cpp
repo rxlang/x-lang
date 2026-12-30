@@ -364,6 +364,10 @@ public:
         visit(n.target);   // 也读取
         visit(n.value);
     }
+    void visitIncDec(IncDec& n) override {
+        bindTarget(n.target);
+        visit(n.target);   // 同时读旧值
+    }
     void visitAnnAssign(AnnAssign& n) override {
         bindTarget(n.target);
         visit(n.annotation);
@@ -2309,6 +2313,32 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
     FieldValue folded;
     if (constFoldExpr(node, folded)) {
         if (needValue) emitConst(g, folded);
+        return;
+    }
+
+    // 自增/自减：++x / --x / x++ / x--
+    // 栈上先保留返回值（后缀=旧值，前缀=新值），再由 bindTargetStore 写回新值。
+    if (auto* id = dynamic_cast<IncDec*>(node)) {
+        AST* t = id->target;
+        if (auto* nm = dynamic_cast<Name*>(t)) {
+            emitLoadName(g, nm->id, nm->line);
+        } else if (auto* at = dynamic_cast<Attribute*>(t)) {
+            genExpr(at->value, g, true);
+            emit(g, OP_LOAD_ATTR); emitU32(g, prog.addName(at->attr));
+        } else if (auto* sb = dynamic_cast<Subscript*>(t)) {
+            genExpr(sb->value, g, true);
+            genIndexValue(sb->index, g);
+            emit(g, OP_LOAD_INDEX);
+        } else {
+            err(strfmt("无效的 ++/-- 目标: ", t->clsName()), id->line);
+        }
+        if (!id->prefix) emit(g, OP_DUP);
+        IRConst one; one.type = KC_INT; one.i = 1;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(one));
+        emit(g, id->inc ? (uint8_t)OP_BINARY_ADD : (uint8_t)OP_BINARY_SUB);
+        if (id->prefix) emit(g, OP_DUP);
+        bindTargetStore(t, g);
+        if (!needValue) emit(g, OP_POP);
         return;
     }
 

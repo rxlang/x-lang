@@ -6,8 +6,19 @@ namespace lax {
 using namespace ast;
 
 // ---------------------------------------------------------------- token 工具
+// 结构性 token（NEWLINE/INDENT/DEDENT）的 text 为空，直接拼进错误会被显示成 ''（空气）。
+static std::string tokenDisplay(const Token& t) {
+    switch (t.type) {
+        case TokType::NEWLINE: return "<换行>";
+        case TokType::INDENT: return "<缩进>";
+        case TokType::DEDENT: return "<结束缩进>";
+        case TokType::EOF_: return "<EOF>";
+        default: return t.text.empty() ? t.typeName() : t.text;
+    }
+}
+
 Token Parser::expectOp(const char* op) {
-    if (!checkOp(op)) err(strfmt("期望 '", op, "'，但得到 '", cur().text, "'"));
+    if (!checkOp(op)) err(strfmt("期望 '", op, "'，但得到 '", tokenDisplay(cur()), "'"));
     return toks[pos++];
 }
 Token Parser::expectName(const char* what) {
@@ -23,7 +34,7 @@ Token Parser::expectType(TokType t, const char* what) {
 void Parser::expectNewline() {
     if (cur().type == TokType::NEWLINE) { pos++; return; }
     if (atEnd()) return;
-    err(strfmt("期望语句结束（换行），但得到 '", cur().text, "'"));
+    err(strfmt("期望语句结束（换行），但得到 '", tokenDisplay(cur()), "'"));
 }
 
 Parser::Parser(std::vector<Token> toks, const std::string& filename)
@@ -1058,6 +1069,14 @@ AST* Parser::parseTerm() {
     return left;
 }
 AST* Parser::parseFactor() {
+    if (checkOp("++") || checkOp("--")) {
+        bool inc = checkOp("++");
+        IncDec* n = make<IncDec>();
+        n->prefix = true; n->inc = inc;
+        pos++;
+        n->target = parseFactor();
+        return n;
+    }
     if (checkOp("-")) {
         UnaryOp* n = make<UnaryOp>(); n->op = USub; pos++;
         n->operand = parseFactor(); return n;
@@ -1246,6 +1265,13 @@ AST* Parser::parsePostfix() {
             TypeNonNull* nn = make<TypeNonNull>();
             nn->value = e;
             e = nn;
+        } else if (checkOp("++") || checkOp("--")) {
+            // 后缀自增/自减（作用于 Name / Attribute / Subscript）
+            bool inc = checkOp("++");
+            IncDec* n = make<IncDec>();
+            n->prefix = false; n->inc = inc; n->target = e;
+            pos++;
+            e = n;
         } else break;
     }
     return e;
@@ -1518,7 +1544,16 @@ AST* Parser::parseAtom() {
         return n;
     }
 
-    err(strfmt("意外的符号 '", t.text, "'"));
+    // 结构性 token 的 col 恒为 1、text 为空：把位置与符号都落到可读的上一个真实 token 之后
+    int line = t.line, col = t.col;
+    if ((t.type == TokType::NEWLINE || t.type == TokType::DEDENT ||
+         t.type == TokType::INDENT) && pos > 0) {
+        const Token& prev = toks[pos - 1];
+        line = prev.line;
+        col = prev.col + (int)prev.text.size();
+    }
+    throw XError(strfmt(filename, ":", line, ":", col, ": 意外的符号 '", tokenDisplay(t), "'"),
+                 filename, line, col);
 }
 
 

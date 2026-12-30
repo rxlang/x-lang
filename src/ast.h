@@ -59,7 +59,7 @@ public:
     X(Module) X(ExprStmt) X(Assign) X(AugAssign) X(AnnAssign) X(FunctionDef) \
     X(ClassDef) X(InterfaceDef) X(EnumDef) X(Return) X(Assert) X(For) X(While) \
     X(If) X(Match) X(MatchCase) X(Import) X(ImportFrom) X(Global) X(Nonlocal) \
-    X(Pass) X(Break) X(Continue) X(Constant) X(Name) X(BinOp) X(UnaryOp) \
+    X(Pass) X(Break) X(Continue) X(Constant) X(Name) X(BinOp) X(UnaryOp) X(IncDec) \
     X(BoolOp) X(Compare) X(Call) X(Attribute) X(Subscript) X(Slice) X(Lambda) \
     X(IfExp) \
     X(List) X(Tuple) X(Set) X(Dict) X(ObjectLit) X(Yield) X(arguments) X(arg) \
@@ -96,6 +96,7 @@ public:
     LAX_VISIT_DEFAULT(Global) LAX_VISIT_DEFAULT(Nonlocal) LAX_VISIT_DEFAULT(Pass)
     LAX_VISIT_DEFAULT(Break) LAX_VISIT_DEFAULT(Continue) LAX_VISIT_DEFAULT(Constant)
     LAX_VISIT_DEFAULT(Name) LAX_VISIT_DEFAULT(BinOp) LAX_VISIT_DEFAULT(UnaryOp)
+    LAX_VISIT_DEFAULT(IncDec)
     LAX_VISIT_DEFAULT(BoolOp) LAX_VISIT_DEFAULT(Compare) LAX_VISIT_DEFAULT(Call)
     LAX_VISIT_DEFAULT(IfExp)
     LAX_VISIT_DEFAULT(Attribute) LAX_VISIT_DEFAULT(Subscript) LAX_VISIT_DEFAULT(Slice)
@@ -786,6 +787,23 @@ public:
     std::vector<AST*> children() const override { return {operand}; }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("op", op) LAX_GETFIELD("operand", operand) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("op", op) LAX_SETFIELD("operand", operand) LAX_SETFIELD_END
+};
+
+// 自增/自减：++x / --x / x++ / x--（作用于 Name / Attribute / Subscript）
+class IncDec : public AST {
+public:
+    AST* target = nullptr;
+    bool prefix = false;   // true: 前缀（返回新值）；false: 后缀（返回旧值）
+    bool inc = true;       // true: ++；false: --
+    const char* clsName() const override { return "IncDec"; }
+    LAX_ACCEPT(IncDec)
+    std::vector<std::string> fields() const override { return {"prefix", "inc", "target"}; }
+    std::vector<std::string> fieldTypes() const override { return {"bool", "bool", "expr"}; }
+    std::vector<AST*> children() const override { return {target}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("prefix", prefix) LAX_GETFIELD("inc", inc)
+        LAX_GETFIELD("target", target) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("prefix", prefix) LAX_SETFIELD("inc", inc)
+        LAX_SETFIELD("target", target) LAX_SETFIELD_END
 };
 
 class BoolOp : public AST {
@@ -1710,7 +1728,7 @@ LAX_VISIT_IMPL(While) LAX_VISIT_IMPL(If) LAX_VISIT_IMPL(Match)
 LAX_VISIT_IMPL(MatchCase) LAX_VISIT_IMPL(Import) LAX_VISIT_IMPL(ImportFrom)
 LAX_VISIT_IMPL(Global) LAX_VISIT_IMPL(Nonlocal) LAX_VISIT_IMPL(Pass)
 LAX_VISIT_IMPL(Break) LAX_VISIT_IMPL(Continue) LAX_VISIT_IMPL(Constant)
-LAX_VISIT_IMPL(Name) LAX_VISIT_IMPL(BinOp) LAX_VISIT_IMPL(UnaryOp)
+LAX_VISIT_IMPL(Name) LAX_VISIT_IMPL(BinOp) LAX_VISIT_IMPL(UnaryOp) LAX_VISIT_IMPL(IncDec)
 LAX_VISIT_IMPL(BoolOp) LAX_VISIT_IMPL(Compare) LAX_VISIT_IMPL(IfExp) LAX_VISIT_IMPL(Call)
 LAX_VISIT_IMPL(Attribute) LAX_VISIT_IMPL(Subscript) LAX_VISIT_IMPL(Slice)
 LAX_VISIT_IMPL(Lambda) LAX_VISIT_IMPL(List) LAX_VISIT_IMPL(Tuple)

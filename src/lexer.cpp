@@ -267,7 +267,9 @@ Token Lexer::readOperator() {
         text += s;
     };
 
-    if (startsWith("<-")) take("<-");
+    if (startsWith("++")) take("++");
+    else if (startsWith("--")) take("--");
+    else if (startsWith("<-")) take("<-");
     else if (startsWith("??")) take("??");
     else if (startsWith("?.")) take("?.");
     else if (startsWith(":=")) take(":=");

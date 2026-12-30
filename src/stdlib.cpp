@@ -1319,13 +1319,32 @@ static ModuleObj* modCsv(VM& vm) {
         return fields;
     };
     auto* m = new ModuleObj("csv");
-    vm.registerBuiltinInModule(m, "read", [parseLine](VM&, CallArgs& a) -> Value {
-        std::string text = strValue(arg(a, 0, "text"));
+    vm.registerBuiltinInModule(m, "read", [parseLine](VM& vm, CallArgs& a) -> Value {
+        Value src = arg(a, 0, "text");
         char delim = ',';
         if (a.has("delimiter") && strValue(a.get("delimiter", 1)).size())
             delim = strValue(a.get("delimiter", 1))[0];
         char quote = '"';
         auto* rows = new ListObj();
+        // 行列表输入：每个元素要么已是字段序列（如 csv.write 的 rows），
+        // 要么是一行 CSV 文本（如 ["a,b", "1,2"]）；与字符串输入统一输出行列表。
+        if (src.isObj() && (src.u.obj->type == ObjType::List || src.u.obj->type == ObjType::Tuple)) {
+            for (auto& item : collect(vm, src)) {
+                std::vector<std::string> fields;
+                if (item.isObj() && (item.u.obj->type == ObjType::List || item.u.obj->type == ObjType::Tuple)) {
+                    for (auto& f : collect(vm, item)) fields.push_back(strValue(f));
+                } else {
+                    std::string line = strValue(item);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    fields = parseLine(line, delim, quote);
+                }
+                auto* row = new ListObj();
+                for (auto& f : fields) row->items.push_back(Value(new StrObj(f)));
+                rows->items.push_back(Value(row));
+            }
+            return Value(rows);
+        }
+        std::string text = strValue(src);
         std::istringstream is(text);
         std::string line;
         while (std::getline(is, line)) {
@@ -1453,10 +1472,13 @@ static ModuleObj* modCollections(VM& vm) {
     static NativeClass counterCls("Counter"), dequeCls("deque"), oddCls("OrderedDict");
     vm.registerBuiltinInModule(m, "Counter", [&vm](VM&, CallArgs& a) -> Value {
         auto counts = std::make_shared<std::vector<std::pair<Value, Value>>>();
-        for (auto& x : collect(vm, arg(a, 0, "iterable"))) {
-            bool found = false;
-            for (auto& [k, v] : *counts) if (eqValues(vm, k, x)) { v = Value(v.u.i + 1); found = true; break; }
-            if (!found) counts->push_back({x, Value((int64_t)1)});
+        // Counter() 允许无参构造空计数器，随后可用 c[k] += 1 逐个累加
+        if (!a.pos.empty() || a.has("iterable")) {
+            for (auto& x : collect(vm, arg(a, 0, "iterable"))) {
+                bool found = false;
+                for (auto& [k, v] : *counts) if (eqValues(vm, k, x)) { v = Value(v.u.i + 1); found = true; break; }
+                if (!found) counts->push_back({x, Value((int64_t)1)});
+            }
         }
         auto* inst = new InstanceObj(); inst->setClass(counterCls.cls);
         auto add = [&](const char* n, NativeFunction f) {
@@ -1483,6 +1505,12 @@ static ModuleObj* modCollections(VM& vm) {
         add("__getitem__", [counts, &vm](VM&, CallArgs& a) -> Value {
             for (auto& [k, v] : *counts) if (eqValues(vm, k, arg(a, 0, "key"))) return v;
             return Value((int64_t)0); });
+        add("__setitem__", [counts, &vm](VM&, CallArgs& a) -> Value {
+            Value key = arg(a, 0, "key");
+            Value val = arg(a, 1, "value");
+            for (auto& [k, v] : *counts) if (eqValues(vm, k, key)) { v = val; return Value(); }
+            counts->push_back({key, val});
+            return Value(); });
         return Value(inst);
     });
     vm.registerBuiltinInModule(m, "deque", [&vm](VM&, CallArgs& a) -> Value {

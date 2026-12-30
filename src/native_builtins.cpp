@@ -7,12 +7,14 @@
 
 #include "vm.h"
 #include "obj.h"
-#include "native/consts.h"
-#include "native/xwrap.hpp"
 
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifndef XEN_NO_BUILTIN_NATIVE
+#include "native/consts.h"
+#include "native/xwrap.hpp"
 
 using NativeEntry = std::pair<const char*, XwNativeFn>;
 
@@ -21,9 +23,11 @@ const std::vector<NativeEntry>& socketNativeEntries();
 const std::vector<NativeEntry>& opensslNativeEntries();
 void socketNativeInit();
 void opensslNativeInit();
+#endif
 
 namespace lax {
 
+#ifndef XEN_NO_BUILTIN_NATIVE
 // 把 ABI 风格的原生函数包成宿主 NativeFunction：直接转发 Value <-> XwVal*，
 // 零函数指针表、零 dlopen、零外部动态符号。
 static NativeFunction wrapNative(XwNativeFn fn) {
@@ -81,5 +85,11 @@ void registerNativeBuiltin(VM& vm, const std::string& name) {
 bool isNativeBuiltinModule(const std::string& name) {
     return name == "fiso" || name == "socket" || name == "openssl";
 }
+#else
+// Android/bionic 目标无 OpenSSL 开发库与 System V IPC，不内嵌三个原生库；
+// import 时按普通包路径走 `xen add` 加载目标架构的 .xe 包。
+void registerNativeBuiltin(VM&, const std::string&) {}
+bool isNativeBuiltinModule(const std::string&) { return false; }
+#endif
 
 } // namespace lax

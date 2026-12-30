@@ -4,6 +4,23 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-30（CI 交叉构建修复：多架构 OpenSSL dev + bionic 可选内嵌原生库）
+
+修复 `4e33306`（run #108）中 5 个交叉构建 job 失败（内嵌 `src/native/` 后引入的新依赖）：
+
+- **glibc 交叉目标**（`linux-aarch64` / `linux-armv7` / `linux-i686`）：CI 新增 `Install target OpenSSL dev` 步骤，按目标架构启用 `dpkg --add-architecture` 并安装 `libssl-dev:arm64|armhf|i386`，校验目标 triplet 下的 `openssl/opensslconf.h`；`STATIC=1` 链接补 `-pthread`（静态 `libcrypto.a` 需要）。
+- **bionic 目标**（`linux-aarch64-bionic` / `linux-armv7-bionic`）：Android NDK 不提供 OpenSSL 开发库与 System V 信号量（`semget`/`semop`/`semctl` 未声明）。Makefile 新增 `BUILTIN_NATIVE` 开关，bionic 目标不编译 `src/native/**`、定义 `XEN_NO_BUILTIN_NATIVE` 且不链接 `-lssl -lcrypto`；`src/native_builtins.cpp` 在该宏下提供空实现，`isNativeBuiltinModule` 返回 false，运行时仍可走 `xen add` 加载目标架构的 `.xe` 原生包。
+
+### 2026-12-27（++/--、re 命名组、csv.read 列表、Counter 下标自增、chan 迭代、可读报错）
+
+- **自增/自减**：新增 `IncDec` AST 节点，词法层识别 `++`/`--` 为独立运算符，支持前缀/后缀、变量/属性/下标，C 语义（前缀新值、后缀旧值），`a + +b` 与 `a - -b` 无歧义。
+- **`re` 命名组**：支持 `(?P<name>...)` 与 `(?P=name)`；C++ `std::regex` 的 ECMAScript 引擎不支持命名组，故预处理为普通捕获组 + 数字反向引用，组名表存于 `PatternObj::groupNames`，`m.group("name")` / `m.groupdict()` / `m.start("name")` / `m.span("name")` 等均按名查组。
+- **`csv.read` 列表**：接受 CSV 文本、行列表、文本行列表，统一返回行列表，`csv.read(csv.write(rows)) == rows`。
+- **`Counter` 下标自增**：`Counter()` 可空构造，`c[k] += 1` 生效；`InstanceObj` 下标赋值补上与 `getIndex` 一致的实例属性 `__setitem__` 回退（类方法注入 self、实例属性不注入）。
+- **`chan` 迭代**：`for x in ch:` 阻塞接收，直到 `ch.close()` 且缓冲空时结束。
+- **语法报错可读化**：结构性 token（NEWLINE/INDENT/DEDENT）的 `text` 为空过去显示成 `意外的符号 ''`，现显示 `<换行>` 等名字并定位到上一个真实 token 之后。
+- 回归测试 `tests/incdec_and_friends.x` 与 `tests/empty_symbol_rejected.x`；文档 `docs/FEATURES.md`、`x.skills` 同步更正此前误标的「不支持」条目。
+
 ### 2026-12-26（全局指令管理：x 侧 cmd 模块 + 扩展 ABI 3）
 
 补上「注册」之外的「管理」—— 三侧操作同一张注册表（`$X_HOME/cmds.json`）：

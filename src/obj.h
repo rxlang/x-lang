@@ -643,7 +643,7 @@ struct GeneratorObj : Obj {
 struct IteratorObj : Obj {
     static const ObjType TYPE = ObjType::Iterator;
     enum Kind { ListIt, StrIt, DictIt, SetIt, RangeIt, GenIt, MapIt, FilterIt,
-                ZipIt, EnumIt, ReversedIt, CustomIt } kind = ListIt;
+                ZipIt, EnumIt, ReversedIt, CustomIt, ChanIt } kind = ListIt;
     //源数据
     Value src;                 // list/str/dict/set/range/generator/自定义
     size_t index = 0;
@@ -738,6 +738,7 @@ struct PatternObj : Obj {
     void* regex = nullptr;              // std::regex*
     std::string pattern;
     int flags = 0;                      // re.DOTALL(1) | re.IGNORECASE(2) | re.MULTILINE(4)
+    std::vector<std::string> groupNames; // 命名组：groupNames[i] 对应第 i+1 组（空串=匿名）
     PatternObj() : Obj(ObjType::Pattern) {}
     ~PatternObj() override;
 };
@@ -952,6 +953,7 @@ const char* overloadingMethod(int op);
 uint32_t overloadingMethodUid(int op);   // 同上，但返回名字 id（热路径用）
 // 按 flags（re.DOTALL/IGNORECASE/MULTILINE）编译正则；失败抛 RuntimeError("re.error: ...")
 void* compileRegexWithFlags(const std::string& pat, int flags);
+std::vector<std::string> extractRegexGroupNames(const std::string& pat);
 
 // 正则命中：组 0 为整体匹配，组 1..n 为捕获组，均为在原始 subject 中的绝对 (起始, 长度)
 struct RegexHit {

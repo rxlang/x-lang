@@ -29,6 +29,10 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wno-unused-function -Wno-unused-variable -fPIC
 
+# ---------- 目标平台（交叉编译） ----------
+TARGET ?= native
+BUILD  := build/$(TARGET)
+
 # 链接方式：
 #   - bionic 目标（Android/Termux）：动态链接 bionic libc（系统自带），但静态链接
 #     libc++（-static-libstdc++），避免产物额外依赖 libc++_shared.so。
@@ -38,17 +42,11 @@ CXXFLAGS ?= -O2 -std=c++17 -Wall -Wno-unused-function -Wno-unused-variable -fPIC
 ifneq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
 LDFLAGS = -ldl -lm -static-libstdc++
 else ifeq ($(STATIC),1)
-LDFLAGS = -static -ldl -lm
+# 静态链接 OpenSSL 的 libcrypto.a 需要 pthread / dl
+LDFLAGS = -static -ldl -lm -pthread
 else
 LDFLAGS = -ldl -lm -rdynamic
 endif
-# fiso/socket/openssl 已内嵌为标准库，xen 需要直接链接 OpenSSL。
-# 交叉目标若提供自己的 libssl/libcrypto，可覆盖 OPENSSL_LDLIBS。
-OPENSSL_LDLIBS ?= -lssl -lcrypto
-
-# ---------- 目标平台（交叉编译） ----------
-TARGET ?= native
-BUILD  := build/$(TARGET)
 
 # 各目标的默认工具链前缀与架构参数
 DEFAULT_CROSS :=
@@ -101,7 +99,23 @@ SLJIT_DIR := third_party/sljit
 STDLIB_INC := -Ithird_party -Ithird_party/xhash
 SLJIT_INC := -I$(SLJIT_DIR) $(STDLIB_INC) -Isrc/native
 
-SRCS := $(wildcard src/*.cpp) $(wildcard src/native/*.cpp) $(wildcard src/native/*/*.cpp)
+# fiso/socket/openssl 已内嵌为标准库，xen 需要直接链接 OpenSSL。
+# 交叉目标若提供自己的 libssl/libcrypto，可覆盖 OPENSSL_LDLIBS。
+# Android/bionic（NDK）不提供 OpenSSL 开发库，也不提供 System V IPC，
+# 因此该目标不内嵌原生库（运行时仍可通过 xen add 安装目标架构的 .xe 包）。
+ifneq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
+BUILTIN_NATIVE := 0
+OPENSSL_LDLIBS :=
+NATIVE_SRCS :=
+NATIVE_FLAGS := -DXEN_NO_BUILTIN_NATIVE
+else
+BUILTIN_NATIVE := 1
+OPENSSL_LDLIBS ?= -lssl -lcrypto
+NATIVE_SRCS := $(wildcard src/native/*.cpp) $(wildcard src/native/*/*.cpp)
+NATIVE_FLAGS :=
+endif
+
+SRCS := $(wildcard src/*.cpp) $(NATIVE_SRCS)
 OBJS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 
@@ -112,7 +126,7 @@ ifneq ($(LAX_COMMIT),)
 BUILD_INFO_FLAGS := -DLAX_COMMIT='"$(LAX_COMMIT)"' -DLAX_BUILD_DATE='"$(LAX_BUILD_DATE)"'
 endif
 
-ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS) $(BUILD_INFO_FLAGS)
+ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS) $(BUILD_INFO_FLAGS) $(NATIVE_FLAGS)
 
 all: $(BUILD)/xen
 
@@ -183,6 +197,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
 	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
+	          tests/incdec_and_friends.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
 	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x; do \
@@ -277,6 +292,12 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	if [ $$rc -eq 1 ] && echo "$$out" | grep -q '仅关键字参数 .* 必须有默认值'; then \
 		echo "  [PASS] 必填仅关键字参数按限制拒绝"; \
 	else echo "  [FAIL] 必填仅关键字参数限制检查: rc=$$rc $$out"; exit 1; fi
+	@# 结构性 token（换行/缩进）的 text 为空：报错必须显示可读名字，不能出现空的 ''
+	@out=$$($(BUILD)/xen run tests/empty_symbol_rejected.x 2>&1); rc=$$?; \
+	if [ $$rc -eq 1 ] && echo "$$out" | grep -q '意外的符号 .<换行>.' && \
+	   ! echo "$$out" | grep -q "意外的符号 ''"; then \
+		echo "  [PASS] 意外符号报错显示可读 token"; \
+	else echo "  [FAIL] 意外符号报错检查: rc=$$rc $$out"; exit 1; fi
 	@echo "== JIT 一致性 =="
 	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
 	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
@@ -287,6 +308,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
+	          tests/incdec_and_friends.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
 	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x; do \
