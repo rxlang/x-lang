@@ -4,12 +4,12 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
-### 2026-12-30（CI 交叉构建修复：多架构 OpenSSL dev + bionic 可选内嵌原生库）
+### 2026-12-30（CI 交叉构建修复：原生库内嵌按目标可选）
 
 修复 `4e33306`（run #108）中 5 个交叉构建 job 失败（内嵌 `src/native/` 后引入的新依赖）：
 
-- **glibc 交叉目标**（`linux-aarch64` / `linux-armv7` / `linux-i686`）：CI 新增 `Install target OpenSSL dev` 步骤，按目标架构启用 `dpkg --add-architecture` 并安装 `libssl-dev:arm64|armhf|i386`，校验目标 triplet 下的 `openssl/opensslconf.h`；`STATIC=1` 链接补 `-pthread`（静态 `libcrypto.a` 需要）。
-- **bionic 目标**（`linux-aarch64-bionic` / `linux-armv7-bionic`）：Android NDK 不提供 OpenSSL 开发库与 System V 信号量（`semget`/`semop`/`semctl` 未声明）。Makefile 新增 `BUILTIN_NATIVE` 开关，bionic 目标不编译 `src/native/**`、定义 `XEN_NO_BUILTIN_NATIVE` 且不链接 `-lssl -lcrypto`；`src/native_builtins.cpp` 在该宏下提供空实现，`isNativeBuiltinModule` 返回 false，运行时仍可走 `xen add` 加载目标架构的 `.xe` 原生包。
+- **根因**：内嵌 `src/native/openssl/openssl.cpp` 需要目标架构 `openssl/opensslconf.h` 与 `libssl.a/libcrypto.a`；CI 交叉环境的多架构 apt 索引（`security.ubuntu.com` / `azure.archive` 对 arm64、armhf）不可用；Android NDK 另缺 System V 信号量（`semget`/`semop`/`semctl`）。
+- **修复**：Makefile 新增 `BUILTIN_NATIVE` 开关（默认仅 `TARGET=native` 为 1，交叉目标为 0，可显式覆盖）。交叉目标不编译 `src/native/**`、定义 `XEN_NO_BUILTIN_NATIVE`、不链接 `-lssl -lcrypto`；`src/native_builtins.cpp` 在该宏下提供空实现，`isNativeBuiltinModule` 返回 false，运行时仍可通过 `xen add` 加载目标架构的 `.xe` 原生包。x86-64 原生构建继续内嵌 fiso/socket/openssl 三大原生库。
 
 ### 2026-12-27（++/--、re 命名组、csv.read 列表、Counter 下标自增、chan 迭代、可读报错）
 

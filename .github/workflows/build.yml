@@ -48,21 +48,18 @@ jobs:
           - name: linux-aarch64
             target: arm64
             packages: g++-aarch64-linux-gnu
-            openssl_arch: arm64
             libc: glibc
             os: ubuntu-24.04
           - name: linux-armv7
             target: arm
             packages: g++-arm-linux-gnueabihf
             alt_packages: crossbuild-essential-armhf
-            openssl_arch: armhf
             libc: glibc
             os: ubuntu-24.04
           - name: linux-i686
             target: x86-32
             packages: g++-i686-linux-gnu
             alt_packages: crossbuild-essential-i386
-            openssl_arch: i386
             libc: glibc
             os: ubuntu-24.04
           # bionic 版供 Termux / Android：glibc 二进制在 Android 上被 seccomp
@@ -103,38 +100,6 @@ jobs:
             sleep 15
           done
           echo "::error::无法安装 $pkgs（apt 索引可能未同步，稍后重跑该 job）"
-          exit 1
-
-      # 内嵌 src/native/openssl/openssl.cpp 需要目标架构的 opensslconf.h 与
-      # libssl.a/libcrypto.a（STATIC=1 全静态链接）。apt 索引偶发不同步，同样重试。
-      - name: Install target OpenSSL dev
-        if: matrix.openssl_arch != ''
-        run: |
-          set -uo pipefail
-          arch="${{ matrix.openssl_arch }}"
-          pkg="libssl-dev:${arch}"
-          # runner 上新增架构的索引会从 security.ubuntu.com 拉取，该域名对
-          # arm64/armhf 返回 404；全目录替换成 runner 已验证可达的 azure 镜像。
-          sudo find /etc/apt -type f \( -name '*.sources' -o -name '*.list' -o -name 'apt-mirrors.txt' \) \
-            -exec sed -i -E 's|https?://security\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' {} + 2>/dev/null || true
-          if grep -rq 'security.ubuntu.com' /etc/apt 2>/dev/null; then
-            echo "::error::apt 源仍含 security.ubuntu.com"; exit 1
-          fi
-          for attempt in 1 2 3; do
-            sudo dpkg --add-architecture "$arch"
-            sudo apt-get update -o Acquire::Retries=3 || true
-            if sudo apt-get install -y --no-install-recommends "$pkg"; then
-              # 按包清单校验目标架构的 opensslconf.h（多架构目录名与 gcc triplet 不一定一致，
-              # 例如 i386 包在 /usr/include/i386-linux-gnu/，而工具链前缀是 i686-linux-gnu-）
-              if dpkg -L "$pkg" | grep -q '/openssl/opensslconf.h'; then
-                echo "已安装 $pkg"
-                exit 0
-              fi
-            fi
-            echo "::warning::第 $attempt 次安装 $pkg 失败，15 秒后重试"
-            sleep 15
-          done
-          echo "::error::无法安装 $pkg（目标架构 OpenSSL 头文件/静态库缺失）"
           exit 1
 
       # NDK zip 缓存：r27c 约 600MB，缓存后后续构建秒级取用
