@@ -1781,6 +1781,32 @@ const std::unordered_map<std::string, NativeMethod>& strMethods() {
             }
             return Value(makeStr(r));
         }},
+        {"decode", [](VM& vm, Value s, CallArgs& a) -> Value {
+            // str 已是文本：decode 幂等，避免把二进制读回来的 str 再强转 bytearray
+            Value encV = a.get("encoding", 0, Value());
+            if (encV.isObj() && encV.u.obj->type == ObjType::Str) {
+                std::string enc = encV.as<StrObj>()->s;
+                for (char& c : enc) c = (char)tolower((unsigned char)c);
+                if (!enc.empty() && enc != "utf-8" && enc != "utf8" && enc != "utf_8" &&
+                    enc != "ascii" && enc != "latin-1" && enc != "latin1")
+                    vm.runtimeError(strfmt("LookupError: 未知编码 '", enc, "'"));
+            }
+            return s;
+        }},
+        {"encode", [](VM& vm, Value s, CallArgs& a) -> Value {
+            Value encV = a.get("encoding", 0, Value());
+            if (encV.isObj() && encV.u.obj->type == ObjType::Str) {
+                std::string enc = encV.as<StrObj>()->s;
+                for (char& c : enc) c = (char)tolower((unsigned char)c);
+                if (!enc.empty() && enc != "utf-8" && enc != "utf8" && enc != "utf_8" &&
+                    enc != "ascii" && enc != "latin-1" && enc != "latin1")
+                    vm.runtimeError(strfmt("LookupError: 未知编码 '", enc, "'"));
+            }
+            auto* b = new ByteArrayObj();
+            auto& src = s.as<StrObj>()->s;
+            b->d.assign(src.begin(), src.end());
+            return Value(b);
+        }},
         {"__len__", [](VM&, Value s, CallArgs&) -> Value {
             return Value((int64_t)s.as<StrObj>()->s.size());
         }},
@@ -2340,53 +2366,72 @@ static std::string readTextChars(FILE* fp, size_t n) {
 }
 
 const std::unordered_map<std::string, NativeMethod>& fileMethods() {
+    // 二进制模式返回/写入 ByteArrayObj，与 bytearray.decode() / encode() 配套
+    auto makeFileBytes = [](const std::string& s) -> Value {
+        auto* b = new ByteArrayObj();
+        b->d.assign(s.begin(), s.end());
+        return Value(b);
+    };
     static const std::unordered_map<std::string, NativeMethod> m = {
-        {"read", [](VM& vm, Value self, CallArgs& a) -> Value {
+        {"read", [makeFileBytes](VM& vm, Value self, CallArgs& a) -> Value {
             auto* f = self.as<FileObj>();
             if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
+            bool bin = f->mode.find('b') != std::string::npos;
             if (a.get("size", 0, Value()).isInt()) {
                 size_t n = (size_t)a.get("size", 0, Value()).u.i;
-                if (f->mode.find('b') == std::string::npos)
+                if (!bin)
                     return Value(makeStr(readTextChars(f->fp, n)));
                 std::string buf(n, '\0');
                 size_t got = n ? fread(&buf[0], 1, n, f->fp) : 0;
                 buf.resize(got);
-                return Value(makeStr(buf));
+                return makeFileBytes(buf);
             }
             std::string out;
             char buf[4096];
             size_t n;
             while ((n = fread(buf, 1, sizeof buf, f->fp)) > 0) out.append(buf, n);
-            return Value(makeStr(out));
+            return bin ? makeFileBytes(out) : Value(makeStr(out));
         }},
-        {"readline", [](VM& vm, Value self, CallArgs&) -> Value {
+        {"readline", [makeFileBytes](VM& vm, Value self, CallArgs&) -> Value {
             auto* f = self.as<FileObj>();
             if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
+            bool bin = f->mode.find('b') != std::string::npos;
             std::string line;
             int c = 0;
             while ((c = fgetc(f->fp)) != EOF) {
                 line += (char)c;
                 if (c == '\n') break;
             }
-            return Value(makeStr(line));
+            return bin ? makeFileBytes(line) : Value(makeStr(line));
         }},
-        {"readlines", [](VM& vm, Value self, CallArgs&) -> Value {
+        {"readlines", [makeFileBytes](VM& vm, Value self, CallArgs&) -> Value {
             auto* f = self.as<FileObj>();
             if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
+            bool bin = f->mode.find('b') != std::string::npos;
             auto* r = new ListObj();
             std::string line;
             int c;
             while ((c = fgetc(f->fp)) != EOF) {
                 line += (char)c;
-                if (c == '\n') { r->items.push_back(Value(makeStr(line))); line.clear(); }
+                if (c == '\n') {
+                    r->items.push_back(bin ? makeFileBytes(line) : Value(makeStr(line)));
+                    line.clear();
+                }
             }
-            if (!line.empty()) r->items.push_back(Value(makeStr(line)));
+            if (!line.empty()) r->items.push_back(bin ? makeFileBytes(line) : Value(makeStr(line)));
             return Value(r);
         }},
         {"write", [](VM& vm, Value self, CallArgs& a) -> Value {
             auto* f = self.as<FileObj>();
             if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
-            std::string s = strValue(a.get("data", 0, Value()));
+            Value dv = a.get("data", 0, Value());
+            std::string s;
+            if (dv.isObj() && dv.u.obj->type == ObjType::ByteArray) {
+                auto& d = dv.as<ByteArrayObj>()->d;
+                s.assign(d.begin(), d.end());
+            } else {
+                s = strValue(dv);
+            }
             size_t n = fwrite(s.data(), 1, s.size(), f->fp);
             return Value((int64_t)n);
         }},

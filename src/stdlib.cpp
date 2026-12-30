@@ -305,6 +305,15 @@ static ModuleObj* modBinascii(VM& vm) {
 // 状态用 shared_ptr<string> 存在闭包；实例方法由闭包捕获，无需 self 注入。
 // ===========================================================================
 enum HKind { H_MD5, H_SHA1, H_SHA256, H_SHA512 };
+// hashlib 的输入按原始字节处理：str 取 UTF-8 内容，bytearray/bytes 直接取其字节，
+// 避免把 bytearray 转成 "bytearray(b'...')" 调试串导致摘要错误。
+static std::string hashInputBytes(const Value& v) {
+    if (v.isObj() && v.u.obj->type == ObjType::ByteArray) {
+        auto& d = v.as<ByteArrayObj>()->d;
+        return std::string(d.begin(), d.end());
+    }
+    return strValue(v);
+}
 static std::string hashDigest(HKind kind, const std::string& s) {
     switch (kind) {
         case H_MD5:    { xhash::detail::MD5 h; h.update(s); return h.hexdigest(); }
@@ -324,7 +333,7 @@ static Value makeHashObject(ClassObj* cls, HKind kind, const std::string& init) 
         inst->setAttr(internUid(n), Value(fn));
     };
     add("update", [state](VM&, CallArgs& a) -> Value {
-        *state += strValue(arg(a, 0, "data")); return Value(); });
+        *state += hashInputBytes(arg(a, 0, "data")); return Value(); });
     add("hexdigest", [digest](VM&, CallArgs&) -> Value {
         return Value(new StrObj(digest())); });
     add("digest", [digest](VM&, CallArgs&) -> Value {
@@ -338,7 +347,7 @@ static ModuleObj* modHashlib(VM& vm) {
     static NativeClass md5c("md5"), sha1c("sha1"), sha256c("sha256"), sha512c("sha512");
     auto mk = [&](const char* n, HKind k, ClassObj* cls) {
         vm.registerBuiltinInModule(m, n, [k, cls](VM&, CallArgs& a) -> Value {
-            std::string init = a.pos.empty() ? std::string() : strValue(a.pos[0]);
+            std::string init = a.pos.empty() ? std::string() : hashInputBytes(a.pos[0]);
             return makeHashObject(cls, k, init);
         });
     };
@@ -349,7 +358,7 @@ static ModuleObj* modHashlib(VM& vm) {
     // 便利：hashlib.sha256_hex(data) 直接返回十六进制串
     auto mkhex = [&](const char* n, HKind k) {
         vm.registerBuiltinInModule(m, n, [k](VM&, CallArgs& a) -> Value {
-            return Value(new StrObj(hashDigest(k, strValue(arg(a, 0, "data"))))); });
+            return Value(new StrObj(hashDigest(k, hashInputBytes(arg(a, 0, "data"))))); });
     };
     mkhex("md5_hex", H_MD5);
     mkhex("sha1_hex", H_SHA1);

@@ -305,7 +305,56 @@ $X_HOME/
 }
 ```
 
-`d.x` 的调用约定：`xen run <d.x> <输出路径> <url1> [url2 ...]`，环境变量 `XEN_DL_OUT` / `XEN_DL_URLS` / `XEN_DL_SHA256` / `XEN_DL_MIRRORS`；把内容写入输出路径并以 0 退出即视为成功。环境变量 `XEN_MIRRORS` / `XEN_GITEE_REPO` / `XEN_GITEE_BASE` / `XEN_NO_GITEE=1` 仍可临时覆盖 `d.json`。
+`d.x` 的调用约定：`xen run <d.x> <输出路径> <url1> [url2 ...]`，环境变量 `XEN_DL_OUT` / `XEN_DL_URLS` / `XEN_DL_SHA256` / `XEN_DL_MIRRORS`；把内容写入输出路径并以 0 退出即视为成功，非 0 则回退后续下载器。环境变量 `XEN_MIRRORS` / `XEN_GITEE_REPO` / `XEN_GITEE_BASE` / `XEN_NO_GITEE=1` 仍可临时覆盖 `d.json`。
+
+#### 可直接抄改的 `d.x` 示例
+
+下面的模板只用内置标准库 `socket.http_request` + `hashlib`，不依赖 `wget`/`curl`，并会按 `XEN_DL_SHA256` 校验下载内容；把它保存为 `.x/d/d.x` 后改动一个注释（使哈希变化），下次 `xen add` / `xen update` 就会询问是否启用：
+
+```python
+# .x/d/d.x — 自定义下载器（纯 x-lang，无外部命令依赖）
+import os
+import sys
+import socket
+import hashlib
+
+def env_or(key, default):
+    v = os.getenv(key)
+    return v if v else default
+
+def try_download(out, urls, expected_sha):
+    headers = {"User-Agent": "xen-custom-dl/1.0"}
+    for url in urls:
+        try:
+            r = socket.http_request("GET", url, headers, "", 30000)
+            if not r["ok"]:
+                continue
+            body = r["body"]                      # bytearray
+            if expected_sha:
+                got = hashlib.sha256(body).hexdigest().lower()
+                if got != expected_sha.lower():
+                    continue
+            with open(out, "wb") as f:
+                f.write(body)                     # 写原始字节，不是 repr 字符串
+            return url
+        except Exception:
+            continue
+    return None
+
+out = env_or("XEN_DL_OUT", sys.argv[1] if len(sys.argv) > 1 else "")
+urls = sys.argv[2:]
+if not urls:
+    urls = [u for u in env_or("XEN_DL_URLS", "").split(" ") if u]
+sha = env_or("XEN_DL_SHA256", "")
+if try_download(out, urls, sha) == None:
+    sys.exit(1)                                   # 非 0 → 回退 wget / curl / 内置下载器
+```
+
+要点：
+- `socket.http_request` 返回的 `body` 是 `bytearray`；`hashlib` / `openssl.hash` 对 `bytearray` 取原始字节，校验结果一致。
+- `open(out, "wb").write(body)` 写原始字节；读回时用 `open(out, "rb").read().decode()`（`str.decode()` 也是幂等的，不会报错）。
+- 想加速可以改成 `go` 并发抢多个镜像，用 `make(chan str, len(urls))` 收第一个成功者；或调用外部下载器（如 `aria2c`）写同一个 `out`。
+- 完整可运行版（含本地 HTTP 自测）见 `x.skills/example/stdlib/14_custom_downloader.x`。
 
 项目根目录的 `.xgit/` 是本地版本账本（与 `.git` 对应）：
 

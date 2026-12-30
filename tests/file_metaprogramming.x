@@ -29,7 +29,7 @@ except Exception as e:
     assert "文件已关闭" in str(e)
 with open(fp, "rb") as f:
     assert len(f.read(2)) == 2        # 二进制模式按字节读
-    assert f.read() == "llo\n世界\n"
+    assert f.read().decode() == "llo\n世界\n"   # 返回 bytearray，decode() 还原文本
 with open(fp, "a") as f:
     f.write("tail\n")
 with open(fp) as f:

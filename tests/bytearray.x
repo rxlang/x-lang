@@ -178,4 +178,22 @@ try:
 except ValueError:
     ok(True, "赋值超出范围抛 ValueError")
 
+# 二进制文件读写 + str.decode/encode + hashlib 对 bytearray 的原始字节语义
+import hashlib
+
+tmp = "/tmp/xlang_bytearray_io.bin"
+text = "hello 世界"
+with open(tmp, "wb") as f:
+    f.write(text.encode())
+with open(tmp, "rb") as f:
+    raw = f.read()
+ok(type(raw) == bytearray, "二进制 read() 返回 bytearray")
+ok(raw.decode() == text, "bytearray.decode() 还原 UTF-8")
+ok(text.decode() == text and text.decode("utf-8") == text, "str.decode() 幂等")
+ok(text.encode().hex() == bytearray(text).hex(), "str.encode() 与 bytearray(str) 一致")
+ok(hashlib.sha256(raw).hexdigest() == hashlib.sha256(text).hexdigest(),
+   "hashlib 对 bytearray 取原始字节")
+with open(tmp, "r") as f:
+    ok(f.read() == text, "文本 read() 仍返回 str")
+
 print("BYTEARRAY PASSED (" + str(passed) + " 项)")

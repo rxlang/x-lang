@@ -27,6 +27,13 @@
 | `isalpha()` / `isdigit()` / `isalnum()` | 字符类别判断 |
 | `isspace()` / `isupper()` / `islower()` | 空白/大小写判断 |
 
+### 编码与解码
+
+| 方法 | 说明 |
+|------|------|
+| `decode([encoding])` | 幂等返回自身（str 已是文本；便于与 `bytearray.decode()` 统一写法，兼容 `encoding="utf-8"` / `"ascii"` 等） |
+| `encode([encoding])` | 按 UTF-8 返回 `bytearray`（等同 `bytearray(s)`） |
+
 ### 分割与替换
 
 | 方法 | 说明 |
@@ -203,9 +210,16 @@ ch.recv()
 
 | 方法 | 说明 |
 |------|------|
-| `read([size])` | 读取内容（可选字节数） |
-| `readline()` / `readlines()` | 读一行/全部行 |
-| `write(s)` | 写入字符串 |
+| `read([size])` | 读取内容（可选字节数）；**含 `'b'` 的二进制模式返回 `bytearray`，文本模式返回 `str`** |
+| `readline()` / `readlines()` | 读一行/全部行；二进制模式同样返回 `bytearray` |
+| `write(data)` | 写入 `str`；传入 `bytearray` / `bytes` 时按**原始字节**写入（可直接写二进制下载内容） |
+
+```python
+with open("data.bin", "wb") as f:
+    f.write(b"hello".encode())
+with open("data.bin", "rb") as f:
+    assert f.read().decode() == "hello"   # 二进制读返回 bytearray，可 .decode()
+```
 | `close()` / `flush()` | 关闭/刷新缓冲 |
 | `tell()` / `seek(offset[, whence])` | 位置查询/设置 |
 | `__iter__()` | 按行迭代 |
