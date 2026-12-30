@@ -115,9 +115,11 @@ jobs:
           pkg="libssl-dev:${arch}"
           # runner 上新增架构的索引会从 security.ubuntu.com 拉取，该域名对
           # arm64/armhf 返回 404；全目录替换成 runner 已验证可达的 azure 镜像。
-          sudo find /etc/apt -type f \( -name '*.sources' -o -name '*.list' \) \
+          sudo find /etc/apt -type f \( -name '*.sources' -o -name '*.list' -o -name 'apt-mirrors.txt' \) \
             -exec sed -i -E 's|https?://security\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' {} + 2>/dev/null || true
-          grep -rn 'security.ubuntu.com' /etc/apt 2>/dev/null || echo 'apt 源已统一'
+          if grep -rq 'security.ubuntu.com' /etc/apt 2>/dev/null; then
+            echo "::error::apt 源仍含 security.ubuntu.com"; exit 1
+          fi
           for attempt in 1 2 3; do
             sudo dpkg --add-architecture "$arch"
             sudo apt-get update -o Acquire::Retries=3 || true
