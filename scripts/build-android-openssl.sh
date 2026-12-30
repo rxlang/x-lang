@@ -68,7 +68,7 @@ cd "$WORK/openssl-${OPENSSL_VER}"
 
 echo "== Configure ${TARGET} (API ${ANDROID_API}) =="
 ./Configure "$TARGET" "-D__ANDROID_API__=${ANDROID_API}" \
-  --prefix="$OUT" --libdir=lib no-shared no-tests no-docs
+  --prefix="$OUT" --libdir=lib no-shared no-tests
 
 echo "== 编译与安装静态库 =="
 make -j"$(nproc)" build_sw
