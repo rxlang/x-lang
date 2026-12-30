@@ -99,11 +99,11 @@ SLJIT_DIR := third_party/sljit
 STDLIB_INC := -Ithird_party -Ithird_party/xhash
 SLJIT_INC := -I$(SLJIT_DIR) $(STDLIB_INC) -Isrc/native
 
-# fiso/socket/openssl 在 x86-64 原生构建中内嵌为标准库，需直接链接 OpenSSL。
-# 交叉目标（glibc / bionic）的 CI 环境不提供目标架构的 libssl-dev，且 bionic
-# 无 System V IPC，故默认不内嵌原生库，运行时通过 xen add 安装目标架构的 .xe 包。
-# 若本地备齐目标架构的 OpenSSL 与 SysV IPC，可显式 make BUILTIN_NATIVE=1 打开。
-ifeq ($(TARGET),native)
+# fiso/socket/openssl 在 x86-64 原生与 glibc 交叉构建中内嵌为标准库，需目标架构的
+# libssl-dev（CI 按架构分仓配置 apt：x86 走 archive，arm64/armhf 走 ports.ubuntu.com）。
+# Android/bionic（NDK）不提供 OpenSSL 开发库，也不提供 System V IPC，
+# 因此该目标不内嵌原生库（运行时仍可通过 xen add 安装目标架构的 .xe 包）。
+ifeq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
 BUILTIN_NATIVE ?= 1
 else
 BUILTIN_NATIVE ?= 0

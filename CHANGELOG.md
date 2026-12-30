@@ -4,12 +4,13 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
-### 2026-12-30（CI 交叉构建修复：原生库内嵌按目标可选）
+### 2026-12-30（CI 交叉构建修复：多架构 apt 分仓 + bionic 可选内嵌原生库）
 
 修复 `4e33306`（run #108）中 5 个交叉构建 job 失败（内嵌 `src/native/` 后引入的新依赖）：
 
-- **根因**：内嵌 `src/native/openssl/openssl.cpp` 需要目标架构 `openssl/opensslconf.h` 与 `libssl.a/libcrypto.a`；CI 交叉环境的多架构 apt 索引（`security.ubuntu.com` / `azure.archive` 对 arm64、armhf）不可用；Android NDK 另缺 System V 信号量（`semget`/`semop`/`semctl`）。
-- **修复**：Makefile 新增 `BUILTIN_NATIVE` 开关（默认仅 `TARGET=native` 为 1，交叉目标为 0，可显式覆盖）。交叉目标不编译 `src/native/**`、定义 `XEN_NO_BUILTIN_NATIVE`、不链接 `-lssl -lcrypto`；`src/native_builtins.cpp` 在该宏下提供空实现，`isNativeBuiltinModule` 返回 false，运行时仍可通过 `xen add` 加载目标架构的 `.xe` 原生包。x86-64 原生构建继续内嵌 fiso/socket/openssl 三大原生库。
+- **根因**：内嵌 `src/native/openssl/openssl.cpp` 需要目标架构 `openssl/opensslconf.h` 与 `libssl.a/libcrypto.a`。Ubuntu 24.04 runner 的默认源是 `mirror+file` 镜像链（azure.archive → archive → security），只发布 amd64/i386 索引，`dpkg --add-architecture arm64/armhf` 后 apt 拿 x86 镜像链请求 `binary-arm64`/`binary-armhf` 必然 404，报错落在最后一跳 `security.ubuntu.com`；ARM 索引实际只在 `ports.ubuntu.com`。Android NDK 另缺 System V 信号量（`semget`/`semop`/`semctl`）。
+- **修复**：新增 `Configure apt sources for cross build` 步骤，作为第一个碰 apt 的 step 用 deb822 重写源：x86 源显式 `Architectures: amd64`（i386 为 `amd64 i386`），ARM 源指向 `ports.ubuntu.com/ubuntu-ports/` 并限定 `Architectures: arm64|armhf`，清空 `sources.list` 残留；随后安装 `libssl-dev:arm64|armhf|i386`，`STATIC=1` 链接补 `-pthread`。glibc 交叉产物恢复内嵌 fiso/socket/openssl。
+- **bionic**：Makefile 保留 `BUILTIN_NATIVE` 开关，仅 `arm-bionic`/`arm64-bionic` 默认关闭（不编译 `src/native/**`、定义 `XEN_NO_BUILTIN_NATIVE`、不链接 `-lssl -lcrypto`）；`src/native_builtins.cpp` 在该宏下提供空实现，`isNativeBuiltinModule` 返回 false，运行时仍可通过 `xen add` 加载目标架构的 `.xe` 原生包。
 
 ### 2026-12-27（++/--、re 命名组、csv.read 列表、Counter 下标自增、chan 迭代、可读报错）
 
