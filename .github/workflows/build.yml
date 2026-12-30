@@ -113,6 +113,10 @@ jobs:
           set -uo pipefail
           arch="${{ matrix.openssl_arch }}"
           pkg="libssl-dev:${arch}"
+          # runner 上新增架构的索引会从 security.ubuntu.com 拉取，该域名对
+          # arm64/armhf 偶发 404；改走 runner 已验证可达的 azure.archive 镜像。
+          sudo sed -i 's|security.ubuntu.com/ubuntu|azure.archive.ubuntu.com/ubuntu|g' \
+            /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true
           for attempt in 1 2 3; do
             sudo dpkg --add-architecture "$arch"
             sudo apt-get update -o Acquire::Retries=3 || true
