@@ -31,7 +31,7 @@ global nonlocal assert True False None Object as
 async await go defer select chan implements
 satisfies instanceof switch concept constexpr
 try except finally raise with del
-xen_cmd
+macro extend xen_cmd
 ```
 
 ### 1.3 数字
@@ -377,6 +377,8 @@ def f():
 
 装饰器在定义时应用于函数，参数形式与调用一致。
 
+**属性元表**：`@route` / `@inject` / `@serialize` / `@meta` / `@attr("name", value)` / `@attr(name=value)` 是轻量元数据装饰器，不进运行时装饰链，而是写入对象元表：函数与类读 `__attrs__`，类字段读 `__field_attrs__`（字段名→字典），方法读 `__method_attrs__`（方法名→字典；`extend` 扩展方法一并合并）。无参属性值为 `True`，其余属性参数在定义处求值；实例与绑定方法自动转发到类 / 函数的元表。其余装饰器仍按原文法在定义时运行时应用。
+
 ### 5.5 推导式与生成器表达式
 
 ```python
@@ -401,6 +403,27 @@ ok    = any(x > 3 for x in values)            # 短路：命中即停
 - 编译为一个零参生成器函数并立即调用，`for`/`if` 子句逐层展开，最内层 `yield` 元素：
   因此 `any`/`all`/`next` 能真正短路，生成器也可以只被消费一部分。
 - 生成器表达式**自成作用域**，循环变量不泄漏到外层（列表/集合/字典推导式沿用既有行为：与外层共用作用域）。
+
+### 5.6 编译期卫生宏（macro）
+
+```python
+macro swap(a, b):
+    tmp = a
+    a = b
+    b = tmp
+
+macro twice(v):
+    return v + v
+
+x = 1; y = 2; tmp = 99
+swap(x, y)            # x == 2, y == 1, 调用点的 tmp 仍为 99
+twice(twice(3))       # 12
+```
+
+- 宏在**编译期**做 AST → AST 展开（先于作用域分析），自身不产生运行时绑定（`dir()` 不可见）。
+- 语句宏按语句序列展开；宏体为单条 `return expr` 时作为表达式宏。
+- **卫生性**：宏体内新绑定的本地名（赋值、循环变量、内层 def/class 等）会重命名为唯一名字，不污染调用点同名变量；形参替换为调用点实参表达式，在调用点作用域求值。
+- 宏可调用其它宏，但**禁止直接或间接递归**（编译期报错）；展开深度上限 16。不支持循环/条件生成代码（不做图灵完备宏系统）。
 
 ## 6. 面向对象
 
@@ -510,6 +533,31 @@ issubclass(D, C)     # True
 - `name` 须为字符串，`bases` 为基类元组或列表（元素须为类或 `object`），`namespace` 为字典（函数值成为方法，其余成为类属性）；参数不合法抛 `TypeError`；
 - 与 `class` 语句一致，从 `__init__` 形参推导 `__match_args__` 供类模式位置参数使用；
 - `type(x)` 单参形式仍返回对象类型；`issubclass` 参数不是类时抛 `TypeError`（`issubclass(C, (A, B))` 支持类元组）。
+
+### 6.7 扩展方法（extend）与 UFCS
+
+```python
+class Point:
+    def __init__(self, x, y):
+        self.x = x; self.y = y
+
+extend Point:
+    def norm2(self):
+        return self.x * self.x + self.y * self.y
+
+extend str:
+    def shout(self):
+        return self + "!"
+
+p = Point(3, 4)
+p.norm2()             # 25
+f = p.norm2; f()      # 25（绑定方法）
+"hi".shout()          # "hi!"
+```
+
+- `extend Type:` 块内只能定义 `def` 方法；按**类型 id** 注册进方法槽（内建类型与用户类均支持，子类实例继承基类扩展方法），调用按整数 uid + 类型 id O(1) 命中，不扫字符串。
+- 扩展方法可带轻量属性装饰器，元数据合并进 `Type.__method_attrs__`。
+- **UFCS**：若模块顶层存在函数 `f`，调用 `x.f(a)` 编译期标记为方法槽优先的调用：对象有同名方法（类方法 / `extend` 槽 / 内建方法）时按方法调用，否则回退为 `f(x, a)`。例如 `set.add`、`cordis.Context.plugin` 不会被顶层同名函数遮蔽；`*args` 展开路径保持普通方法派发。
 
 ## 7. 类型系统
 

@@ -461,6 +461,8 @@ struct FuncObj : Obj {
     std::string returnAnno;
     std::string doc;
     std::vector<std::string> typeParams;
+    // 轻量属性元表（@route / @inject / @serialize 等，编译期或加载期登记）
+    std::unordered_map<std::string, Value> metaAttrs;
     // 原生函数附带的不透明状态（解析器组合子、动态代理处理器等扩展用）
     std::shared_ptr<void> data;
     // JIT 编译结果缓存（vm.cpp 的 execFrame 首次 resolve 成功后写入）：
@@ -505,6 +507,9 @@ struct ClassObj : Obj {
     std::string doc;
     std::vector<std::string> varAnnotsKeys;           // 类级注解（反射）
     std::vector<std::string> varAnnotsVals;
+    // 轻量属性元表：类自身属性 + 类字段属性（字段名 → 属性名 → 值）
+    std::unordered_map<std::string, Value> metaAttrs;
+    std::unordered_map<std::string, std::unordered_map<std::string, Value>> fieldMetaAttrs;
     // ---- 反射/拆箱热路径缓存（惰性计算；成员增删时失效）----
     // boxScalar：拆箱后的标量 ObjType；-2 = 尚未计算，-1 = 非装箱类。
     // 装箱类运算（binaryOpValues / compareOpValues）每轮都要判断类是否装箱，

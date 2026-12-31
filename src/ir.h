@@ -93,6 +93,12 @@ enum Op : uint8_t {
     OP_MAKE_CONCEPT,      // u32 name_idx, u32 methods_const_idx（压入概念类型对象）
     OP_IMPORT_STAR,       // u32 module_idx（from m import *：按模块 __all__/公开名拷入当前模块）
     OP_EXC_MATCH,         // （栈: exc, cls → bool）except 子句类型匹配，等价 isinstance(exc, cls)
+    // 属性元表登记：u8 kind(0=对象/类, 1=类字段), u16 n
+    // 栈: target, [field_name if kind==1], name1, value1, ..., nameN, valueN
+    OP_SET_ATTRS,
+    // UFCS 方法槽优先：u32 name_idx（栈: obj → func, self/obj）
+    // 命中方法（类方法 / 扩展槽 / 内建方法）按方法调用；否则回退到全局同名函数，obj 作为首参
+    OP_LOAD_METHOD_SOFT,
     OP__COUNT
 };
 

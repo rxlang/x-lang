@@ -384,6 +384,8 @@ inline void opPush(Frame& f, const Value& v) { f.stackPush(v); }
 inline Value& opPeek(Frame& f) { return f.stackPeek(); }
 }   // namespace
 
+static bool findExtMethod(VM& vm, const Value& obj, uint32_t uid, Value& out);
+
 void VM::opPushStrConst(Frame& f, uint32_t idx) {
     // 字符串常量按常量下标缓存：同一处 `"rifle"` 在循环里被推上栈几万次，
     // 每次都 new StrObj + 拷贝 std::string，再 free —— 采样里 malloc/free
@@ -420,6 +422,15 @@ void VM::opLoadAttr(Frame& f, uint32_t nameIdx) {
     Value out;
     // 名字 id 在编译期就算好了：Instance 属性查找只碰整数，不再算字符串哈希
     if (!loadAttr(*this, obj, name, out, nullptr, nameIdOf(nameIdx))) {
+        // 扩展方法槽：`x.m` 读取返回绑定方法（调用点走 OP_LOAD_METHOD 同样命中）
+        Value extFn;
+        if (findExtMethod(*this, obj, nameIdOf(nameIdx), extFn)) {
+            BoundMethodObj* bm = new BoundMethodObj();
+            bm->self = obj;
+            bm->func = extFn;
+            opPush(f, Value(bm));
+            return;
+        }
         // __getattr__ fallback：实例的自定义类可定义 __getattr__
         if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
             auto* inst = obj.as<InstanceObj>();
@@ -450,12 +461,66 @@ void VM::opStoreAttr(Frame& f, uint32_t nameIdx) {
     storeAttr(*this, obj, prog->names[nameIdx], v, nameIdOf(nameIdx));
 }
 
-void VM::opLoadMethod(Frame& f, uint32_t nameIdx) {
+// 扩展方法槽的类型 id：内建类型用 ObjType 小整数，用户类用 ClassObj* 指针 + 高位标记。
+// 统一 target（类型类对象）与实例/标量的 key，使扩展方法可按类型 id O(1) 命中。
+uint64_t VM::typeKeyOf(const Value& v) {
+    if (v.isObj() && v.u.obj->type == ObjType::Class) {
+        auto* c = static_cast<ClassObj*>(v.u.obj);
+        if (c->isBuiltin && c->builtinType >= 0) return (uint64_t)c->builtinType;
+        return (uint64_t)(uintptr_t)c | (1ULL << 63);
+    }
+    if (!v.isObj()) {
+        if (v.isInt()) return (uint64_t)ObjType::Int;
+        if (v.isFloat()) return (uint64_t)ObjType::Float;
+        if (v.isBool()) return (uint64_t)ObjType::Bool;
+        return (uint64_t)ObjType::NoneType;
+    }
+    Obj* o = v.u.obj;
+    if (o->type == ObjType::Instance) {
+        auto* inst = static_cast<InstanceObj*>(o);
+        return inst->cls ? ((uint64_t)(uintptr_t)inst->cls | (1ULL << 63))
+                         : (uint64_t)ObjType::Instance;
+    }
+    return (uint64_t)o->type;
+}
+
+static bool findExtMethod(VM& vm, const Value& obj, uint32_t uid, Value& out) {
+    auto it = vm.extMethods.find(VM::typeKeyOf(obj));
+    if (it != vm.extMethods.end()) {
+        auto mit = it->second.find(uid);
+        if (mit != it->second.end()) { out = mit->second; return true; }
+    }
+    // 用户类实例沿基类链查一次（有限 hop，不扫字符串）
+    if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+        auto* inst = static_cast<InstanceObj*>(obj.u.obj);
+        if (inst->cls) {
+            for (auto* b : inst->cls->bases) {
+                auto bit = vm.extMethods.find(
+                    (uint64_t)(uintptr_t)b | (1ULL << 63));
+                if (bit != vm.extMethods.end()) {
+                    auto m = bit->second.find(uid);
+                    if (m != bit->second.end()) { out = m->second; return true; }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void VM::opLoadMethod(Frame& f, uint32_t nameIdx, bool softFallback) {
     const std::string& name = prog->names[nameIdx];
     Value obj = opPop(f);
     Value out;
     Value self;   // 免分配的 self 回传（类的实例方法）
     if (!loadAttr(*this, obj, name, out, &self, nameIdOf(nameIdx))) {
+        // 扩展方法槽（带类型 id，编译期注册）：命中即压 (func, obj)，
+        // 第一个参数 self 由调用点压入，零反射、零字符串扫描。
+        Value extFn;
+        if (findExtMethod(*this, obj, nameIdOf(nameIdx), extFn)) {
+            opPush(f, extFn);
+            opPush(f, obj);
+            return;
+        }
         // __getattr__ fallback（动态方法解析）：代理等对象按需吐出一个可调用值
         if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
             auto* inst = obj.as<InstanceObj>();
@@ -479,6 +544,18 @@ void VM::opLoadMethod(Frame& f, uint32_t nameIdx) {
                     }
                     return;
                 }
+            }
+        }
+        // UFCS 兜底：对象没有同名方法时，取其全局同名函数并把接收者作为首参
+        if (softFallback) {
+            Value fn;
+            uint32_t uid = nameIdOf(nameIdx);
+            bool found = f.module && f.module->getGlobalUid(uid, fn);
+            if (!found) found = findBuiltinUid(uid, fn);
+            if (found) {
+                opPush(f, fn);
+                opPush(f, obj);
+                return;
             }
         }
         throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
@@ -878,6 +955,7 @@ Value VM::execute(Frame& frame) {
                 case OP_LOAD_ATTR: opLoadAttr(frame, frame.rdU32()); break;
                 case OP_STORE_ATTR: opStoreAttr(frame, frame.rdU32()); break;
                 case OP_LOAD_METHOD: opLoadMethod(frame, frame.rdU32()); break;
+                case OP_LOAD_METHOD_SOFT: opLoadMethod(frame, frame.rdU32(), true); break;
                 case OP_LOAD_INDEX: opLoadIndex(frame); break;
                 case OP_STORE_INDEX: opStoreIndex(frame); break;
                 case OP_CALL: case OP_CALL_METHOD: case OP_CALL_EXPAND: {
@@ -1053,6 +1131,20 @@ Value VM::execute(Frame& frame) {
                         const std::string& nm = names[ni];
                         Value v = bodyFrame.locals[i];
                         if (v.isUnbound()) continue;   // 类体里未赋值的槽不作为成员
+                        if (nm == "__field_attrs_meta__") {
+                            // 类字段属性元表：不进入类成员命名空间，单独挂到 ClassObj
+                            if (v.isObj() && v.u.obj->type == ObjType::Dict) {
+                                auto* d = v.as<DictObj>();
+                                for (auto& [fk, fv] : d->entries) {
+                                    if (fv.isObj() && fv.u.obj->type == ObjType::Dict) {
+                                        auto& fm = cls->fieldMetaAttrs[strValue(fk)];
+                                        for (auto& [ak, av] : fv.as<DictObj>()->entries)
+                                            fm[strValue(ak)] = av;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if (v.isObj() && v.u.obj->type == ObjType::Func)
                             cls->methods[internUid(nm)] = v;
                         else
@@ -1554,6 +1646,57 @@ Value VM::execute(Frame& frame) {
                     Value clsV = pop();
                     Value exc = pop();
                     push(Value(isInstanceValue(*this, exc, clsV)));
+                    break;
+                }
+                case OP_SET_ATTRS: {
+                    // 轻量属性元表登记：u8 kind(0=对象/类, 1=类字段), u16 n
+                    // 栈: target, [field_name], name1, value1, ..., nameN, valueN
+                    uint8_t kind = frame.rdU8();
+                    uint16_t n = frame.rdU16();
+                    size_t need = 1 + (kind == 1 ? 1 : 0) + 2 * (size_t)n;
+                    if (stack.size() < need) break;
+                    size_t base = stack.size() - need;
+                    Value target = stack[base];
+                    std::string fieldName;
+                    size_t off = base + 1;
+                    if (kind == 1) fieldName = strValue(stack[off++]);
+                    std::vector<std::pair<std::string, Value>> pairs;
+                    pairs.reserve(n);
+                    for (uint16_t i = 0; i < n; i++) {
+                        std::string an = strValue(stack[off++]);
+                        Value av = stack[off++];
+                        pairs.emplace_back(std::move(an), std::move(av));
+                    }
+                    stack.resize(base);
+                    if (kind == 1) {
+                        if (target.isObj() && target.u.obj->type == ObjType::Dict) {
+                            auto* d = target.as<DictObj>();
+                            DictObj* fld = new DictObj();
+                            Value existing;
+                            if (d->getStr(fieldName, existing) &&
+                                existing.isObj() && existing.u.obj->type == ObjType::Dict)
+                                fld = existing.as<DictObj>();
+                            for (auto& [an, av] : pairs) fld->setStr(an, av);
+                            d->setStr(fieldName, Value(fld));
+                        }
+                    } else if (kind == 2) {
+                        // 扩展方法槽：按类型 id 登记，O(1) 查表
+                        auto& tbl = extMethods[typeKeyOf(target)];
+                        for (auto& [an, av] : pairs) tbl[internUid(an)] = av;
+                    } else if (target.isObj()) {
+                        Obj* o = target.u.obj;
+                        if (o->type == ObjType::Func) {
+                            auto* f = static_cast<FuncObj*>(o);
+                            for (auto& [an, av] : pairs) f->metaAttrs[an] = av;
+                        } else if (o->type == ObjType::Class) {
+                            auto* c = static_cast<ClassObj*>(o);
+                            for (auto& [an, av] : pairs) c->metaAttrs[an] = av;
+                        } else if (o->type == ObjType::Instance) {
+                            auto* inst = static_cast<InstanceObj*>(o);
+                            if (inst->cls)
+                                for (auto& [an, av] : pairs) inst->cls->metaAttrs[an] = av;
+                        }
+                    }
                     break;
                 }
                 case OP_RAISE: {

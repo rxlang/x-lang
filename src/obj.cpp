@@ -3790,6 +3790,48 @@ bool isSubclassValue(VM& vm, const Value& cV, const Value& tV) {
     return classIsOrInherits(cls, target);
 }
 
+// 轻量属性元表 → DictObj（供反射 / cordis / ServiceLoader / proxy 直接查）。
+static Value metaDictValue(const std::unordered_map<std::string, Value>& m) {
+    auto* d = new DictObj();
+    for (auto& [k, v] : m) d->set(Value(makeStr(k)), v);
+    return Value(d);
+}
+
+static Value fieldMetaDictValue(ClassObj* cls) {
+    auto* d = new DictObj();
+    for (auto& [field, attrs] : cls->fieldMetaAttrs)
+        d->set(Value(makeStr(field)), metaDictValue(attrs));
+    return Value(d);
+}
+
+// 方法元数据：{method_name: method.__attrs__}（直接查方法表与扩展方法槽，不扫字符串）
+static Value methodMetaDictValue(ClassObj* cls, VM* vm) {
+    auto* d = new DictObj();
+    for (auto& [k, v] : cls->methods) {
+        if (v.isObj() && v.u.obj->type == ObjType::Func)
+            d->set(uidNameValue(k), metaDictValue(v.as<FuncObj>()->metaAttrs));
+    }
+    if (vm) {
+        // 合并 extend 块注册到类型 id 方法槽里的扩展方法元数据
+        auto merge = [&](ClassObj* c) {
+            uint64_t key = (c->isBuiltin && c->builtinType >= 0)
+                               ? (uint64_t)c->builtinType
+                               : ((uint64_t)(uintptr_t)c | (1ULL << 63));
+            auto it = vm->extMethods.find(key);
+            if (it == vm->extMethods.end()) return;
+            for (auto& [uid, fn] : it->second)
+                if (fn.isObj() && fn.u.obj->type == ObjType::Func)
+                    d->set(uidNameValue(uid), metaDictValue(fn.as<FuncObj>()->metaAttrs));
+        };
+        for (ClassObj* c = cls; c; c = c->bases.empty() ? nullptr : c->bases[0]) {
+            merge(c);
+            if (c->bases.size() <= 1) break;
+            for (size_t i = 1; i < c->bases.size(); i++) merge(c->bases[i]);
+        }
+    }
+    return Value(d);
+}
+
 // 一个名字是否为运算符重载魔术方法（用于 Class.__ops__ 自描述）。
 // 与 overloadingMethod() 的二元/比较集合保持一致，并补齐一元与反向运算。
 static bool isOperatorMethodName(const std::string& s) {
@@ -3896,6 +3938,11 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         if (name == "__ops__" && inst->cls) { out = classOpsValue(inst->cls); return true; }
         if (name == "__methods__" && inst->cls && inst->cls->isConcept) {
             out = conceptMethodsValue(inst->cls); return true;
+        }
+        // 轻量属性元表转发到实例的类：x.__attrs__ / x.__field_attrs__
+        if ((name == "__attrs__" || name == "__field_attrs__" ||
+             name == "__method_attrs__") && inst->cls) {
+            if (loadAttr(vm, Value::acquire(inst->cls), name, out)) return true;
         }
         // 自定义异常类实例：与内建 ExceptionObj 对齐的 e.type / e.args 接口
         // （e.message 由用户 __init__ 自行设置；实例槽已在上面优先命中）
@@ -4042,6 +4089,29 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                 out = classOpsValue(cls);
                 return true;
             }
+            // 轻量属性元表（类自身与字段；自身为空时沿基类链查，代理子类可用）
+            if (name == "__method_attrs__") { out = methodMetaDictValue(cls, &vm); return true; }
+            if (name == "__attrs__" || name == "__field_attrs__") {
+                bool own = name == "__attrs__" ? !cls->metaAttrs.empty()
+                                               : !cls->fieldMetaAttrs.empty();
+                if (own) {
+                    out = name == "__attrs__" ? metaDictValue(cls->metaAttrs)
+                                              : fieldMetaDictValue(cls);
+                    return true;
+                }
+                for (auto* b : cls->bases) {
+                    Value bv = Value::acquire(b);
+                    Value r;
+                    if (loadAttr(vm, bv, name, r) && r.isObj() && r.u.obj->type == ObjType::Dict &&
+                        r.as<DictObj>()->size() > 0) {
+                        out = r;
+                        return true;
+                    }
+                }
+                out = name == "__attrs__" ? metaDictValue(cls->metaAttrs)
+                                          : fieldMetaDictValue(cls);
+                return true;
+            }
             for (auto* b : cls->bases) {
                 // 同上：bases 里的指针是类持有的，不是 V 的，必须 acquire
                 Value bv = Value::acquire(b);
@@ -4080,6 +4150,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                 return true;
             }
             if (name == "__kwdefaults__") { out = Value(); return true; }
+            if (name == "__attrs__") { out = metaDictValue(f->metaAttrs); return true; }
             return false;
         }
         case ObjType::BoundMethod: {
@@ -4090,6 +4161,11 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                 if (bm->func.isObj() && bm->func.u.obj->type == ObjType::Func)
                     out = Value(makeStr(bm->func.as<FuncObj>()->name));
                 else out = Value(makeStr(""));
+                return true;
+            }
+            if (name == "__attrs__" && bm->func.isObj() &&
+                bm->func.u.obj->type == ObjType::Func) {
+                out = metaDictValue(bm->func.as<FuncObj>()->metaAttrs);
                 return true;
             }
             return false;
@@ -4303,6 +4379,9 @@ static std::vector<Value> collectClassDirSorted(ClassObj* cls, bool forInstance)
         };
         walk(cls);
         out.push_back(uidNameValue(internUid("__ops__")));
+        out.push_back(uidNameValue(internUid("__attrs__")));
+        out.push_back(uidNameValue(internUid("__field_attrs__")));
+        out.push_back(uidNameValue(internUid("__method_attrs__")));
         if (cls->isConcept) out.push_back(uidNameValue(internUid("__methods__")));
     } else {
         for (auto& [k, x] : cls->methods) out.push_back(uidNameValue(k));
@@ -4310,6 +4389,9 @@ static std::vector<Value> collectClassDirSorted(ClassObj* cls, bool forInstance)
         for (auto* b : cls->bases)
             for (auto& [k, x] : b->methods) out.push_back(uidNameValue(k));
         out.push_back(uidNameValue(internUid("__ops__")));
+        out.push_back(uidNameValue(internUid("__attrs__")));
+        out.push_back(uidNameValue(internUid("__field_attrs__")));
+        out.push_back(uidNameValue(internUid("__method_attrs__")));
         if (cls->isConcept) out.push_back(uidNameValue(internUid("__methods__")));
     }
     out.push_back(uidNameValue(internUid("__class__")));
@@ -4380,6 +4462,7 @@ Value makeDirList(const Value& v) {
         l->items.reserve(table->size() + 1);
         for (auto& [k, x] : *table) l->items.push_back(Value(new StrObj(k)));
     }
+    if (o->type == ObjType::Func) l->items.push_back(Value(new StrObj("__attrs__")));
     l->items.push_back(Value(new StrObj("__class__")));
     std::sort(l->items.begin(), l->items.end(), [](const Value& a, const Value& b) {
         return a.as<StrObj>()->s < b.as<StrObj>()->s;

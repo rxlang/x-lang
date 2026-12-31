@@ -200,7 +200,7 @@ public:
     }
     void opLoadAttr(Frame& f, uint32_t nameIdx);
     void opStoreAttr(Frame& f, uint32_t nameIdx);
-    void opLoadMethod(Frame& f, uint32_t nameIdx);
+    void opLoadMethod(Frame& f, uint32_t nameIdx, bool softFallback = false);
     void opLoadIndex(Frame& f);
     void opStoreIndex(Frame& f);
     void opLoadCell(Frame& f, uint16_t i);
@@ -311,6 +311,10 @@ public:
     void joinAllTasks();
     // 概念注册表（名 → 逗号分隔方法名）——ConceptDef 编译期注册
     std::unordered_map<std::string, std::string> conceptMethods;
+    // 扩展方法槽（带类型 id）：类型 key → (名字 uid → 方法函数)
+    // 编译期注册，调用点 O(1) 类型 id + uid 查表，杜绝运行时反射扫字符串。
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, Value>> extMethods;
+    static uint64_t typeKeyOf(const Value& v);
     // 内建名表（键是名字的 uid，不是字符串）。
     // 早先是 unordered_map<string, Value>：每次 LOAD_GLOBAL 未命中模块全局
     // 就要算一遍字符串哈希。而 uid 在编译期已经算好（IR 名字表），运行期

@@ -123,7 +123,16 @@ std::vector<AST*> Parser::parseStatementInner() {
         if (checkName("def") || checkName("async"))
             return {parseFunctionDef(decorators)};
         if (checkName("class")) return {parseClassDef(decorators)};
-        err("装饰器后面必须是 def 或 class");
+        // 字段属性：@serialize / @route(...) 等挂到类字段声明（x: T = v / x = v）
+        if (!atEnd() && cur().type == TokType::NAME && !isKeyword(cur().text)) {
+            AST* stmt = parseSimpleStmt();
+            if (auto* a = dynamic_cast<AnnAssign*>(stmt)) a->decorator_list = decorators;
+            else if (auto* a = dynamic_cast<Assign*>(stmt)) a->decorator_list = decorators;
+            else err("装饰器后面必须是 def、class 或字段声明");
+            expectNewline();
+            return {stmt};
+        }
+        err("装饰器后面必须是 def、class 或字段声明");
     }
     if (checkName("def") || checkName("async")) return {parseFunctionDef({})};
     if (checkName("class")) return {parseClassDef({})};
@@ -149,6 +158,8 @@ std::vector<AST*> Parser::parseStatementInner() {
     if (checkName("switch")) return {parseSwitch()};
     if (checkName("concept")) return {parseConceptDef()};
     if (checkName("constexpr")) return {parseConstexprDecl()};
+    if (checkName("macro")) return {parseMacroDef()};
+    if (checkName("extend")) return {parseExtendDef()};
     if (checkName("xen_cmd")) return {parseXenCmd()};
     // type Name = ...（类型别名；type 后必须跟 NAME 且其后为 '='）
     if (checkName("type") && peek().type == TokType::NAME &&
@@ -484,6 +495,26 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
     }
     expectOp(")");
     return res;
+}
+
+AST* Parser::parseMacroDef() {
+    MacroDef* n = make<MacroDef>();
+    pos++;   // macro
+    n->name = expectName("宏名").text;
+    n->args = parseArguments(false, false);
+    n->body = parseBlock();
+    return n;
+}
+
+AST* Parser::parseExtendDef() {
+    ExtendDef* n = make<ExtendDef>();
+    pos++;   // extend
+    n->target = parseTest();
+    n->body = parseBlock();
+    for (auto* s : n->body)
+        if (!dynamic_cast<FunctionDef*>(s))
+            err("extend 块内只能定义方法（def）");
+    return n;
 }
 
 AST* Parser::parseFunctionDef(std::vector<AST*> decorators) {

@@ -453,6 +453,7 @@ static inline int64_t jitAux(VM* vm, Frame* f, int64_t sp, uint32_t operand) {
             case OP_LOAD_ATTR: vm->opLoadAttr(*f, operand); break;
             case OP_STORE_ATTR: vm->opStoreAttr(*f, operand); break;
             case OP_LOAD_METHOD: vm->opLoadMethod(*f, operand); break;
+            case OP_LOAD_METHOD_SOFT: vm->opLoadMethod(*f, operand, true); break;
             case OP_LOAD_INDEX: vm->opLoadIndex(*f); break;
             case OP_STORE_INDEX: vm->opStoreIndex(*f); break;
             case OP_LOAD_CELL: vm->opLoadCell(*f, (uint16_t)operand); break;
@@ -804,6 +805,7 @@ extern "C" JitWord lax_jit_op(VM* vm, Frame* f, JitWord sp, JitWord opAndOperand
         case OP_LOAD_ATTR: return jitAux<OP_LOAD_ATTR>(vm, f, sp, operand);
         case OP_STORE_ATTR: return jitAux<OP_STORE_ATTR>(vm, f, sp, operand);
         case OP_LOAD_METHOD: return jitAux<OP_LOAD_METHOD>(vm, f, sp, operand);
+        case OP_LOAD_METHOD_SOFT: return jitAux<OP_LOAD_METHOD_SOFT>(vm, f, sp, operand);
         case OP_LOAD_INDEX: return jitAux<OP_LOAD_INDEX>(vm, f, sp, operand);
         case OP_STORE_INDEX: return jitAux<OP_STORE_INDEX>(vm, f, sp, operand);
         case OP_LOAD_CELL: return jitAux<OP_LOAD_CELL>(vm, f, sp, operand);
@@ -1296,6 +1298,7 @@ bool jitSupports(const IRFunc& fn) {
             // 以下走"通用辅助指令"：属性/下标/cell/容器/解包/迭代，
             // 每一步都调 VM::opXxx（解释器同一份语义），不会与解释器漂移。
             case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+            case OP_LOAD_METHOD_SOFT:
             case OP_LOAD_INDEX: case OP_STORE_INDEX:
             case OP_LOAD_CELL: case OP_STORE_CELL:
             case OP_LOAD_DEREF: case OP_STORE_DEREF:
@@ -1390,6 +1393,8 @@ static int insnStackEffect(const DecodedInsn& d, const uint8_t* code, size_t ip)
         case OP_COMPARE_IN: case OP_COMPARE_NOT_IN:
             return -1;
         case OP_EXC_MATCH: return -1;           // exc, cls → bool
+        case OP_SET_ATTRS:                       // target, [field], n*(name, value) → 无
+            return -1 - (d.u8a == 1 ? 1 : 0) - 2 * (int)d.u16a;
         case OP_RAISE: return -1;               // 终结指令（无 fall-through，后继走 handler 边）
         case OP_RERAISE: case OP_PUSH_TRY: case OP_POP_TRY: return 0;
         case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
@@ -1397,6 +1402,7 @@ static int insnStackEffect(const DecodedInsn& d, const uint8_t* code, size_t ip)
         case OP_LOAD_ATTR: return 0;
         case OP_STORE_ATTR: return -2;
         case OP_LOAD_METHOD: return 1;         // obj → (func, self)
+        case OP_LOAD_METHOD_SOFT: return 1;    // UFCS：方法优先，全局函数兜底
         case OP_LOAD_INDEX: return -1;
         case OP_STORE_INDEX: return -3;
         case OP_DELETE_INDEX: return -2;
@@ -1912,6 +1918,9 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 }
                 break;
             }
+            case OP_LOAD_METHOD_SOFT:
+                a->auxOp(d.op, d.u32a, (uint32_t)(ip + 1), ipErrL);
+                break;
             case OP_LOAD_METHOD: {
                 JitMethodIC* mic = nMethodIC ? &mics[micNext++] : nullptr;
                 if (mic) {

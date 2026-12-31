@@ -187,6 +187,15 @@ private:
     void storeNameInScope(Scope* s, const std::string& name, Gen& g, int line);
     VarInfo lookupName(Scope* s, const std::string& name, int line, bool forStore);
 
+    // 轻量属性元表（@route / @inject / @serialize / @attr）：编译期识别并登记
+    void expandMacros(ast::Module* mod);
+    void desugarUFCS(ast::Module* mod);
+    bool isMetadataAttr(ast::AST* decor, std::string& attrName, ast::AST*& valueExpr);
+    std::vector<ast::AST*> emitAttrMeta(Gen& g, const std::vector<ast::AST*>& decorators,
+                                       const std::function<void(Gen&)>& loadTarget, uint8_t kind,
+                                       const std::string& fieldName = "");
+    void emitFieldAttrs(Gen& g, const std::vector<ast::AST*>& decorators,
+                        const std::string& fieldName);
     uint32_t addStrConst(const std::string& s);
     uint32_t registerModule(const std::string& modName, const std::string& fromFile, int line = 0);
     uint32_t compileModuleSource(const std::string& src, const std::string& name);

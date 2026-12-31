@@ -46,6 +46,8 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"MAKE_CONCEPT", "u32,u32"},
     {"IMPORT_STAR", "u32"},
     {"EXC_MATCH", "none"},
+    {"SET_ATTRS", "u8,u16"},
+    {"LOAD_METHOD_SOFT", "u32"},
 };
 
 const OpInfo& opInfo(uint8_t op) {
@@ -156,7 +158,9 @@ const char* opName(uint8_t op) {
     "OP_HALT",
     "OP_MAKE_CONCEPT",
     "OP_IMPORT_STAR",
-    "OP_EXC_MATCH"
+    "OP_EXC_MATCH",
+    "OP_SET_ATTRS",
+    "OP_LOAD_METHOD_SOFT"
     };
     return op < sizeof(names)/sizeof(names[0]) ? names[op] : "?";
 }
@@ -173,6 +177,7 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
         case OP_PUSH_CONST:
         case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:
         case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+        case OP_LOAD_METHOD_SOFT:
         case OP_DELETE_NAME: case OP_DELETE_ATTR:
         case OP_PUSH_TRY:
             if (!need(4)) break;
@@ -196,6 +201,14 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
                 off += 4;
             }
             d.length = 1 + off;
+            return d;
+        }
+        case OP_SET_ATTRS: {
+            // u8 kind, u16 n
+            if (!need(3)) break;
+            d.u8a = p[0];
+            d.u16a = rdU16(p + 1);
+            d.length = 4;
             return d;
         }
         case OP_GO: case OP_DEFER: {
@@ -756,6 +769,7 @@ std::string disassemble(const IRProgram& prog) {
                     os << " " << d.u16a; break;
                 case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:
                 case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+                case OP_LOAD_METHOD_SOFT:
                     os << " " << nm(d.u32a) << " (" << d.u32a << ")"; break;
                 case OP_CALL: case OP_CALL_METHOD:
                     os << " pos=" << d.u16a << " kw=" << d.u16b;
@@ -778,6 +792,8 @@ std::string disassemble(const IRProgram& prog) {
                     for (auto k : d.varU32) os << " " << nm(k);
                     break;
                 case OP_BUILD_SLICE: os << " flags=" << (int)d.u8a; break;
+                case OP_SET_ATTRS:
+                    os << " kind=" << (int)d.u8a << " n=" << d.u16a; break;
                 case OP_JUMP: case OP_JUMP_IF_FALSE: case OP_JUMP_IF_TRUE:
                 case OP_JUMP_IF_FALSE_OR_POP: case OP_JUMP_IF_TRUE_OR_POP:
                 case OP_FOR_ITER:

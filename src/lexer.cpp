@@ -34,7 +34,7 @@ static const std::vector<std::string> KEYWORDS = {
     "True", "False", "None", "Object", "as",
     // 新特性关键字
     "async", "await", "go", "defer", "select", "chan", "implements",
-    "satisfies", "instanceof", "switch", "concept", "constexpr",
+    "satisfies", "instanceof", "switch", "concept", "constexpr", "macro", "extend",
     // 异常处理
     "try", "except", "finally", "raise",
     // 删除语句

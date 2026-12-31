@@ -4,6 +4,15 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-31（落地 attributes 元表 / AST 卫生宏 / 扩展方法与 UFCS）
+
+按 `docs/FEATURES.md` §12 口径完成三项能力并纳入回归测试：
+
+- **属性 attributes（轻量元表）**：支持 `@route` / `@inject` / `@serialize` / `@meta` / `@attr(name, value)` / `@attr(name=value)` 挂在函数、类、类字段上；新增 IR 指令 `OP_SET_ATTRS` 在编译期把属性写入对象元表（无注解处理器）；反射面新增 `__attrs__` / `__field_attrs__` / `__method_attrs__`，实例与绑定方法自动转发，普通运行时装饰器语义不变。测试：`tests/attributes.x`。
+- **AST 级卫生宏**：新增 `macro` 语法与编译期 AST → AST 展开（`Compiler::expandMacros`）：语句/表达式宏、gensym 风格重命名保证卫生性、形参按调用点 AST 替换、宏自身无运行时绑定、禁止递归、深度上限 16、先于作用域分析。同时修复 AST 反射两处字段不一致（`TypeAssert` 的 `type_ref`、`Labeled.stmts`）。测试：`tests/hygienic_macros.x`。
+- **方法元数据 / 扩展方法 / UFCS**：新增 `extend Type:` 扩展方法块，按类型 id 注册进 `extMethods` 方法槽（内建类型、用户类、子类继承均支持，元数据合并进 `__method_attrs__`）；新增 IR 指令 `OP_LOAD_METHOD_SOFT`，`x.f(...)` 且 `f` 为顶层函数时编译期标记，运行期方法槽优先（类方法/扩展槽/内建方法，整数 uid + 类型 id 查表）、未命中回退全局同名函数并以 `x` 为首参，不扫字符串，保持 `set.add`、`cordis.Context.plugin` 等方法派发语义。不引入 Java 式重载决议/检查异常/注解处理。测试：`tests/methods_extend.x`。
+- 文档：`docs/FEATURES.md` §12 由「设计边界」更新为落地说明，`docs/ARCHITECTURE.md`、`docs/api/LANGUAGE.md`（关键字、属性元表、§5.6 宏、§6.7 extend/UFCS）同步。
+
 ### 2026-12-30（文档：明确 attributes / 宏定义 / 方法的设计口径）
 
 - `docs/FEATURES.md` 新增 §12、`docs/ARCHITECTURE.md` 补演进边界：

@@ -211,7 +211,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
 	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
-	          tests/incdec_and_friends.x \
+	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
 	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \
@@ -370,7 +370,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
-	          tests/incdec_and_friends.x \
+	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
 	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \

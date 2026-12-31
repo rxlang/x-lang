@@ -356,6 +356,7 @@ public:
     void visitName(Name& n) override { S()->reads.insert(n.id); }
 
     void visitAssign(Assign& n) override {
+        for (auto* d : n.decorator_list) visit(d);
         for (auto* t : n.targets) bindTarget(t);
         visit(n.value);
     }
@@ -369,6 +370,7 @@ public:
         visit(n.target);   // 同时读旧值
     }
     void visitAnnAssign(AnnAssign& n) override {
+        for (auto* d : n.decorator_list) visit(d);
         bindTarget(n.target);
         visit(n.annotation);
         if (n.value) visit(n.value);
@@ -570,6 +572,13 @@ public:
         for (auto* d : n.decorator_list) visit(d);
         for (auto* b : n.bases) visit(b);
         auto* child = makeChild(&n, Compiler::Scope::Kind::Class, n.name);
+        // 类字段属性元表隐藏局部槽：类体初始化为空 dict，OP_MAKE_CLASS 时转存到 ClassObj
+        if (!child->scope->vars.count("__field_attrs_meta__")) {
+            Compiler::VarInfo vi;
+            vi.kind = Compiler::VarKind::Local;
+            vi.index = child->scope->allocSlot();
+            child->scope->vars["__field_attrs_meta__"] = vi;
+        }
         auto* prev = cur;
         cur = child;
         visit(n.body);
@@ -585,6 +594,15 @@ public:
                 }
             }
         }
+        cur = prev;
+    }
+
+    void visitExtendDef(ExtendDef& n) override {
+        visit(n.target);
+        auto* child = makeChild(&n, Compiler::Scope::Kind::Class, "<extend>");
+        auto* prev = cur;
+        cur = child;
+        visit(n.body);
         cur = prev;
     }
 
@@ -1289,6 +1307,95 @@ void Compiler::markPos(Gen& g, AST* node) {
     g.lastCol = node->col;
 }
 
+// ---------------------------------------------------------------- 轻量属性元表
+// 内置属性名走编译期元表登记，不生成运行时装饰器调用；其余 @decorator 保持
+// 原有运行时调用语义。自定义属性用通用形式 @attr("name", value)。
+bool Compiler::isMetadataAttr(AST* decor, std::string& attrName, AST*& valueExpr) {
+    valueExpr = nullptr;
+    if (auto* nm = dynamic_cast<Name*>(decor)) {
+        if (nm->id == "route" || nm->id == "inject" || nm->id == "serialize" ||
+            nm->id == "meta" || nm->id == "attr") {
+            attrName = nm->id;
+            return true;
+        }
+        return false;
+    }
+    auto* cl = dynamic_cast<Call*>(decor);
+    if (!cl) return false;
+    auto* fn = dynamic_cast<Name*>(cl->func);
+    if (!fn) return false;
+    const std::string& base = fn->id;
+    if (base == "attr") {
+        if (cl->args.size() >= 2 && cl->kw_names.empty()) {
+            if (auto* c = dynamic_cast<Constant*>(cl->args[0])) {
+                if (auto* s = std::get_if<std::string>(&c->value)) {
+                    attrName = *s;
+                    valueExpr = cl->args[1];
+                    return true;
+                }
+            }
+            err("@attr 的第一个参数必须是编译期字符串常量", cl->line);
+        }
+        if (cl->args.empty() && cl->kw_names.size() == 1 && cl->kw_values.size() == 1) {
+            attrName = cl->kw_names[0];
+            valueExpr = cl->kw_values[0];
+            return true;
+        }
+        err("@attr 用法：@attr(\"name\", value) 或 @attr(name=value)", cl->line);
+    }
+    if (base != "route" && base != "inject" && base != "serialize" && base != "meta")
+        return false;
+    attrName = base;
+    if (cl->args.size() == 1 && cl->kw_names.empty()) valueExpr = cl->args[0];
+    else if (!cl->args.empty() || !cl->kw_names.empty())
+        err(strfmt("@", base, " 仅支持单个位置参数（轻量元数据，不做注解处理器）"), cl->line);
+    return true;
+}
+
+std::vector<AST*> Compiler::emitAttrMeta(Gen& g, const std::vector<AST*>& decorators,
+                                         const std::function<void(Gen&)>& loadTarget,
+                                         uint8_t kind, const std::string& fieldName) {
+    struct Entry { std::string name; AST* value; };
+    std::vector<Entry> metas;
+    std::vector<AST*> normal;
+    for (auto* d : decorators) {
+        std::string nm; AST* ve = nullptr;
+        if (isMetadataAttr(d, nm, ve)) metas.push_back({nm, ve});
+        else normal.push_back(d);
+    }
+    if (!metas.empty()) {
+        loadTarget(g);
+        if (kind) { emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(fieldName)); }
+        for (auto& e : metas) {
+            emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(e.name));
+            if (e.value) genExpr(e.value, g, true);
+            else {
+                IRConst c; c.type = KC_BOOL; c.b = true;
+                emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(c));
+            }
+        }
+        emit(g, OP_SET_ATTRS); emitU8(g, kind); emitU16(g, (uint16_t)metas.size());
+    }
+    return normal;
+}
+
+void Compiler::emitFieldAttrs(Gen& g, const std::vector<AST*>& decorators,
+                              const std::string& fieldName) {
+    if (decorators.empty()) return;
+    if (!g.ctx->isClassBody)
+        err("属性只能挂在类字段、函数或类上", decorators[0]->line);
+    auto it = g.scope->vars.find("__field_attrs_meta__");
+    if (it == g.scope->vars.end() || it->second.kind != VarKind::Local)
+        err("内部错误：类体缺少属性元表槽", decorators[0]->line);
+    int slot = it->second.index;
+    auto normal = emitAttrMeta(g, decorators, [this, slot](Gen& gg) {
+        emit(gg, OP_LOAD_LOCAL); emitU16(gg, (uint16_t)slot);
+    }, 1, fieldName);
+    if (!normal.empty())
+        err("字段属性仅支持 @route / @inject / @serialize / @attr，不支持运行时装饰器",
+            normal[0]->line);
+}
+
 void Compiler::genStmt(AST* node, Gen& g) {
     markPos(g, node);
     if (auto* s = dynamic_cast<ExprStmt*>(node)) {
@@ -1415,6 +1522,12 @@ void Compiler::genStmt(AST* node, Gen& g) {
             } else {
                 err(strfmt("无效的赋值目标: ", t->clsName()), t->line);
             }
+            if (!s->decorator_list.empty()) {
+                if (auto* nm = dynamic_cast<Name*>(t))
+                    emitFieldAttrs(g, s->decorator_list, nm->id);
+                else
+                    err("字段属性只能挂在单个名字目标上", s->line);
+            }
             return;
         }
         // 链式赋值 a = b = c：值先存临时 slot
@@ -1494,6 +1607,8 @@ void Compiler::genStmt(AST* node, Gen& g) {
             if (g.ctx->isModule) prog.moduleVarAnnots.push_back({nameIdx, annoIdx});
             else if (g.ctx->isClassBody && g.ctx->classIdx != UINT32_MAX)
                 prog.classes[g.ctx->classIdx].varAnnots.push_back({nameIdx, annoIdx});
+            if (!s->decorator_list.empty())
+                emitFieldAttrs(g, s->decorator_list, nm->id);
         }
         return;
     }
@@ -1717,13 +1832,21 @@ void Compiler::genStmt(AST* node, Gen& g) {
         emitU16(g, (uint16_t)fnScope.freevars.size());
         for (auto& fv : fnScope.freevars) emitU32(g, prog.addName(fv));
         emitStoreName(g, s->name, s->line);
-        // 装饰器（逆序应用）
-        for (auto it = s->decorator_list.rbegin(); it != s->decorator_list.rend(); ++it) {
+        // 普通装饰器仍按逆序运行时应用；属性元表登记到最终函数对象
+        std::vector<AST*> normal;
+        for (auto* d : s->decorator_list) {
+            std::string nm; AST* ve = nullptr;
+            if (!isMetadataAttr(d, nm, ve)) normal.push_back(d);
+        }
+        for (auto it = normal.rbegin(); it != normal.rend(); ++it) {
             genExpr(*it, g, true);            // 装饰器函数（callable 在栈底）
             emitLoadName(g, s->name, s->line); // 被装饰的函数（参数）
             emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
             emitStoreName(g, s->name, s->line);
         }
+        emitAttrMeta(g, s->decorator_list, [&](Gen& gg) {
+            emitLoadName(gg, s->name, s->line);
+        }, 0);
         return;
     }
 
@@ -1753,12 +1876,34 @@ void Compiler::genStmt(AST* node, Gen& g) {
         emitU16(g, (uint16_t)ctx->scope->freevars.size());
         for (auto& fv : ctx->scope->freevars) emitU32(g, prog.addName(fv));
         emitStoreName(g, s->name, s->line);
-        for (auto it = s->decorator_list.rbegin(); it != s->decorator_list.rend(); ++it) {
+        std::vector<AST*> normal;
+        for (auto* d : s->decorator_list) {
+            std::string nm; AST* ve = nullptr;
+            if (!isMetadataAttr(d, nm, ve)) normal.push_back(d);
+        }
+        for (auto it = normal.rbegin(); it != normal.rend(); ++it) {
             genExpr(*it, g, true);            // 装饰器函数（callable 在栈底）
             emitLoadName(g, s->name, s->line); // 被装饰的函数（参数）
             emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
             emitStoreName(g, s->name, s->line);
         }
+        emitAttrMeta(g, s->decorator_list, [&](Gen& gg) {
+            emitLoadName(gg, s->name, s->line);
+        }, 0);
+        return;
+    }
+
+    if (auto* s = dynamic_cast<ExtendDef*>(node)) {
+        auto* ctx = findCtxFor(g.ctx, s);
+        if (!ctx) err("内部错误：找不到 extend 上下文", s->line);
+        auto& fnScope = *ctx->scope;
+        emit(g, OP_MAKE_FUNCTION);
+        emitU32(g, ctx->irIdx);
+        emitU16(g, 0);
+        emitU16(g, (uint16_t)fnScope.freevars.size());
+        for (auto& fv : fnScope.freevars) emitU32(g, prog.addName(fv));
+        emit(g, OP_CALL); emitU16(g, 0); emitU16(g, 0);
+        emit(g, OP_POP);
         return;
     }
 
@@ -2572,7 +2717,8 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
         if (isMethod && !expand) {
             auto* attr = dynamic_cast<Attribute*>(call->func);
             genExpr(attr->value, g, true);
-            emit(g, OP_LOAD_METHOD);
+            // UFCS 标记：方法槽优先，未命中回退全局同名函数（全程整数 uid / 类型 id）
+            emit(g, call->ufcs ? OP_LOAD_METHOD_SOFT : OP_LOAD_METHOD);
             emitU32(g, prog.addName(attr->attr));
         } else if (isMethod) {
             // *展开时用普通属性访问（bound method 自带 self）
@@ -3182,7 +3328,30 @@ void Compiler::genFunction(FnCtx* ctx) {
     } else if (auto* cd = dynamic_cast<ClassDef*>(node)) {
         if (ctx->classIdx != UINT32_MAX)
             prog.classes[ctx->classIdx].doc_idx = extractDoc(cd->body);
+        // 初始化类字段属性元表（不进入类成员命名空间）
+        if (auto it = ctx->scope->vars.find("__field_attrs_meta__");
+            it != ctx->scope->vars.end() && it->second.kind == VarKind::Local) {
+            emit(g, OP_BUILD_DICT); emitU16(g, 0);
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)it->second.index);
+        }
         for (auto* s : cd->body) genStmt(s, g);
+        IRConst nc; nc.type = KC_NONE;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+        emit(g, OP_RETURN);
+    } else if (auto* xd = dynamic_cast<ExtendDef*>(node)) {
+        // 扩展方法块：类型对象 → 方法函数 → 带类型 id 的方法槽
+        genExpr(xd->target, g, true);
+        int tmpType = g.scope->allocSlot();
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)tmpType);
+        for (auto* s : xd->body) {
+            if (auto* fd = dynamic_cast<FunctionDef*>(s)) {
+                genStmt(fd, g);
+                emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)tmpType);
+                emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(fd->name));
+                emitLoadName(g, fd->name, fd->line);
+                emit(g, OP_SET_ATTRS); emitU8(g, 2); emitU16(g, 1);
+            }
+        }
         IRConst nc; nc.type = KC_NONE;
         emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
         emit(g, OP_RETURN);
@@ -3619,11 +3788,296 @@ uint32_t Compiler::registerModule(const std::string& modName, const std::string&
     return modIdx;
 }
 
+// ---------------------------------------------------------------- 编译期 AST→AST 卫生宏
+// 复用 AST 反射（_fields / getField / setField）与 cloneAST 做模板替换；
+// 宏体自有绑定名用 gensym 风格重命名，参数 AST 原样插入调用点作用域。
+// 限制展开深度 16 且禁止宏自身递归，杜绝编译期死循环。
+void Compiler::expandMacros(Module* mod) {
+    using namespace ast;
+    struct MacroInfo {
+        std::string name;
+        std::vector<std::string> params;
+        std::vector<AST*> body;
+        int line = 0;
+    };
+    std::unordered_map<std::string, MacroInfo> macros;
+    std::vector<std::string> active;
+    int gensymCounter = 0;
+
+    auto paramsOf = [](AST* argsNode) {
+        std::vector<std::string> out;
+        if (auto* a = dynamic_cast<arguments*>(argsNode))
+            for (auto* x : a->args)
+                if (auto* p = dynamic_cast<arg*>(x)) out.push_back(p->name);
+        return out;
+    };
+
+    // 收集宏体内新绑定的名字（排除形参），用于卫生重命名
+    std::function<void(AST*, const std::unordered_set<std::string>&,
+                       std::unordered_set<std::string>&)> collectBindings;
+    collectBindings = [&](AST* n, const std::unordered_set<std::string>& params,
+                          std::unordered_set<std::string>& out) {
+        if (!n) return;
+        auto addName = [&](const std::string& s) { if (!params.count(s)) out.insert(s); };
+        if (auto* x = dynamic_cast<Assign*>(n)) {
+            for (auto* t : x->targets) if (auto* nm = dynamic_cast<Name*>(t)) addName(nm->id);
+        } else if (auto* x = dynamic_cast<AnnAssign*>(n)) {
+            if (auto* nm = dynamic_cast<Name*>(x->target)) addName(nm->id);
+        } else if (auto* x = dynamic_cast<AugAssign*>(n)) {
+            if (auto* nm = dynamic_cast<Name*>(x->target)) addName(nm->id);
+        } else if (auto* x = dynamic_cast<IncDec*>(n)) {
+            if (auto* nm = dynamic_cast<Name*>(x->target)) addName(nm->id);
+        } else if (auto* x = dynamic_cast<For*>(n)) {
+            if (auto* nm = dynamic_cast<Name*>(x->target)) addName(nm->id);
+        } else if (auto* x = dynamic_cast<FunctionDef*>(n)) addName(x->name);
+        else if (auto* x = dynamic_cast<ClassDef*>(n)) addName(x->name);
+        else if (auto* x = dynamic_cast<arg*>(n)) addName(x->name);
+        else if (auto* x = dynamic_cast<ExceptHandler*>(n)) addName(x->name);
+        else if (auto* x = dynamic_cast<WithItem*>(n)) {
+            if (auto* nm = dynamic_cast<Name*>(x->target)) addName(nm->id);
+        } else if (auto* x = dynamic_cast<Comprehension*>(n)) {
+            if (auto* nm = dynamic_cast<Name*>(x->target)) addName(nm->id);
+        }
+        for (auto& f : n->fields()) {
+            FieldValue v;
+            if (!n->getField(f, v)) continue;
+            if (auto* p = std::get_if<AST*>(&v)) collectBindings(*p, params, out);
+            else if (auto* pv = std::get_if<std::vector<AST*>>(&v))
+                for (auto* c : *pv) collectBindings(c, params, out);
+        }
+    };
+
+    std::function<AST*(AST*, int)> expandNode;
+    std::function<void(std::vector<AST*>&, int)> expandStmts;
+
+    std::function<std::vector<AST*>(const MacroInfo&, Call*, int)> instantiate =
+        [&](const MacroInfo& mi, Call* c, int depth) -> std::vector<AST*> {
+        if (c->args.size() != mi.params.size())
+            err(strfmt("宏 ", mi.name, " 需要 ", mi.params.size(), " 个参数，实际传入 ",
+                       c->args.size()), c->line);
+        // 实参在调用点展开：允许同一宏的嵌套调用（如 twice(twice(3))），
+        // 递归禁令只针对宏体内部，深度由 depth 上限兜底。
+        auto savedActive = active;
+        active.clear();
+        std::unordered_map<std::string, AST*> paramMap;
+        for (size_t i = 0; i < mi.params.size(); i++) {
+            AST* argNode = c->args[i];
+            // 实参在调用点作用域中先展开（参数卫生）
+            if (auto* nm = dynamic_cast<Name*>(argNode)) {
+                auto it = macros.find(nm->id);
+                if (it != macros.end() &&
+                    std::find(active.begin(), active.end(), nm->id) == active.end()) {
+                    active.push_back(nm->id);
+                    auto body = instantiate(it->second, static_cast<Call*>(argNode), depth + 1);
+                    active.pop_back();
+                    AST* ex = nullptr;
+                    if (body.size() == 1) {
+                        if (auto* r = dynamic_cast<Return*>(body[0])) ex = r->value;
+                        else if (auto* es = dynamic_cast<ExprStmt*>(body[0])) ex = es->value;
+                    }
+                    if (!ex) err("宏 " + nm->id + " 不能用作表达式", argNode->line);
+                    argNode = ex;
+                }
+            }
+            paramMap[mi.params[i]] = expandNode(argNode, depth + 1);
+        }
+        active = savedActive;
+        std::unordered_set<std::string> pset(mi.params.begin(), mi.params.end());
+        std::unordered_set<std::string> bindings;
+        for (auto* s : mi.body) collectBindings(s, pset, bindings);
+        std::unordered_map<std::string, std::string> rename;
+        for (auto& b : bindings)
+            rename[b] = "__macro_" + std::to_string(++gensymCounter) + "_" + b;
+
+        std::function<AST*(AST*)> subst = [&](AST* n) -> AST* {
+            if (!n) return nullptr;
+            if (auto* nm = dynamic_cast<Name*>(n)) {
+                auto pit = paramMap.find(nm->id);
+                if (pit != paramMap.end()) return cloneAST(pit->second);
+                auto rit = rename.find(nm->id);
+                if (rit != rename.end()) {
+                    auto* c2 = static_cast<Name*>(cloneAST(nm));
+                    c2->id = rit->second;
+                    return c2;
+                }
+                return cloneAST(nm);
+            }
+            AST* out = cloneAST(n);
+            if (!out) return nullptr;
+            for (auto& f : out->fields()) {
+                FieldValue v;
+                if (!out->getField(f, v)) continue;
+                if (auto* p = std::get_if<AST*>(&v)) {
+                    out->setField(f, FieldValue(subst(*p)));
+                } else if (auto* pv = std::get_if<std::vector<AST*>>(&v)) {
+                    std::vector<AST*> ns;
+                    for (auto* x : *pv) ns.push_back(subst(x));
+                    out->setField(f, FieldValue(ns));
+                } else if (auto* s = std::get_if<std::string>(&v)) {
+                    bool bindingName = f == "name" &&
+                        (dynamic_cast<arg*>(out) || dynamic_cast<FunctionDef*>(out) ||
+                         dynamic_cast<ClassDef*>(out) || dynamic_cast<ExceptHandler*>(out));
+                    if (bindingName) {
+                        auto rit = rename.find(*s);
+                        if (rit != rename.end()) out->setField(f, FieldValue(rit->second));
+                    }
+                }
+            }
+            return out;
+        };
+        std::vector<AST*> out;
+        for (auto* s : mi.body) out.push_back(subst(s));
+        return out;
+    };
+
+    expandStmts = [&](std::vector<AST*>& list, int depth) {
+        if (depth > 16) err("宏展开超过最大深度 16（可能存在循环展开）", 0);
+        std::vector<AST*> out;
+        for (auto* s : list) {
+            if (auto* es = dynamic_cast<ExprStmt*>(s)) {
+                if (auto* c = dynamic_cast<Call*>(es->value)) {
+                    if (auto* nm = dynamic_cast<Name*>(c->func)) {
+                        auto it = macros.find(nm->id);
+                        if (it != macros.end()) {
+                            if (std::find(active.begin(), active.end(), nm->id) != active.end())
+                                err("宏 " + nm->id + " 不能递归调用自身", c->line);
+                            active.push_back(nm->id);
+                            auto body = instantiate(it->second, c, depth);
+                            active.pop_back();
+                            expandStmts(body, depth + 1);
+                            for (auto* bs : body) out.push_back(bs);
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_back(expandNode(s, depth));
+        }
+        list = std::move(out);
+    };
+
+    expandNode = [&](AST* n, int depth) -> AST* {
+        if (!n) return nullptr;
+        if (depth > 16) err("宏展开超过最大深度 16（可能存在循环展开）", n->line);
+        // 表达式位置的宏调用：要求宏体为单条 Return / ExprStmt
+        if (auto* c = dynamic_cast<Call*>(n)) {
+            if (auto* nm = dynamic_cast<Name*>(c->func)) {
+                auto it = macros.find(nm->id);
+                if (it != macros.end()) {
+                    if (std::find(active.begin(), active.end(), nm->id) != active.end())
+                        err("宏 " + nm->id + " 不能递归调用自身", c->line);
+                    active.push_back(nm->id);
+                    auto body = instantiate(it->second, c, depth);
+                    active.pop_back();
+                    AST* ex = nullptr;
+                    if (body.size() == 1) {
+                        if (auto* r = dynamic_cast<Return*>(body[0])) ex = r->value;
+                        else if (auto* es = dynamic_cast<ExprStmt*>(body[0])) ex = es->value;
+                    }
+                    if (!ex)
+                        err("宏 " + nm->id + " 不能用作表达式（宏体不是单表达式）", c->line);
+                    return expandNode(ex, depth + 1);
+                }
+            }
+        }
+        AST* out = cloneAST(n);
+        if (!out) return nullptr;
+        auto fs = out->fields();
+        auto fts = out->fieldTypes();
+        for (size_t i = 0; i < fs.size(); i++) {
+            FieldValue v;
+            if (!out->getField(fs[i], v)) continue;
+            bool stmtField = i < fts.size() && (fts[i] == "stmt" || fts[i] == "stmt*");
+            if (auto* p = std::get_if<AST*>(&v)) {
+                AST* nv = stmtField ? expandNode(*p, depth + 1) : expandNode(*p, depth);
+                out->setField(fs[i], FieldValue(nv));
+            } else if (auto* pv = std::get_if<std::vector<AST*>>(&v)) {
+                if (stmtField) {
+                    expandStmts(*pv, depth + 1);
+                    out->setField(fs[i], FieldValue(*pv));
+                } else {
+                    std::vector<AST*> ns;
+                    for (auto* x : *pv) ns.push_back(expandNode(x, depth));
+                    out->setField(fs[i], FieldValue(ns));
+                }
+            }
+        }
+        return out;
+    };
+
+    // 1) 收集宏定义；2) 从 AST 中移除 MacroDef（宏不生成运行时代码）
+    std::function<void(AST*)> collect = [&](AST* n) {
+        if (!n) return;
+        if (auto* md = dynamic_cast<MacroDef*>(n)) {
+            if (macros.count(md->name))
+                err(strfmt("宏 ", md->name, " 重复定义"), md->line);
+            macros[md->name] = MacroInfo{md->name, paramsOf(md->args), md->body, md->line};
+        }
+        for (auto& f : n->fields()) {
+            FieldValue v;
+            if (!n->getField(f, v)) continue;
+            if (auto* p = std::get_if<AST*>(&v)) collect(*p);
+            else if (auto* pv = std::get_if<std::vector<AST*>>(&v)) {
+                std::vector<AST*> kept;
+                for (auto* c : *pv) {
+                    if (dynamic_cast<MacroDef*>(c)) { collect(c); continue; }
+                    collect(c);
+                    kept.push_back(c);
+                }
+                if (kept.size() != pv->size()) n->setField(f, FieldValue(kept));
+            }
+        }
+    };
+    collect(mod);
+    if (macros.empty()) return;
+
+    // 3) 编译期展开全模块 AST（作用域分析之前，展开结果参与正常作用域解析）
+    expandStmts(mod->body, 0);
+}
+
+// ---------------------------------------------------------------- UFCS 编译期脱糖
+// x.f(a, b) → f(x, a, b)，仅当 f 是当前模块顶层函数（编译期词法判定）。
+// 落成普通函数调用，零运行时反射、零方法名字符串扫描。
+void Compiler::desugarUFCS(Module* mod) {
+    using namespace ast;
+    std::unordered_set<std::string> topFns;
+    for (auto* s : mod->body)
+        if (auto* fd = dynamic_cast<FunctionDef*>(s)) topFns.insert(fd->name);
+    if (topFns.empty()) return;
+
+    // 编译期标记调用点：x.f(...) 且 f 是模块顶层函数时打 ufcs 标记。
+    // 运行期由 OP_LOAD_METHOD_SOFT 做「方法槽优先、全局函数兜底」：
+    // 类方法 / extend 槽 / 内建方法全部按整数 uid 与类型 id 查表，不扫字符串，
+    // 因此 `set.add`、`cordis.Context.plugin` 之类同名方法与顶层函数互不遮蔽。
+    std::function<void(AST*)> visit = [&](AST* n) {
+        if (!n) return;
+        for (auto& f : n->fields()) {
+            FieldValue v;
+            if (!n->getField(f, v)) continue;
+            if (auto* p = std::get_if<AST*>(&v)) {
+                visit(*p);
+            } else if (auto* pv = std::get_if<std::vector<AST*>>(&v)) {
+                for (auto* x : *pv) visit(x);
+            }
+        }
+        if (auto* c = dynamic_cast<Call*>(n)) {
+            if (c->expandLast) return;   // *args 展开路径保持方法派发
+            if (auto* at = dynamic_cast<Attribute*>(c->func))
+                if (topFns.count(at->attr)) c->ufcs = true;
+        }
+    };
+    for (auto* s : mod->body) visit(s);
+}
+
 // ---------------------------------------------------------------- 模块编译
 uint32_t Compiler::compileModuleSource(const std::string& src, const std::string& name) {
     Lexer lx(src, name);
     Parser p(lx.tokenize(), name);
     Module* mod = p.parseModule();
+
+    // 编译期 AST→AST 卫生宏展开 + UFCS 脱糖（先于作用域分析与命名检查）
+    expandMacros(mod);
+    desugarUFCS(mod);
 
     // import 2 命名检查（导出面重名 / from-import 与作用域已有名冲突）
     {

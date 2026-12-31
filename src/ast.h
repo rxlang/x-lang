@@ -68,7 +68,7 @@ public:
     X(TypeAlias) X(TypeAssert) X(TypeNonNull) X(TypeQuery) X(Await) X(Go) \
     X(Defer) X(Select) X(SelectCase) X(ChanType) X(Switch) X(SwitchCase) \
     X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(GenExpr) X(Comprehension) \
-    X(Instanceof) X(ConceptDef) X(ConstexprDecl) X(XenCmdStmt) \
+    X(Instanceof) X(ConceptDef) X(ConstexprDecl) X(XenCmdStmt) X(MacroDef) X(ExtendDef) \
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
     X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
     X(ChanRecv) X(ChanSend) \
@@ -114,7 +114,7 @@ public:
     LAX_VISIT_DEFAULT(Labeled) LAX_VISIT_DEFAULT(ListComp) LAX_VISIT_DEFAULT(DictComp)
     LAX_VISIT_DEFAULT(SetComp) LAX_VISIT_DEFAULT(GenExpr) LAX_VISIT_DEFAULT(Comprehension)
     LAX_VISIT_DEFAULT(Instanceof) LAX_VISIT_DEFAULT(ConceptDef) LAX_VISIT_DEFAULT(ConstexprDecl)
-    LAX_VISIT_DEFAULT(XenCmdStmt)
+    LAX_VISIT_DEFAULT(XenCmdStmt) LAX_VISIT_DEFAULT(MacroDef) LAX_VISIT_DEFAULT(ExtendDef)
     LAX_VISIT_DEFAULT(TypeName) LAX_VISIT_DEFAULT(TypeLiteral) LAX_VISIT_DEFAULT(TypeOptional)
     LAX_VISIT_DEFAULT(TypeUnion) LAX_VISIT_DEFAULT(TypeIntersect)
     LAX_VISIT_DEFAULT(TypeKeyof) LAX_VISIT_DEFAULT(TypeConditional) LAX_VISIT_DEFAULT(TypeMapped)
@@ -210,15 +210,26 @@ class Assign : public AST {
 public:
     std::vector<AST*> targets;
     AST* value = nullptr;
+    std::vector<AST*> decorator_list;    // 字段属性（仅非空时参与 _fields）
     const char* clsName() const override { return "Assign"; }
     LAX_ACCEPT(Assign)
-    std::vector<std::string> fields() const override { return {"targets", "value"}; }
-    std::vector<std::string> fieldTypes() const override { return {"expr*", "expr"}; }
-    std::vector<AST*> children() const override {
-        std::vector<AST*> c = targets; c.push_back(value); return c;
+    std::vector<std::string> fields() const override {
+        if (decorator_list.empty()) return {"targets", "value"};
+        return {"targets", "value", "decorator_list"};
     }
-    LAX_GETFIELD_BEGIN LAX_GETFIELD("targets", targets) LAX_GETFIELD("value", value) LAX_GETFIELD_END
-    LAX_SETFIELD_BEGIN LAX_SETFIELD("targets", targets) LAX_SETFIELD("value", value) LAX_SETFIELD_END
+    std::vector<std::string> fieldTypes() const override {
+        if (decorator_list.empty()) return {"expr*", "expr"};
+        return {"expr*", "expr", "expr*"};
+    }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c = targets; c.push_back(value);
+        c.insert(c.end(), decorator_list.begin(), decorator_list.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("targets", targets) LAX_GETFIELD("value", value)
+    LAX_GETFIELD("decorator_list", decorator_list) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("targets", targets) LAX_SETFIELD("value", value)
+    LAX_SETFIELD("decorator_list", decorator_list) LAX_SETFIELD_END
 };
 
 class AugAssign : public AST {
@@ -242,18 +253,28 @@ public:
     AST* target = nullptr;
     AST* annotation = nullptr;
     AST* value = nullptr;   // 可空
+    std::vector<AST*> decorator_list;    // 字段属性（仅非空时参与 _fields）
     const char* clsName() const override { return "AnnAssign"; }
     LAX_ACCEPT(AnnAssign)
-    std::vector<std::string> fields() const override { return {"target", "annotation", "value"}; }
-    std::vector<std::string> fieldTypes() const override { return {"expr", "expr", "expr?"}; }
+    std::vector<std::string> fields() const override {
+        if (decorator_list.empty()) return {"target", "annotation", "value"};
+        return {"target", "annotation", "value", "decorator_list"};
+    }
+    std::vector<std::string> fieldTypes() const override {
+        if (decorator_list.empty()) return {"expr", "expr", "expr?"};
+        return {"expr", "expr", "expr?", "expr*"};
+    }
     std::vector<AST*> children() const override {
-        if (value) return {target, annotation, value};
-        return {target, annotation};
+        std::vector<AST*> c;
+        if (value) c = {target, annotation, value};
+        else c = {target, annotation};
+        c.insert(c.end(), decorator_list.begin(), decorator_list.end());
+        return c;
     }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("target", target) LAX_GETFIELD("annotation", annotation)
-    LAX_GETFIELD("value", value) LAX_GETFIELD_END
+    LAX_GETFIELD("value", value) LAX_GETFIELD("decorator_list", decorator_list) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("target", target) LAX_SETFIELD("annotation", annotation)
-    LAX_SETFIELD("value", value) LAX_SETFIELD_END
+    LAX_SETFIELD("value", value) LAX_SETFIELD("decorator_list", decorator_list) LAX_SETFIELD_END
 };
 
 class arguments : public AST {
@@ -867,6 +888,7 @@ public:
     std::vector<AST*> kw_values;         // 关键字参数值
     bool expandLast = false;             // 最后一个位置参数是 *展开
     bool optional = false;               // 可选链调用 f?(...)（空值短路）
+    bool ufcs = false;                   // 编译期标记：x.f(...) 且 f 为顶层函数，方法槽优先、全局函数兜底
     const char* clsName() const override { return "Call"; }
     LAX_ACCEPT(Call)
     std::vector<std::string> fields() const override { return {"func", "args", "kw_names", "kw_values"}; }
@@ -1158,7 +1180,7 @@ public:
     bool satisfies = false;
     const char* clsName() const override { return "TypeAssert"; }
     LAX_ACCEPT(TypeAssert)
-    std::vector<std::string> fields() const override { return {"value", "type", "satisfies"}; }
+    std::vector<std::string> fields() const override { return {"value", "type_ref", "satisfies"}; }
     std::vector<std::string> fieldTypes() const override { return {"expr", "type", "bool"}; }
     std::vector<AST*> children() const override {
         std::vector<AST*> c{value};
@@ -1343,15 +1365,17 @@ public:
     std::vector<AST*> stmts;
     const char* clsName() const override { return "Labeled"; }
     LAX_ACCEPT(Labeled)
-    std::vector<std::string> fields() const override { return {"label", "body"}; }
-    std::vector<std::string> fieldTypes() const override { return {"identifier", "stmt"}; }
+    std::vector<std::string> fields() const override { return {"label", "body", "stmts"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "stmt", "stmt*"}; }
     std::vector<AST*> children() const override {
         std::vector<AST*> out = stmts;
         if (body) out.push_back(body);
         return out;
     }
-    LAX_GETFIELD_BEGIN LAX_GETFIELD("label", label) LAX_GETFIELD("body", body) LAX_GETFIELD_END
-    LAX_SETFIELD_BEGIN LAX_SETFIELD("label", label) LAX_SETFIELD("body", body) LAX_SETFIELD_END
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("label", label) LAX_GETFIELD("body", body)
+    LAX_GETFIELD("stmts", stmts) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("label", label) LAX_SETFIELD("body", body)
+    LAX_SETFIELD("stmts", stmts) LAX_SETFIELD_END
 };
 
 // 推导式子句
@@ -1496,6 +1520,49 @@ public:
     LAX_GETFIELD("is_function", isFunction) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("value", value)
     LAX_SETFIELD("is_function", isFunction) LAX_SETFIELD_END
+};
+
+// 卫生宏定义：编译期 AST → AST 模板，不生成运行时代码。
+// 宏体中的形参名在展开时替换为调用点实参 AST；宏体自我绑定的名字由 gensym 重命名。
+class MacroDef : public AST {
+public:
+    std::string name;
+    AST* args = nullptr;                 // arguments*
+    std::vector<AST*> body;              // stmt*
+    const char* clsName() const override { return "MacroDef"; }
+    LAX_ACCEPT(MacroDef)
+    std::vector<std::string> fields() const override { return {"name", "args", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "arguments", "stmt*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (args) c.push_back(args);
+        c.insert(c.end(), body.begin(), body.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("args", args)
+    LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("args", args)
+    LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+// 扩展方法块：extend Type: def m(self, ...): ...
+// 编译期注册到带类型 id 的方法槽，不运行时反射扫字符串。
+class ExtendDef : public AST {
+public:
+    AST* target = nullptr;               // 类型表达式（Name 等）
+    std::vector<AST*> body;              // stmt*（方法定义）
+    const char* clsName() const override { return "ExtendDef"; }
+    LAX_ACCEPT(ExtendDef)
+    std::vector<std::string> fields() const override { return {"target", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "stmt*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (target) c.push_back(target);
+        c.insert(c.end(), body.begin(), body.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("target", target) LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("target", target) LAX_SETFIELD("body", body) LAX_SETFIELD_END
 };
 
 // xen_cmd 语句：把一段脚本注册为全局 xen 指令。
@@ -1745,7 +1812,7 @@ LAX_VISIT_IMPL(ChanType) LAX_VISIT_IMPL(Switch) LAX_VISIT_IMPL(SwitchCase)
 LAX_VISIT_IMPL(Labeled) LAX_VISIT_IMPL(ListComp) LAX_VISIT_IMPL(DictComp)
 LAX_VISIT_IMPL(SetComp) LAX_VISIT_IMPL(GenExpr) LAX_VISIT_IMPL(Comprehension)
 LAX_VISIT_IMPL(Instanceof) LAX_VISIT_IMPL(ConceptDef) LAX_VISIT_IMPL(ConstexprDecl)
-LAX_VISIT_IMPL(XenCmdStmt)
+LAX_VISIT_IMPL(XenCmdStmt) LAX_VISIT_IMPL(MacroDef) LAX_VISIT_IMPL(ExtendDef)
 LAX_VISIT_IMPL(TypeName) LAX_VISIT_IMPL(TypeLiteral) LAX_VISIT_IMPL(TypeOptional)
 LAX_VISIT_IMPL(TypeUnion) LAX_VISIT_IMPL(TypeIntersect)
 LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMapped)
@@ -1755,6 +1822,33 @@ LAX_VISIT_IMPL(Try) LAX_VISIT_IMPL(ExceptHandler) LAX_VISIT_IMPL(Raise)
 LAX_VISIT_IMPL(With) LAX_VISIT_IMPL(WithItem) LAX_VISIT_IMPL(Del)
 inline void Visitor::visitGeneric(GenericNode& n) { visit(n.children()); }
 #undef LAX_VISIT_IMPL
+
+// AST 深拷贝（卫生宏展开用）：复用 _fields / getField / setField 反射。
+inline AST* cloneAST(AST* n) {
+    if (!n) return nullptr;
+    std::string cn = n->clsName();
+    AST* out = nullptr;
+#define LAX_CLONE_ONE(T) if (cn == #T) out = new T();
+    LAX_AST_NODES(LAX_CLONE_ONE)
+#undef LAX_CLONE_ONE
+    if (!out) return nullptr;
+    out->line = n->line; out->col = n->col;
+    out->endLine = n->endLine; out->endCol = n->endCol;
+    for (auto& f : n->fields()) {
+        FieldValue v;
+        if (!n->getField(f, v)) continue;
+        if (auto* p = std::get_if<AST*>(&v)) {
+            out->setField(f, FieldValue(cloneAST(*p)));
+        } else if (auto* pv = std::get_if<std::vector<AST*>>(&v)) {
+            std::vector<AST*> cs;
+            for (auto* x : *pv) cs.push_back(cloneAST(x));
+            out->setField(f, FieldValue(cs));
+        } else {
+            out->setField(f, v);
+        }
+    }
+    return out;
+}
 
 // 所有节点类型名列表（反射用）
 std::vector<std::string> allNodeTypes();

@@ -75,6 +75,8 @@ private:
     ast::AST* parseWhile();
     ast::AST* parseFor();
     ast::AST* parseFunctionDef(std::vector<ast::AST*> decorators);
+    ast::AST* parseMacroDef();
+    ast::AST* parseExtendDef();
     ast::AST* parseClassDef(std::vector<ast::AST*> decorators);
     ast::AST* parseInterfaceDef();
     ast::AST* parseEnumDef();

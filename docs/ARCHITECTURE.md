@@ -63,7 +63,7 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 **统一位置模型**：每条指令在 `IRFunc::lineTable` 里记录 `IRPos{ip, line, col, endLine, endCol}`（1-based 行列按码点），反汇编 `; L行:列-行:列` 注释、运行时错误回溯的 `^~~~` 插入符与 `sourcemap` 模块共享这一份数据。`peg` 产出的 `GenericNode` 复用同一口径（另有 0-based `start/end/span` 与 UTF-8 `byte_start/byte_end`），并可直接被 `ast.dump/walk/NodeVisitor` 消费。
 
-**演进边界（attributes / 宏 / 方法，尚未实现）**：后续扩展须复用现有管线，不另起重机制——属性进轻量元表供反射 / `cordis` / `util.ServiceLoader` / `proxy` 直接查；宏限定为编译期 AST → AST 的卫生宏，复用 `quote` 的 `Fragment` / `Scope` / `gensym` / `rewrite`；UFCS 若引入必须编译期脱糖为普通调用或带类型 id 的方法槽，禁止运行时反射扫字符串。完整口径见 [FEATURES §12](FEATURES.md#12-设计口径attributes--宏定义--方法演进边界)。
+**属性 / 宏 / 方法扩展（已落地）**：扩展仍复用现有管线，不另起重机制——属性进轻量元表（`__attrs__` / `__field_attrs__` / `__method_attrs__`）供反射 / `cordis` / `util.ServiceLoader` / `proxy` 直接查；宏为编译期 AST → AST 的卫生宏（`expandMacros`，gensym 重命名 + 深度上限，先于作用域分析）；`extend` 把扩展方法按类型 id 注册进方法槽，UFCS 在编译期标记调用点并由 `OP_LOAD_METHOD_SOFT` 按「方法槽优先、全局同名函数兜底」以整数 uid / 类型 id 分派，不扫字符串。详见 [FEATURES §12](FEATURES.md#12-属性--卫生宏--方法扩展已落地)。
 
 ## 3. IR 设计
 
