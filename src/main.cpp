@@ -45,6 +45,16 @@ static std::vector<uint8_t> readBinaryFile(const std::string& path) {
     return data;
 }
 
+// 临时目录自动清理：失败、被 Ctrl+C 取消或正常返回都删掉临时目录，不留 /tmp 垃圾
+struct TmpDirCleanup {
+    std::string path;
+    ~TmpDirCleanup() {
+        if (path.empty()) return;
+        std::string c = "rm -rf '" + path + "' 2>/dev/null";
+        if (system(c.c_str()) != 0) {}
+    }
+};
+
 // ---------------------------------------------------------------- CLI 帮助渲染
 // 文案全部来自 clitext（cli_text.h），颜色来自 cli_style.h，这里只负责排版输出。
 namespace {
@@ -1329,6 +1339,7 @@ static int cmdAdd(int argc, char** argv) {
     tplBuf.push_back('\0');
     if (!mkdtemp(tplBuf.data())) { cli_style::err("无法创建临时目录（TMPDIR=%s）\n", tmpDir().c_str()); return 1; }
     std::string tmp = tplBuf.data();
+    TmpDirCleanup tmpCleanup{tmp};
 
     // 未指定版本 → 取 latest
     if (ver.empty()) {
@@ -1432,6 +1443,7 @@ static int cmdAdd(int argc, char** argv) {
         DlConfig dlCfg = dlConfigLoad();
         std::vector<std::string> candidates = dlMirrorUrls(dlCfg, picked);
         if (!dlDownloadCandidates(candidates, xe, sha)) {
+            if (dlWasInterrupted()) return 130;   // 用户 Ctrl+C 取消
             cli_style::err("所有下载源均失败\n"); return 1;
         }
     }
@@ -2169,8 +2181,11 @@ static int cmdUpdate(int argc, char** argv) {
         return 1;
     }
     std::string tmp = tplBuf.data();
+    // 临时目录随函数退出清理（无论成功、失败还是 Ctrl+C 取消都不留垃圾）
+    TmpDirCleanup tmpCleanup{tmp};
     std::string tgz = tmp + "/" + asset;
     if (!dlDownloadCandidates(urls, tgz)) {
+        if (dlWasInterrupted()) return 130;   // 用户 Ctrl+C 取消，不切换镜像
         cli_style::err("所有镜像都下载失败（可修改 .x/d/d.json 或设置 XEN_MIRRORS）\n");
         return 1;
     }
@@ -2182,8 +2197,10 @@ static int cmdUpdate(int argc, char** argv) {
         // 校验文件同样按镜像回退获取（官方不可达时别放弃校验）
         for (auto& u : urls) {
             if (dlHttpGet(u + ".sha256", tmp + "/sum")) break;
+            if (dlWasInterrupted()) return 130;
             unlink((tmp + "/sum").c_str());
         }
+        if (dlWasInterrupted()) return 130;
         std::string expectLine = readSmallFile(tmp + "/sum");
         if (!expectLine.empty()) {
             if (expectLine.find(actual) == std::string::npos) {

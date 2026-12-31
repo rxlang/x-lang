@@ -4,6 +4,12 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-31（下载进度与 Ctrl+C 优雅取消）
+
+- **下载进度**：`dl.cpp` 新增统一进度渲染（stderr，仅 TTY，非 TTY 保持原输出逐字节不变；`XEN_PROGRESS=1/0`、`XEN_NO_PROGRESS=1` 可覆盖）。已知总大小时显示百分比进度条 + `已下载/总大小` + 速度 + 剩余时间；总大小未知时显示转圈 + 已下载字节 + 速度。内置下载器改为流式写文件并从响应头拿 `Content-Length`；`wget`/`curl` 通过轮询输出文件大小刷新进度，下载前做一次轻量 HEAD 探测拿总大小（失败自动退回未知大小模式）；自定义 `d.x` 同样有进度。完成时清掉进度行并打印 `已下载 <文件名>（大小，速度，用时）`。
+- **Ctrl+C 不再「杀不死」**：下载期间安装 SIGINT 处理器（不设 `SA_RESTART`），首次 Ctrl+C 只设置取消标志：内置下载器被 `EINTR` 打断并删除未完成文件；`wget`/`curl`/自定义 `d.x` 子进程放进独立进程组并整组终止（不再像 `system()` 那样父进程忽略 SIGINT、杀掉子进程后继续试下一个镜像/下载器）。取消时清进度行、提示 `下载已取消（Ctrl+C）`，`xen add` / `xen install` / `xen update` 统一返回退出码 `130`；再按一次 Ctrl+C 才强制结束进程。`xen update` / `xen add` 的临时目录改为 RAII 清理，取消或失败不留 `/tmp/xen_*` 垃圾。
+- 文档：`docs/api/CLI.md`（`xen add` / `xen update`、`XEN_PROGRESS` / `XEN_NO_PROGRESS`、退出码 130）、`docs/api/PACKAGES.md` §7.1、`xen help add` / `xen help update` 同步说明。
+
 ### 2026-12-31（文档全面核对与更新）
 
 - **内置模块名口径统一为 45 个**（43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名，含 `system` 与内嵌原生库 `fiso` / `socket` / `openssl`）：更新 `README`、`docs/README.md`、`docs/FEATURES.md`、`docs/ARCHITECTURE.md`、`docs/api/README.md`、`docs/api/LANGUAGE.md`、`docs/api/PACKAGES.md`、`docs/api/STDLIB.md`（补充 `argparse` 章节与 `urllib` 顶层说明）、`docs/Achieve/STDLIB.md`、`docs/Achieve/OBJECTS.md`、`docs/Achieve/COMPILER.md`。

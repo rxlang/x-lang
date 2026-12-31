@@ -41,5 +41,10 @@ bool dlDownloadCandidates(const std::vector<std::string>& candidates,
                           const std::string& out,
                           const std::string& expectedSha = "");
 
+// 下载过程中是否收到过 Ctrl+C（SIGINT）。调用方在 dlDownloadCandidates/dlHttpGet
+// 返回 false 后查询：为 true 表示用户主动取消，应清理现场并以 130 退出，
+// 而不是继续尝试下一镜像/下载器。
+bool dlWasInterrupted();
+
 // 自定义下载逻辑状态（供 xen download --status 与测试）
 DlCustomState dlCustomState();

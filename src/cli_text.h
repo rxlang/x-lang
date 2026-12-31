@@ -235,7 +235,8 @@ registry 段焊入 registrySeed —— 产物在无 ~/.x 的机器上也能独�
 
 行为: 经 registry API 查元信息，从 GitHub / Gitee release 下载 .xe（GitHub 源
 自动走 XEN_MIRRORS 镜像），校验 sha256，记录 .xgit 历史。registry API 地址取
-XEN_REGISTRY_URL（兼容旧变量 XEN_REGISTRY）。
+XEN_REGISTRY_URL（兼容旧变量 XEN_REGISTRY）。下载在 TTY 下显示进度条，Ctrl+C
+取消下载并清理临时文件，退出码 130（再按一次强制结束）；XEN_PROGRESS=0 可关闭。
 
 示例:
   xen add @rxlang/yaml
@@ -370,7 +371,10 @@ XEN_GITEE_TOKEN（发对应平台 release）。CI 环境自动读取 GITHUB_REPO
   xen update
 
 行为: 优先走 Gitee 镜像，其次官方源；XEN_MIRRORS 可指定 GitHub 下载镜像前缀；
-下载后校验 sha256 再替换。相关变量：XEN_GITEE_REPO / XEN_GITEE_BASE / XEN_NO_GITEE。)HELP"
+下载后校验 sha256 再替换。下载在 TTY 下显示进度条（已下载/总大小/百分比/速度/
+剩余时间），可用 XEN_PROGRESS=0 关闭或 XEN_NO_PROGRESS=1 关闭；Ctrl+C 会立即
+取消下载、删除临时文件并以退出码 130 结束（不会继续尝试下一个镜像），再按一次
+Ctrl+C 强制结束进程。相关变量：XEN_GITEE_REPO / XEN_GITEE_BASE / XEN_NO_GITEE。)HELP"
     },
     {
         "cmd",

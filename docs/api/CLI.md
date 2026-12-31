@@ -225,6 +225,8 @@ xen add @scope/name[@ver] [--local]
 
 从 registry 查询包元信息并下载 `.xe`，校验 sha256 后复用 `xen install` 落地（默认全局，`--local` 装项目 `./.x`）。未指定版本时取服务端 `versions` 列表最后一项（latest）。GitHub 下载源自动套 `XEN_MIRRORS` 镜像前缀，镜像全失败再回退原站；`source_hash` 命中本地源缓存且 sha256 相符时跳过下载。成功后写入 `.xgit` 历史。
 
+下载在 TTY 下显示进度（百分比进度条 / 已下载与总大小 / 速度 / 剩余时间，未知总大小时显示转圈 + 已下载字节 + 速度），非 TTY 不输出以免污染日志；`XEN_PROGRESS=0` 或 `XEN_NO_PROGRESS=1` 可关闭。下载途中按 Ctrl+C 立即取消（不继续切镜像/下载器），删除未完成的临时文件并以退出码 130 结束；再按一次 Ctrl+C 才强制杀进程。
+
 ```bash
 xen add @demo/hello
 xen add @demo/hello@1.2.0 --local
@@ -303,6 +305,8 @@ xen update            # 源顺序与 x.install.sh 一致
 `.sha256` 也按同一顺序回退获取（官方不可达时不会放弃校验）；校验不通过视为该源失败、继续下一个。
 Termux / Android 自动选 `*-bionic` 构建（glibc 二进制会被 bionic seccomp 以 SIGSYS 杀掉）。
 
+下载过程在 TTY 下显示进度条（百分比 / 已下载与总大小 / 速度 / 剩余时间，未知大小显示转圈 + 字节数 + 速度）；`XEN_PROGRESS=0` / `XEN_NO_PROGRESS=1` 关闭，非 TTY 自动静默。下载中按 Ctrl+C 会**立即取消当前下载并清理临时目录**（不再尝试后续镜像），退出码 130；再按一次 Ctrl+C 强制结束进程。
+
 ## 13. `xen cmd`（全局指令）
 
 ```bash
@@ -372,6 +376,8 @@ xen help -l [关键词]           # 列出用法表条目（缺省全部）
 |------|------|
 | `X_HOME` | xen 全局安装目录（默认 `~/.x`）：`module/`（包）、`cache/`（registry 源缓存）、`cmds/` 与 `cmds.json`（全局指令） |
 | `XEN_MIRRORS` | GitHub 下载镜像前缀列表（空格分隔），`xen add` 与 `xen update` 共用 |
+| `XEN_PROGRESS` | 下载进度显示开关：`1` 强制显示（非 TTY 也输出 `\r` 进度行，便于测试/重定向观察），`0` 关闭；默认仅 TTY 显示 |
+| `XEN_NO_PROGRESS=1` | 关闭下载进度显示（等价 `XEN_PROGRESS=0`） |
 | `XEN_REGISTRY_URL` | registry API 地址（默认 `https://api.rtcnnavext.de5.net`）；`XEN_REGISTRY` 为兼容旧别名（`xen add` 仍读它） |
 | `XEN_REGISTRY_TOKEN` | `xen publish` / `xen unpublish` 鉴权，绑定 scope |
 | `XEN_GITHUB_TOKEN` | `xen publish --to github` 发 release |
@@ -393,6 +399,7 @@ xen help -l [关键词]           # 列出用法表条目（缺省全部）
 | 0 | 成功 |
 | 1 | 编译错误、运行时错误或扩展加载失败 |
 | 2 | 命令行用法错误（未知命令、目录下找不到 `x.json`/`x.mod.json`、缺少文件参数） |
+| 130 | 下载过程中被 Ctrl+C 取消（`128 + SIGINT`），已清理临时文件 |
 
 ## 实现说明
 

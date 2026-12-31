@@ -290,7 +290,8 @@ $X_HOME/
 
 1. **自定义 `.x/d/d.x`**：默认只有注释，其 sha256 作为「未改动」基线。文件被修改后（哈希变化），下次 `xen add` / `xen update` 会询问 `是否使用自定义下载逻辑？(y/n)`；同意后同哈希不再询问，之后一直使用这份 x-lang 脚本。再改哈希会重新询问；自定义失败时自动回退后续下载器。非交互环境（`XEN_DL_ASSUME_YES=1` 除外）会跳过并提示，不阻塞。
 2. **`.x/d/d.json` 的 `downloaders`**：默认 `["wget", "curl", "builtin"]`，即先试 `wget`，再试 `curl`，最后用内置下载器（POSIX socket + HTTP/1.1，HTTPS 通过 `dlopen` libssl，不依赖外部命令）。
-3. 下载器逐个尝试 URL 候选（镜像 + 原站 + Gitee 兜底），任一成功即止。
+3. 下载器逐个尝试 URL 候选（镜像 + 原站 + Gitee 兜底），任一成功即止；TTY 下显示进度条（百分比、已下载/总大小、速度、剩余时间，未知总大小显示转圈+字节+速度；`wget`/`curl` 的总大小用一次轻量 HEAD 探测，内置下载器直接读响应头 `Content-Length`）。非 TTY 无进度输出；`XEN_PROGRESS=0` / `XEN_NO_PROGRESS=1` 可关闭。
+4. 下载期间按 Ctrl+C 只取消当前下载：删除未完成临时文件、不再尝试后续下载器/镜像、清掉进度行并提示「下载已取消（Ctrl+C）」，调用方（`xen add` / `xen install` / `xen update`）以退出码 `130` 结束；连续按第二次 Ctrl+C 才恢复默认行为强制结束进程。子进程（`wget`/`curl`/自定义 `d.x`）放在独立进程组，取消时整组终止，不会留下孤儿下载进程。
 
 项目级 `.x/d/d.json` / `.x/d/d.x` 优先于全局 `$X_HOME/d/d.json` / `$X_HOME/d/d.x`；首次下载时自动生成默认配置与仅含注释的 `d.x` 模板，审批状态记在同目录 `d.state.json`。所有原先硬编码的镜像、Gitee 源、下载器优先级也已搬入 `d.json`：
 
