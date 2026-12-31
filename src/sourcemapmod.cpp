@@ -56,7 +56,16 @@ struct SMState {
     std::string code;
     int curLine = 1;
     int curCol = 1;
+    int lastLine = 1;   // 最近一次 emit_line / emit_node / mark 发射前的位置
+    int lastCol = 1;
+    bool hasLast = false;
     int nextOrder = 0;
+
+    void rememberBeforeEmit() {
+        lastLine = curLine;
+        lastCol = curCol;
+        hasLast = true;
+    }
 };
 
 static std::string argStr(const Value& v) {
@@ -386,7 +395,12 @@ static Value builderAddNode(VM& vm, const std::shared_ptr<SMState>& st, CallArgs
         } else if (a.pos.size() > 5 && !a.pos[5].isNone()) {
             name = argStr(a.pos[5]);
         }
-        addMappingRaw(*st, (int)glv.u.i, (int)gcv.u.i, line, col, source, name);
+        int genLine = (int)glv.u.i;
+        int genCol = (int)gcv.u.i;
+        // -1 = 最近一次发射前的行/列，避免 emit_line 之后误用已前进的 line()
+        if (genLine == -1) genLine = st->hasLast ? st->lastLine : st->curLine;
+        if (genCol == -1) genCol = st->hasLast ? st->lastCol : st->curCol;
+        addMappingRaw(*st, genLine, genCol, line, col, source, name);
         return Value();
 }
 
@@ -420,7 +434,10 @@ static ClassObj* builderClass() {
             std::string name;
             if (a.has("name")) name = argStr(a.get("name", -1, Value()));
             else if (a.pos.size() > 6) name = argStr(a.pos[6]);
-            addMappingRaw(*st, (int)glv.u.i, (int)gcv.u.i, (int)slv.u.i, (int)scv.u.i,
+            int genLine = (int)glv.u.i, genCol = (int)gcv.u.i;
+            if (genLine == -1) genLine = st->hasLast ? st->lastLine : st->curLine;
+            if (genCol == -1) genCol = st->hasLast ? st->lastCol : st->curCol;
+            addMappingRaw(*st, genLine, genCol, (int)slv.u.i, (int)scv.u.i,
                           source, name);
             return Value();
         });
@@ -478,7 +495,8 @@ static ClassObj* builderClass() {
             } else if (a.pos.size() > 3 && !a.pos[3].isNone()) {
                 name = argStr(a.pos[3]);
             }
-            addMappingRaw(*st, st->curLine, st->curCol, line, col, source, name);
+            st->rememberBeforeEmit();
+            addMappingRaw(*st, st->lastLine, st->lastCol, line, col, source, name);
             return Value();
         });
         add("emit", [stateOf](VM&, CallArgs& a) -> Value {
@@ -525,7 +543,8 @@ static ClassObj* builderClass() {
             } else if (a.pos.size() > 4 && !a.pos[4].isNone()) {
                 name = argStr(a.pos[4]);
             }
-            addMappingRaw(*st, st->curLine, st->curCol, line, col, source, name);
+            st->rememberBeforeEmit();
+            addMappingRaw(*st, st->lastLine, st->lastCol, line, col, source, name);
             // 追加代码（与 emit 相同的行列推进）
             st->code += text;
             for (size_t i = 0; i < text.size();) {
@@ -563,7 +582,8 @@ static ClassObj* builderClass() {
                     Value nv = a.get("name", -1, Value());
                     if (!nv.isNone()) name = argStr(nv);
                 }
-                addMappingRaw(*st, st->curLine, st->curCol, line, col, source, name);
+                st->rememberBeforeEmit();
+                addMappingRaw(*st, st->lastLine, st->lastCol, line, col, source, name);
             }
             std::string full = text + "\n";
             st->code += full;
@@ -602,6 +622,15 @@ static ClassObj* builderClass() {
         add("col", [stateOf](VM&, CallArgs& a) -> Value {
             auto st = stateOf(a);
             return Value((int64_t)(st ? st->curCol : 1));
+        });
+        // 发射前位置：emit_line 之后 line() 指向下一行，last_line() 仍指向刚发射的那一行
+        add("last_line", [stateOf](VM&, CallArgs& a) -> Value {
+            auto st = stateOf(a);
+            return Value((int64_t)(st ? (st->hasLast ? st->lastLine : st->curLine) : 1));
+        });
+        add("last_col", [stateOf](VM&, CallArgs& a) -> Value {
+            auto st = stateOf(a);
+            return Value((int64_t)(st ? (st->hasLast ? st->lastCol : st->curCol) : 1));
         });
         add("set_source_content", [stateOf](VM&, CallArgs& a) -> Value {
             auto st = stateOf(a);

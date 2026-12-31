@@ -6,7 +6,7 @@
 xen <command> [options] [arguments]
 ```
 
-不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页，`xen help <命令>` 查看某个命令的完整用法（如 `xen help run`）。帮助文案内置于 `src/cli_text.h`，颜色规则见 `src/cli_style.h`：错误/编译错误为红色、警告黄色、提示青色、进度暗色、成功绿勾，运行时错误的异常名/行号/插入符也着色；非 TTY 或设置 `NO_COLOR` / `TERM=dumb` 时自动关闭颜色（无颜色下输出与旧版逐字节一致，不影响脚本解析）。错误提示的用法串同样来自数据表，不硬编码。
+不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页；`xen help <命令|语法|模块.函数>` 查看详细用法（如 `xen help run`、`xen help match`、`xen help system.popen`、`xen help openssl.hash`、`xen help native`）；`xen help -l [关键词]` 列出用法表全部条目（如 `xen help -l fiso`）。全部 CLI 命令、语言语法、标准库符号与 286 个原生函数签名集中在 `src/cli_text.h` + `src/native_usage_table.h` 的同一张表里，运行时参数错误的用法串也来自该表，逻辑代码不硬编码。颜色规则见 `src/cli_style.h`：错误/编译错误为红色、警告黄色、提示青色、进度暗色、成功绿勾，运行时错误的异常名/行号/插入符也着色；非 TTY 或设置 `NO_COLOR` / `TERM=dumb` 时自动关闭颜色（无颜色下输出与旧版逐字节一致，不影响脚本解析）。
 
 ## 命令总览
 
@@ -119,7 +119,7 @@ xen build . [-o <out>]          # 项目模式：x.json 入口 + 依赖内嵌
 |------|------|
 | `<file.x>` 或 `.` | 入口脚本，或项目目录（读 `x.json`） |
 | `-o <out>` | 输出路径；默认去掉 `.x` 后缀 |
-| `--ext <e.cpp>` | 把 C/C++ 扩展源码编译为 `.so` 并内嵌进产物，可多次指定 |
+| `--ext <e.cpp\|prebuilt.so>` | 把 C/C++ 扩展源码按当前目标平台编译为 `.so` 并内嵌，或直接内嵌已编译的 `.so`；单文件模式与项目模式均可多次指定 |
 | `--no-opt` | 关闭编译优化 |
 
 **行为**
@@ -137,7 +137,8 @@ xen build . [-o <out>]          # 项目模式：x.json 入口 + 依赖内嵌
 xen build hello.x -o hello
 ./hello
 
-xen build app.x --ext extensions/demo.cpp -o app   # 内嵌 mathx 模块
+xen build app.x --ext extensions/demo.cpp -o app   # 单文件模式内嵌 mathx 模块（.cpp 源码）
+xen build app.x --ext mathx.so -o app              # 内嵌预编译扩展 .so
 xen build . -o myapp                               # 项目整包（依赖内嵌）
 ```
 

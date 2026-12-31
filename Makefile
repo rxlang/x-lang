@@ -214,7 +214,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/incdec_and_friends.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -224,6 +224,29 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	@out=$$(X_HOME=$(BUILD)/native_home $(BUILD)/xen run tests/native_builtins.x 2>&1); \
 	if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] tests/native_builtins.x"; \
 	else echo "  [FAIL] tests/native_builtins.x: $$out"; exit 1; fi
+	@echo "== xen help 统一用法表与单文件扩展内嵌 =="
+	@$(BUILD)/xen help openssl.hash | grep -q "openssl.hash(data" || \
+	 { echo "  [FAIL] xen help openssl.hash"; exit 1; }
+	@$(BUILD)/xen help system.popen | grep -q "system.popen(cmd" || \
+	 { echo "  [FAIL] xen help system.popen"; exit 1; }
+	@$(BUILD)/xen help fiso.read | grep -q "fiso.read(fd, n" || \
+	 { echo "  [FAIL] xen help fiso.read"; exit 1; }
+	@$(BUILD)/xen help sourcemap.emit_line | grep -q "last_line" || \
+	 { echo "  [FAIL] xen help sourcemap.emit_line"; exit 1; }
+	@$(BUILD)/xen help -l native | grep -q "仅位置参数" || \
+	 { echo "  [FAIL] xen help native"; exit 1; }
+	@echo "  [PASS] xen help 用法表查询"
+	@mkdir -p $(BUILD)/ext_smoke
+	@cp extensions/demo.cpp $(BUILD)/ext_smoke/demo.cpp
+	@printf 'import mathx\nprint(mathx.sqr(7), mathx.greet("x"))\n' > $(BUILD)/ext_smoke/app.x
+	@$(BUILD)/xen build $(BUILD)/ext_smoke/app.x --ext $(BUILD)/ext_smoke/demo.cpp -o $(BUILD)/ext_smoke/app_cpp >/dev/null && \
+	 $(BUILD)/ext_smoke/app_cpp | grep -q "49 Hello, x!" || \
+	 { echo "  [FAIL] xen build 单文件焊入 .cpp 扩展"; exit 1; }
+	@g++ -std=c++17 -shared -fPIC -Isrc -o $(BUILD)/ext_smoke/demo.so $(BUILD)/ext_smoke/demo.cpp
+	@$(BUILD)/xen build $(BUILD)/ext_smoke/app.x --ext $(BUILD)/ext_smoke/demo.so -o $(BUILD)/ext_smoke/app_so >/dev/null && \
+	 $(BUILD)/ext_smoke/app_so | grep -q "49 Hello, x!" || \
+	 { echo "  [FAIL] xen build 单文件焊入 .so 扩展"; exit 1; }
+	@echo "  [PASS] xen build 单文件焊入扩展（.cpp / .so）"
 	@echo "== xen_cmd 全局指令 =="
 	@# xen_cmd 语句把脚本注册成全局 xen 指令。注册写的是 $X_HOME/cmds.json，
 	@# 属于全局副作用 —— 用独立的 X_HOME 隔离，绝不碰开发者自己的 ~/.x。
@@ -325,7 +348,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/incdec_and_friends.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x; do \
 		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
 		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
 		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \

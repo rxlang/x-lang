@@ -7,6 +7,7 @@
 
 #include "vm.h"
 #include "obj.h"
+#include "usage.h"
 
 #include <string>
 #include <utility>
@@ -30,13 +31,30 @@ namespace lax {
 #ifndef XEN_NO_BUILTIN_NATIVE
 // 把 ABI 风格的原生函数包成宿主 NativeFunction：直接转发 Value <-> XwVal*，
 // 零函数指针表、零 dlopen、零外部动态符号。
-static NativeFunction wrapNative(XwNativeFn fn) {
-    return [fn](VM& vm, CallArgs& a) -> Value {
+// 三个内置原生库统一仅位置参数；关键字参数与参数不足时从统一用法表取准确签名。
+static NativeFunction wrapNative(XwNativeFn fn, const std::string& key) {
+    return [fn, key](VM& vm, CallArgs& a) -> Value {
+        const std::string usage = usagetbl::usageOf(key);
+        if (!a.kw.empty()) {
+            throw RuntimeError("TypeError: " + key + " 仅接受位置参数（可选参数须从前往后连续传）；"
+                               "用法: " + (usage.empty() ? key + "(...)" : usage));
+        }
         std::vector<Value*> tmp;
-        tmp.reserve(a.pos.size() + a.kw.size());
+        tmp.reserve(a.pos.size());
         for (auto& x : a.pos) tmp.push_back(new Value(x));
-        for (auto& [k, x] : a.kw) tmp.push_back(new Value(x));
-        XwVal* ret = fn((XwVM*)&vm, (XwVal**)tmp.data(), (int)tmp.size(), nullptr);
+        XwVal* ret = nullptr;
+        try {
+            ret = fn((XwVM*)&vm, (XwVal**)tmp.data(), (int)tmp.size(), nullptr);
+        } catch (RuntimeError& e) {
+            for (auto* p : tmp) delete p;
+            std::string msg = e.what();
+            if (msg.find("参数不足") != std::string::npos && !usage.empty())
+                msg += "；用法: " + usage;
+            throw RuntimeError(msg);
+        } catch (...) {
+            for (auto* p : tmp) delete p;
+            throw;
+        }
         for (auto* p : tmp) delete p;
         if (!ret) return Value();
         Value out = std::move(*ret);
@@ -52,7 +70,7 @@ static void registerNativeModule(VM& vm, const std::string& name,
     vm.builtinModules[name] = Value(mod);   // 缓存持有 refcount=1
     XwNativeFn getConst = nullptr;
     for (const auto& [fnName, fn] : entries) {
-        mod->setGlobal(fnName, vm.makeNative(fnName, wrapNative(fn)));
+        mod->setGlobal(fnName, vm.makeNative(fnName, wrapNative(fn, name + "." + fnName)));
         if (fnName && std::string(fnName) == "get_const") getConst = fn;
     }
     mod->setGlobal("VERSION", Value(makeStr("0.1.0")));

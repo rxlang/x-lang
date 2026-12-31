@@ -32,6 +32,38 @@ finally:
 # openssl：随机数 + 摘要
 rb = openssl.rand_bytes(24)
 assert len(rb) == 24
-assert len(openssl.hash("hello", alg="sha256")) == 64
+assert len(openssl.hash("hello", "sha256")) == 64
+
+# 仅位置参数：关键字参数报错并给出统一用法表中的参数说明
+err = ""
+try:
+    openssl.hash("hello", alg="sha256")
+except TypeError as e:
+    err = str(e)
+assert "仅接受位置参数" in err and "openssl.hash(data" in err, err
+
+# 参数不足：同样给出准确签名
+err = ""
+try:
+    fiso.read(1)
+except TypeError as e:
+    err = str(e)
+assert "fiso.read(fd, n, timeout_ms=-1)" in err, err
+
+# openssl.hash 参数误写成 (alg, data) 时给出顺序提示
+err = ""
+try:
+    openssl.hash("sha256", "hello")
+except ValueError as e:
+    err = str(e)
+assert "(data, alg=" in err and "不是 (alg, data)" in err, err
+
+# 非法摘要算法给出支持列表与签名提示
+err = ""
+try:
+    openssl.hash("hello", "no-such-digest")
+except ValueError as e:
+    err = str(e)
+assert "未知摘要算法" in err and "openssl.hash" in err, err
 
 print("PASSED")

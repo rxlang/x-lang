@@ -114,15 +114,33 @@ UniquePkey loadPkey(const std::string& src, bool isPriv, const std::string& pass
     return UniquePkey(pk);
 }
 
-const EVP_MD* findMd(const std::string& alg) {
+static const EVP_MD* lookupMd(const std::string& alg) {
     std::string a = alg;
     if (a == "sha-256") a = "sha256";
     if (a == "sha-1") a = "sha1";
     if (a == "sha-512") a = "sha512";
     const EVP_MD* md = EVP_get_digestbyname(a.c_str());
     if (!md) md = EVP_get_digestbyname(alg.c_str());
-    if (!md) fail("ValueError", "未知摘要算法: " + alg);
     return md;
+}
+
+const EVP_MD* findMd(const std::string& alg) {
+    const EVP_MD* md = lookupMd(alg);
+    if (!md) fail("ValueError", "未知摘要算法: " + alg +
+                  "（支持 md5 / sha1 / sha256 / sha512；注意 openssl.hash 签名为 (data, alg=\"sha256\")）");
+    return md;
+}
+
+// 检测 openssl.hash("sha256", data) 这类把算法名误当第一参的调用
+static void checkHashArgOrder(XwVal** args, int argc, const char* fn) {
+    if (argc < 2) return;
+    std::string first = toStr(args[0]);
+    std::string second = toStr(args[1]);
+    if (lookupMd(first) && !lookupMd(second)) {
+        fail("ValueError", std::string(fn) +
+             " 的参数顺序是 (data, alg=\"sha256\")，不是 (alg, data)；"
+             "正确写法: " + fn + "(" + second + ", \"" + first + "\")");
+    }
 }
 
 std::string hexOf(const unsigned char* p, size_t n) {
@@ -244,6 +262,7 @@ XW_END
 // ---------------- 哈希 / HMAC / KDF ----------------
 XW_FN(fn_hash_bytes)
     need(argc, 1, "hash_bytes");
+    checkHashArgOrder(args, argc, "openssl.hash_bytes");
     std::string data = toBytes(args[0]);
     std::string alg = optStr(args, argc, 1, "sha256");
     const EVP_MD* md = findMd(alg);
@@ -255,6 +274,7 @@ XW_END
 
 XW_FN(fn_hash)
     need(argc, 1, "hash");
+    checkHashArgOrder(args, argc, "openssl.hash");
     std::string data = toBytes(args[0]);
     std::string alg = optStr(args, argc, 1, "sha256");
     const EVP_MD* md = findMd(alg);

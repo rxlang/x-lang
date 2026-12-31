@@ -1,11 +1,15 @@
-// cli_text.h - xen CLI 帮助文本数据表
+// cli_text.h - xen 统一用法数据表
 //
-// 全部 CLI 文案集中在此，逻辑代码（main.cpp）只负责渲染，不再硬编码 help / usage 字符串。
-// 每个命令含：命令名、单行用法、一句话简介、所属页、详细说明。
-// 页面按主题组织：help 默认显示第 1 页（简要），help -p <n> 翻页，help <命令> 看详情。
+// CLI 命令、语言语法、内置模块符号与原生函数参数签名全部集中在这一张表里；
+// 逻辑代码（main.cpp / 运行时错误提示）只负责按 key 查表渲染，不硬编码用法字符串。
+// 每个条目含：key、单行用法、一句话简介、所属页、详细说明。
+//   · page >= 1：CLI 分页帮助（help 默认第 1 页，help -p <n> 翻页）；
+//   · page == 0：语言语法 / 模块符号 / 原生函数，`xen help <key>` 可查详细用法，
+//     同时在参数错误时由 usageOf(key) 返回准确的参数说明。
 #pragma once
 #include <cstddef>
 #include <string>
+#include "native_usage_table.h"
 
 namespace clitext {
 
@@ -103,7 +107,7 @@ inline const Item ITEMS[] = {
 参数:
   <file.x> 或 .   入口脚本，或项目目录（读 x.json）
   -o <out>        输出路径；默认去掉 .x 后缀
-  --ext <e.cpp>   把 C/C++ 扩展源码编译为 .so 并内嵌进产物，可多次指定
+  --ext <e.cpp|e.so>  把 C/C++ 扩展源码编译为 .so 并内嵌，或直接内嵌预编译 .so；可多次指定
   --no-opt        关闭编译优化
 
 行为: 编译为 IR 后读取 xen 自身二进制，写入「自身 + IR + LAXTRAIL 魔数 + IR 长度」，
@@ -382,6 +386,372 @@ XEN_GITEE_TOKEN（发对应平台 release）。CI 环境自动读取 GITHUB_REPO
 输出: xen 版本号、x 语言标识、构建 commit / 日期（若构建时注入）、
 以及支持的 JIT 平台（x86-64 / x86-32 / arm64 / arm32）。)HELP"
     },
+
+    // ---- page 0：语言语法 / 内置模块符号（xen help <key> 查询，运行时参数错误同源复用） ----
+    {
+        "native",
+        "fiso / socket / openssl：仅位置参数；可选参数从前往后连续传；超时返回 None",
+        "三个内置原生库的统一调用约定",
+        0,
+        R"HELP(内置原生库统一约定：fiso / socket / openssl
+
+1. 仅位置参数：不支持关键字参数；要传第 N 个可选参数，必须把它前面的可选参数按位置传齐。
+   例：socket.http_request("GET", url, {}, "", 30000) —— 不能写成 timeout_ms=30000。
+2. 超时语义：timeout_ms 默认 -1 表示无限等待；非负超时到期时，读取/接收/等待类接口统一返回 None。
+   例外：fiso.read 的 EOF 返回空 bytes（bytearray 长度为 0），以此区分超时与 EOF。
+3. 二进制数据：返回值为 bytes（运行时类型 bytearray），可用 .decode() 转 str；
+   decode / encode 均幂等，hashlib 与 openssl.hash 对 bytearray 取原始字节。
+4. 句柄：所有 fd / mqd / shm / sem / stream / ssl 句柄都是 int，用完须显式 close。
+5. 异常：系统调用失败抛 OSError（含 errno）；参数错误抛 TypeError / ValueError。
+
+查询单个函数签名：xen help <模块.函数>，例如 xen help openssl.hash、xen help fiso.read。
+完整签名表见 skills/10-native-libs/SKILL.md 与 docs/api/STDLIB.md。)HELP"
+    },
+    {
+        "system.popen",
+        "system.popen(cmd[, mode=\"r\"[, data=None]]) -> str | int",
+        "执行 shell 命令并读取 stdout（mode=\"w\" 时写入 stdin 并返回退出码）",
+        0,
+        R"HELP(system.popen — 执行 shell 命令
+
+用法:
+  system.popen(cmd[, mode="r"[, data=None]])
+
+参数（仅位置参数）:
+  cmd    要交给 /bin/sh -c 执行的命令字符串（必填）
+  mode   "r"（默认）：读取命令 stdout，返回 str；"w"：把 data 写入命令 stdin，关闭后返回退出码 int
+  data   mode="w" 时写入 stdin 的字符串或字节数据；mode="r" 时忽略
+
+错误用法:
+  system.popen()                       → TypeError: 用法 system.popen(cmd[, mode="r"[, data=None]])
+  system.popen(cmd="echo hi")          → TypeError: system.popen 仅接受位置参数
+  system.popen("echo hi", "x")         → ValueError: mode 仅支持 "r" / "w"
+
+示例:
+  out = system.popen("uname -s")       # "Linux"
+  code = system.popen("cat > /tmp/a.txt", "w", "hello\n")
+
+别名: os.popen 与 system.popen 等价。
+注意: 命令经 shell 解释，勿直接拼接不受信任的输入。)HELP"
+    },
+    {
+        "openssl.hash",
+        "openssl.hash(data, alg=\"sha256\") -> str",
+        "计算十六进制摘要；第一参是数据，第二参才是算法名",
+        0,
+        R"HELP(openssl.hash — 计算摘要
+
+用法:
+  openssl.hash(data, alg="sha256") -> str      小写十六进制摘要
+  openssl.hash_bytes(data, alg="sha256") -> bytes  原始摘要字节
+
+参数（仅位置参数）:
+  data  输入数据（str / bytearray / bytes，按原始字节处理）
+  alg   摘要算法名，默认 "sha256"；支持 md5 / sha1 / sha256 / sha512 及 OpenSSL 名称
+
+常见错误:
+  写成 openssl.hash("sha256", data) 会把算法名当成待摘要数据、把数据当成算法名，
+  触发「未知摘要算法: ...」。正确顺序是 (data, algo)：openssl.hash(data, "sha256")。
+
+示例:
+  openssl.hash("hello")                 # 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+  openssl.hash("hello", "sha512"))HELP"
+    },
+    {
+        "sourcemap",
+        "SourceMap / Builder：行列 1-based；emit_line 之后 line() 指向下一行",
+        "Source Map v3 生成器的行列口径与常见偏差",
+        0,
+        R"HELP(sourcemap — 行列口径与 emit_line 注意事项
+
+1. 行列 API 均为 1-based（与 AST 节点、运行时错误同口径）；add_mapping0 使用 0-based。
+2. emit_line / emit_node / mark 在「发射前」的当前位置打映射；emit_line 追加 '\n' 后，
+   line() / col() 立即推进到下一行行首。因此：
+     line = b.line()          # 先取发射前的行号
+     b.emit_line("const x=1;", node)
+     b.add_node(line, 1, node)  # 用发射前保存的行号，不要再用 b.line()
+   也可使用 b.last_line() / b.last_col() 读取最近一次 emit_line 的发射前位置，
+   或直接向 add_node / add_mapping 传 gen_line=-1（gen_col=-1 同理）代表发射前位置。
+3. decode_mappings 解回的段里，无名字段的 name 是 None（不是 ""）；
+   src_line / src_col 为 -1 表示该段无源码位置。
+
+示例:
+  import sourcemap
+  b = sourcemap.Builder(source="app.x")
+  ln = b.line()
+  b.emit_line("let x = 1", {"line": 2, "col": 1})
+  b.add_node(ln, 1, {"line": 2, "col": 1})
+  segs = sourcemap.decode_mappings(b.encode(), b.sources(), b.names()))HELP"
+    },
+    {
+        "sourcemap.emit_line",
+        "emit_line(text=\"\", node=None, source=None, name=None) -> int",
+        "输出一行并自动换行；映射打在发射前位置，之后 line() 指向下一行",
+        0,
+        R"HELP(sourcemap.Builder.emit_line — 输出一行并打映射
+
+用法:
+  b.emit_line(text="", node=None, source=None, name=None)
+
+行为:
+  · 若给出 node，先在发射前位置 (b.line(), b.col()) 记一条映射，再追加 text + "\n"；
+  · 发射后 b.line() 增 1、b.col() 回到 1；
+  · 要在这行上补 add_node，请取发射前的行号：先存 ln = b.line()，或用 b.last_line()。
+
+示例:
+  ln = b.line()
+  b.emit_line("var a = 1;", node)
+  b.add_node(ln, 1, node))HELP"
+    },
+    {
+        "sourcemap.add_node",
+        "add_node(gen_line, gen_col, node, source=None, name=None)",
+        "在指定生成行列处消费 AST / GenericNode / 位置字典打映射",
+        0,
+        R"HELP(sourcemap.Builder.add_node — 按节点打映射
+
+用法:
+  b.add_node(gen_line, gen_col, node, source=None, name=None)
+  b.map_node(...)   # 同义
+
+注意:
+  gen_line 通常是「发射该行之前」的 b.line()；emit_line 之后 b.line() 已指向下一行，
+  直接传 b.line() 会让映射整体偏一行。使用 b.last_line() 或在 emit_line 前保存行号。
+  node 须含 line / col（1-based），可选 source / filename / name。map_node 为同义方法。)HELP"
+    },
+    {
+        "sourcemap.decode_mappings",
+        "decode_mappings(mappings, sources=[], names=[]) -> list[dict]",
+        "把 VLQ mappings 解回 1-based 段列表；无名字段的 name 为 None",
+        0,
+        R"HELP(sourcemap.decode_mappings — 解码 VLQ mappings
+
+用法:
+  sourcemap.decode_mappings(mappings, sources=[], names=[])
+
+返回段字典字段:
+  gen_line / gen_col（1-based）、src_line / src_col（1-based，无源位置为 -1）、
+  source（无对应源为 None）、name（无名字段为 None，不是 ""）。
+
+示例:
+  segs = sourcemap.decode_mappings(b.encode(), b.sources(), b.names())
+  assert segs[0]["name"] is None)HELP"
+    },
+    {
+        "if",
+        "if cond: ... [elif cond: ...] [else: ...]",
+        "条件分支（缩进块）",
+        0,
+        R"HELP(if / elif / else — 条件分支
+
+用法:
+  if cond:
+      ...
+  elif cond2:
+      ...
+  else:
+      ...
+
+说明: 以冒号开头、缩进确定块；条件按真值规则求值。支持三元表达式 a if cond else b。)HELP"
+    },
+    {
+        "for",
+        "for target in iterable: ... [else: ...]",
+        "遍历可迭代对象；支持解包、推导式与 else 子句",
+        0,
+        R"HELP(for — 迭代
+
+用法:
+  for x in items:
+      ...
+  for k, v in pairs:
+      ...
+  for x in items:
+      ...
+  else:
+      ...          # 循环未被 break 中断时执行
+
+推导式: [expr for x in items if cond]、{k: v for ...}、(expr for ...)。
+itertools 的函数返回列表而非惰性迭代器。)HELP"
+    },
+    {
+        "match",
+        "match value:\\n    case pattern [if guard]: ...",
+        "结构化模式匹配（字面量 / 序列 / 映射 / 类 / 或模式 / 捕获）",
+        0,
+        R"HELP(match / case — 模式匹配
+
+用法:
+  match value:
+      case 0:
+          ...
+      case [a, b]:
+          ...
+      case {"kind": "add", "left": x, **rest}:
+          ...
+      case Point(x=0, y=y) if y > 0:
+          ...
+      case _:
+          ...
+
+说明: 支持字面量、变量捕获、通配符 _、序列/映射模式、**rest、类模式与 if 守卫。
+switch / case 为历史形态（值相等分派）。)HELP"
+    },
+    {
+        "def",
+        "def name(pos[, /][, *args][, kwonly], *args, **kwargs) [-> Type]: ...",
+        "函数定义（支持默认值、仅位置 / 仅关键字、注解、装饰器）",
+        0,
+        R"HELP(def — 函数定义
+
+用法:
+  def f(a, b=1, *args, c, d=2, **kwargs):
+      return a + b
+  def f(a, b, /, c, *, d=1): ...
+
+说明: 仅位置参数用 / 分隔，仅关键字参数用 * 或 *, 分隔；支持闭包、nonlocal、
+生成器（yield）、类型注解、装饰器与 defer。内置原生库函数（fiso/socket/openssl）
+一律仅位置参数，且可选参数必须从前往后连续传。)HELP"
+    },
+    {
+        "class",
+        "class Name(Base[, ...]): ...",
+        "类与继承（含接口、concept、运算符重载、参数属性）",
+        0,
+        R"HELP(class — 类定义
+
+用法:
+  class Point:
+      def __init__(self, x, y):
+          self.x, self.y = x, y
+  class Child(Base):
+      def method(self):
+          super().method()
+
+相关: interface / implements（结构化检查）、concept（运行时结构化约束）、
+运算符重载（__add__ 等）、参数属性 private/readonly、动态建类 type(name, bases, dict)。)HELP"
+    },
+    {
+        "concept",
+        "concept Name:\\n    def method(self, ...): ...",
+        "运行时结构化约束；instanceof / __methods__ 自描述",
+        0,
+        R"HELP(concept — 结构化约束
+
+用法:
+  concept Service:
+      def handle(self, req): ...
+
+  isinstance(obj, Service)   # 或 obj instanceof Service
+  Service.__methods__        # 约束要求的方法名列表
+
+说明: concept 名会注册进所在模块命名空间，可由 dir(mod) / getattr(mod, "Name") 取用。)HELP"
+    },
+    {
+        "try",
+        "try: ... except [Type [as e]]: ... [else: ...] [finally: ...]",
+        "异常捕获与清理",
+        0,
+        R"HELP(try / except / else / finally — 异常处理
+
+用法:
+  try:
+      ...
+  except OSError as e:
+      ...
+  except (TypeError, ValueError):
+      ...
+  else:
+      ...            # 无异常时执行
+  finally:
+      ...            # 总是执行
+
+raise 可抛内置异常类型或自定义异常；未捕获异常打印源码行与回溯。)HELP"
+    },
+    {
+        "with",
+        "with expr [as name]: ...",
+        "上下文管理器（进入/退出协议）",
+        0,
+        R"HELP(with — 上下文管理器
+
+用法:
+  with open("a.txt") as f:
+      data = f.read()
+  with lock:
+      ...
+
+对象实现 __enter__ / __exit__ 即可；文件对象支持 with，退出时自动关闭。)HELP"
+    },
+    {
+        "defer",
+        "defer expr",
+        "在当前作用域退出时执行清理（LIFO 顺序）",
+        0,
+        R"HELP(defer — 作用域退出清理
+
+用法:
+  defer close(fd)
+  defer (lambda: cleanup())()
+
+说明: 同一作用域内按 LIFO（后注册先执行）触发，即使由异常或 return 退出也会执行。
+常用于成对释放 fd、局部变量作用域清理。与 with 的 __exit__ 互补。)HELP"
+    },
+    {
+        "import",
+        "import mod[.sub [as alias]] | from mod import name [as alias]",
+        "模块与包导入（内置 → 内嵌包 → 项目源码 → 本地/全局模块）",
+        0,
+        R"HELP(import — 模块导入
+
+用法:
+  import os
+  import os.path as osp
+  from sys import argv
+  from . import sibling        # 相对导入
+
+解析顺序: 内置模块 → 内嵌包 → 项目源码 → 项目 .x/module/ → 全局 $X_HOME/module/。
+内置模块含 41 个标准库名与三个内嵌原生库 fiso / socket / openssl（无需 xen add）。
+os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join）。)HELP"
+    },
+    {
+        "xen_cmd",
+        "xen_cmd \"name\" \"help text\": ...",
+        "在脚本中把语句体注册为全局 xen 指令",
+        0,
+        R"HELP(xen_cmd — 注册全局指令（语言级）
+
+用法:
+  xen_cmd "hello" "打印问候":
+      print("hello")
+
+行为: xen run 该脚本后写入 $X_HOME/cmds.json，之后可直接 xen hello 调用；
+派发时模块的 __name__ 为指令名（不是 "__main__"），不会重复执行 __main__ 保护块。
+管理: xen cmd list / info / remove；脚本侧 cmd 模块提供同名查询接口。)HELP"
+    },
+    {
+        "bytes",
+        "bytes / bytearray：二进制读写返回 bytearray，str.decode() / .encode() 幂等",
+        "字符串与二进制数据的区分",
+        0,
+        R"HELP(bytes / bytearray — 二进制数据
+
+要点:
+  · open(path, "rb").read() 返回 bytearray；open(path, "wb").write() 接受原始字节；
+  · socket.http_request 的 body、fiso.read、openssl.hash_bytes 等返回 bytearray；
+  · str / bytearray 上 .decode() / .encode() 均为幂等：已是目标类型则原样返回；
+  · hashlib / openssl.hash 对 bytearray 取原始字节，不做 repr 化。
+
+示例:
+  with open("a.bin", "rb") as f: raw = f.read()
+  text = raw.decode()
+  with open("b.bin", "wb") as f: f.write(raw))HELP"
+    },
+
+// 三内置原生库的全部函数签名：展开进同一张表，供 xen help <模块.函数> 与参数错误共同查询。
+#define X(k, u) { k, u, "内置原生函数（仅位置参数）", 0, nullptr },
+    XEN_NATIVE_USAGE_ROWS(X)
+#undef X
 };
 
 inline const std::size_t ITEM_COUNT = sizeof(ITEMS) / sizeof(ITEMS[0]);
@@ -419,17 +789,48 @@ registry 环境变量
   XEN_GITEE_REPO / XEN_GITEE_BASE / XEN_NO_GITEE   update 的 Gitee 源配置
   NO_COLOR / TERM=dumb  关闭 CLI 颜色输出)HELP";
 
-// 按命令名查条目；找不到返回 nullptr
+// 按 key 查条目（CLI 命令 / 语言语法 / 模块.函数）；找不到返回 nullptr
 inline const Item* find(const std::string& cmd) {
     for (std::size_t i = 0; i < ITEM_COUNT; ++i)
         if (cmd == ITEMS[i].cmd) return &ITEMS[i];
     return nullptr;
 }
 
-// 取某命令的单行用法，供参数错误提示复用；未知命令返回空串
+// 取某 key 的单行用法，供参数错误提示复用；未知 key 返回空串
 inline std::string usageOf(const std::string& cmd) {
     const Item* it = find(cmd);
     return it ? it->usage : "";
+}
+
+// 取详细用法：有 detail 用 detail，否则由单行用法 + 原生库约定拼出
+inline std::string detailOf(const std::string& cmd) {
+    const Item* it = find(cmd);
+    if (!it) return "";
+    if (it->detail) return it->detail;
+    std::string s = std::string("用法:\n  ") + it->usage + "\n\n" + it->brief;
+    if (it->page == 0 && std::string(it->cmd).find('.') != std::string::npos) {
+        s += "\n\n仅位置参数；可选参数必须从前往后连续传入；超时返回 None"
+             "（fiso.read 的 EOF 用空 bytes 区分）。\n可用 xen help native 查看完整约定。";
+    }
+    return s;
+}
+
+// 按子串过滤用法表中的条目（用于 xen help -l 检索）
+// 每行形如：`key` + 对齐后的单行用法（符号表）或简介（CLI 命令）
+inline std::string listKeys(const std::string& prefix = "") {
+    std::string out;
+    for (std::size_t i = 0; i < ITEM_COUNT; ++i) {
+        const Item& it = ITEMS[i];
+        std::string k = it.cmd;
+        if (!prefix.empty() && k.find(prefix) == std::string::npos) continue;
+        std::string desc = (it.page == 0) ? it.usage : it.brief;
+        out += k;
+        if (k.size() < 40) out.append(40 - k.size(), ' ');
+        else out += ' ';
+        out += desc;
+        out += '\n';
+    }
+    return out;
 }
 
 }  // namespace clitext

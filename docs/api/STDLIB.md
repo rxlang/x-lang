@@ -9,6 +9,7 @@ x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由
 | 语言内核 | `argparse` `ast` `tokenize` `cmd` |
 | 愿望清单能力层 | `peg` `quote` `cordis` `util` `proxy` `buildgraph`（别名 `incremental`） `sourcemap`（7 个实现 / 8 个模块名） |
 | 与 xen 一体编译的原生库 | `fiso`（文件 / IPC / shm+sem / 信号）、`socket`（TCP/UDP/TLS/HTTP/WS/SSE/FTP）、`openssl`（OpenSSL 3 密码学 / X.509）；直接链接宿主 VM，无需 `xen add`、无需 ABI2 动态扩展 |
+| 进程调用 | `system`（`popen`；`os.popen` 为同一实现的别名） |
 
 > 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
 
@@ -37,6 +38,26 @@ bionic 目标由 `BIONIC_OPENSSL_DIR` 提供用 Android NDK 交叉编译的静�
 | `sys.version` | 版本字符串 |
 | `sys.exit([code])` | 以指定退出码结束进程 |
 
+## 1.1 `system` — shell 命令执行
+
+```python
+system.popen(cmd[, mode="r"[, data=None]]) -> str | int
+```
+
+| 参数 | 说明 |
+|------|------|
+| `cmd` | 交给 `/bin/sh -c` 执行的命令字符串（必填） |
+| `mode` | `"r"`（默认）读取 stdout，返回 `str`；`"w"` 把 `data` 写入 stdin，关闭后返回退出码 `int` |
+| `data` | `mode="w"` 时写入 stdin 的字符串或字节；`mode="r"` 时忽略 |
+
+仅位置参数；缺参、多参、关键字参数或非法 `mode` 均返回 `TypeError` / `ValueError` 并附准确用法（来自 `xen help system.popen`）。`os.popen` 与其等价。
+
+```python
+import system
+text = system.popen("uname -s")                 # "Linux"
+code = system.popen("cat > out.txt", "w", "hi\n")
+```
+
 ## 2. `os` — 操作系统与文件系统
 
 | 函数 | 说明 |
@@ -48,6 +69,7 @@ bionic 目标由 `BIONIC_OPENSSL_DIR` 提供用 Android NDK 交叉编译的静�
 | `exists(path)` / `isfile(path)` / `isdir(path)` / `getsize(path)` | 路径探测 |
 | `getenv(key[,default])` / `putenv(key,value)` | 环境变量 |
 | `getpid()` / `cpu_count()` / `urandom(n)` | 进程 / CPU / 随机字节 |
+| `popen(cmd[, mode="r"[, data=None]])` | `system.popen` 的别名（见 §1.1） |
 | `path_join(*parts)` / `path_basename(p)` / `path_dirname(p)` / `path_splitext(p)` | 路径操作（`path_splitext` 仅在 basename 内找扩展点，忽略首位点） |
 | `os.path`（子对象） | `os.path.join/dirname/basename/exists/isfile/isdir/...` 与扁平函数等价；`import os.path` / `import os.path as osp` 可用 |
 | `path_normpath(p)` / `path_normalize(p)` | 规范化路径（折叠重复 `/`、解析 `.` 与 `..`） |
@@ -399,11 +421,12 @@ concept 按结构化方法集合匹配，interface 按类链（`implements`/继�
 | `add_mapping(gen_line, gen_col, src_line, src_col, source, name="")` | 记录一条映射（source 可省略用默认 source） |
 | `add_node(gen_line, gen_col, node, source=None, name=None)` / `map_node` | 直接消费 AST / `GenericNode` / 位置字典的 `line/col/source` |
 | `emit(text)` / `emit_node(text, node, ...)` / `emit_line(text="", node=None, ...)` / `mark(node, ...)` | 代码生成器模式：累积生成代码并自动跟踪行列（中文按码点），`emit_node/emit_line/mark` 在当前位置打映射 |
-| `code()` / `line()` / `col()` | 当前生成代码与 1-based 行列 |
+| `code()` / `line()` / `col()` | 当前生成代码与 1-based 行列（`emit_line` 之后 `line()` 已指向下一行行首） |
+| `last_line()` / `last_col()` | 最近一次 `emit_line` / `emit_node` / `mark` 发射前的位置；`add_node` / `add_mapping` 可传 `gen_line=-1`（`gen_col=-1`）表示发射前位置 |
 | `set_source_content(source, content)` / `set_file(file)` / `set_source_root(root)` | 填写 `sourcesContent`（按 sources 对齐，缺省 null）/ `file` / `sourceRoot` |
 | `sources()` / `names()` / `mappings()` / `encode()` | 有序表与 VLQ 映射串（按生成行列排序编码，增量编码跨行保持状态） |
 | `to_dict()` / `to_json(indent=0)` / `save(path, indent=2)` | 标准 v3 JSON（`version/file/sourceRoot/sources/names/mappings/sourcesContent`） |
-| 模块函数 | `decode_mappings(mappings, sources=[], names=[])`（解回 1-based 结构化列表）、`vlq_encode(n)` / `vlq_decode(s)`、`position(node)`（读节点位置：line/col/end_*/source/start/end/byte_*/kind） |
+| 模块函数 | `decode_mappings(mappings, sources=[], names=[])`（解回 1-based 结构化列表；无名字段的 `name` 为 `None` 而非 `""`）、`vlq_encode(n)` / `vlq_decode(s)`、`position(node)`（读节点位置：line/col/end_*/source/start/end/byte_*/kind） |
 
 `GenericNode` 额外暴露 `filename`（同 `source`，源文件名）与 `byte_start`/`byte_end`（UTF-8 字节偏移），与 `line/col/end_*`（码点、1-based）、`start/end/span`（码点、0-based）共同构成统一位置模型，供 4.1 解析节点与 4.6 sourcemap 直接使用。
 
@@ -498,6 +521,21 @@ import urllib.parse              # urllib.parse.quote()
 
 文件模块：`import foo` 查找 `foo.x`（当前目录及编译搜索目录）。
 包/命名空间与相对导入（`from . import m`、`import .m`、`..`、`__init__.x`、`__all__`、循环导入）见 [语言参考 · 模块与导入](LANGUAGE.md#8-模块与导入) 与 [包机制](PACKAGES.md#3-导出面与-import-2)。
+
+## 37. `fiso` / `socket` / `openssl` — 统一调用约定
+
+三个原生库直接链接宿主 VM，全量函数签名见 `xen help -l fiso|socket|openssl` 与 `xen help <模块.函数>`（参数错误提示亦取自同一张表）。
+
+| 约定 | 说明 |
+|------|------|
+| **仅位置参数** | 不支持关键字参数；可选参数省略时必须**从前往后连续传入**，要传第 N 个可选参数就得把前面的都传齐。例如 `socket.http_request("GET", url, {}, "", 30000)`，不能写 `timeout_ms=30000`。 |
+| **超时 `timeout_ms`** | 默认 `-1` 为无限等待；非负超时到期时，读取/接收/等待类接口统一返回 `None`。例外：`fiso.read` 的 EOF 返回空 `bytes`（长度为 0 的 `bytearray`），以此区分超时与 EOF。 |
+| **二进制数据** | 返回值 `bytes` 的运行时类型为 `bytearray`，`.decode()` 转 `str`；`str.decode()` / `.encode()` 幂等；`hashlib` 与 `openssl.hash` 对 `bytearray` 取原始字节。 |
+| **句柄** | 原生 fd / mqd / shm / sem / stream / ssl 句柄均为 `int`，用完须显式 `close`。 |
+| **异常** | 系统调用失败抛 `OSError`（含 `errno`）；参数错误抛 `TypeError` / `ValueError`（附准确用法）。 |
+| **参数顺序提示** | `openssl.hash(data, alg="sha256")` 与 `openssl.hash_bytes(data, alg="sha256")` 的第一参是数据；误写为 `(alg, data)` 会给出明确的顺序提示。 |
+
+完整逐函数签名与平台差异另见 [x.skills · 10 内置原生库](https://github.com/rxlang/x.skills/blob/main/skills/10-native-libs/SKILL.md)。
 
 [nlohmann/json]: https://github.com/nlohmann/json
 [xhash.h]: ../../third_party/xhash/xhash.h

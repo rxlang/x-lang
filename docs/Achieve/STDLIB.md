@@ -43,7 +43,7 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
 
 `createExtendedModule`（stdlib.cpp）按名字分派到 23 个 `modXxx(vm)` 创建函数，每个函数用 `vm.registerBuiltinInModule(m, name, fn)` 注册 native 函数。`createBuiltinModule`（builtins.cpp）随后分派能力层与语言内核模块：`peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph`（`incremental` 同实现，模块名不同）/ `sourcemap`，以及 `os.path` 子对象、`urllib` 顶层转发等。`VM::builtinModule` 负责惰性创建与缓存（引用计数 + 模块表）。
 
-编译器侧 `isBuiltinModuleName` 维护 41 个内置模块名清单，`import urllib.parse` 走 `IRMOD_BUILTIN`；`urllib.parse` 绑定名为 `urllib`，故 `modUrllib` 返回的模块暴露 `.parse` 子模块属性；`import os.path` 同理绑定 `os` 并暴露 `.path`。
+编译器侧 `isBuiltinModuleName` 维护 42 个内置模块名清单，`import urllib.parse` 走 `IRMOD_BUILTIN`；`urllib.parse` 绑定名为 `urllib`，故 `modUrllib` 返回的模块暴露 `.parse` 子模块属性；`import os.path` 同理绑定 `os` 并暴露 `.path`。
 
 ## 4. "类"式对象的实现（不改动对象模型）
 

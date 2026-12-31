@@ -200,15 +200,15 @@ Exception
 - 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径）、
   `dir(mod)`/`getattr(mod, name)` 枚举模块常量、函数、类、concept 与类型别名，
   因此 `if __name__ == "__main__": main()` 可直接使用
-- **41 个内置模块名**（满血版，含别名与愿望清单能力层，见 [标准库](api/STDLIB.md)）：
-  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`，另含 `os.path` 命名空间别名与 `cmd`（全局指令管理）（基础 11 + 别名 1）
+- **42 个内置模块名**（满血版，含别名与愿望清单能力层，见 [标准库](api/STDLIB.md)）：
+  - 基础：`sys`、`os`、`system`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`，另含 `os.path` 命名空间别名与 `cmd`（全局指令管理）（基础 12 + 别名 1）
   - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`（6 个）
   - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`（6 个）
   - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`（7 个）
   - 数据与配置：`sql`（内嵌 SQLite 3.49，Connection/Statement）、`registry`（类 Windows
     根/子键/值树，global / project / `x-uid:` 临时注册表，SQLite WAL + 每进程独立连接）（2 个）
   - 愿望清单能力层：`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（`incremental`）、`sourcemap`（8 个模块名 / 7 个实现）
-  - 合计：基础 12 + 编码/哈希 6 + 数据结构 6 + 函数式与文本 7 + 数据与配置 2 + 能力层 8 = **41 个模块名**
+  - 合计：基础 13 + 编码/哈希 6 + 数据结构 6 + 函数式与文本 7 + 数据与配置 2 + 能力层 8 = **42 个模块名**
 - 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
 - 标准输入输出：`print`、`input`
 

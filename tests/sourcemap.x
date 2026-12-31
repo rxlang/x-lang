@@ -244,5 +244,18 @@ except TypeError:
     err = "TypeError"
 ok(err == "TypeError", "position 缺位置抛 TypeError")
 
+# emit_line 之后 line() 指向下一行；last_line() 与 gen_line=-1 取发射前行号
+bl = sourcemap.Builder(source="line.x")
+n1 = {"line": 7, "col": 3}
+before = bl.line()
+bl.emit_line("let x = 1;", n1)
+ok(bl.line() == before + 1, "emit_line 后 line() 指向下一行")
+ok(bl.last_line() == before and bl.last_col() == 1, "last_line/last_col 记发射前位置")
+bl.add_node(-1, 1, n1)
+segl = sourcemap.decode_mappings(bl.encode(), bl.sources(), bl.names())
+ok(len(segl) == 2 and segl[0]["gen_line"] == before and segl[1]["gen_line"] == before,
+   "add_node 用 -1 或发射前行号不偏一行")
+ok(segl[0]["name"] is None and segl[1]["name"] is None, "无名字段 name 为 None 而非空串")
+
 shutil.rmtree(D)
 print("sourcemap: " + str(npass) + " assertions PASSED")

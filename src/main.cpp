@@ -82,35 +82,43 @@ static void printHelpPage(FILE* out, int page) {
             (void)usage;
         }
     }
-    fprintf(out, "\n%s用 %sxen help -p <n>%s 翻页（1~%zu）；%sxen help <命令>%s 查看详细用法。\n%s\n",
+    fprintf(out, "\n%s用 %sxen help -p <n>%s 翻页（1~%zu）；%sxen help <命令|语法|模块.函数>%s 查详细用法；%sxen help -l [关键词]%s 列出全部条目。\n%s\n",
             col(out, cli_style::DIM),
             col(out, cli_style::CYAN), col(out, cli_style::DIM), clitext::PAGE_COUNT,
+            col(out, cli_style::CYAN), col(out, cli_style::DIM),
             col(out, cli_style::CYAN), col(out, cli_style::DIM),
             col(out, cli_style::RESET));
 }
 
-// 参数错误时的统一用法提示（文案来自 clitext，避免各处硬编码）
+// 参数错误时的统一用法提示（文案全部来自统一用法表，避免各处硬编码）
 static void printUsageError(const char* cmd) {
     std::string usage = clitext::usageOf(cmd);
+    if (usage.empty()) {
+        fprintf(stderr, "%s错误:%s 未登记 '%s' 的用法（用 %sxen help -l%s 查询已登记条目）\n",
+                col(stderr, cli_style::RED), col(stderr, cli_style::RESET), cmd,
+                col(stderr, cli_style::CYAN), col(stderr, cli_style::RESET));
+        return;
+    }
     fprintf(stderr, "%s用法:%s %s\n",
             col(stderr, cli_style::YELLOW), col(stderr, cli_style::RESET), usage.c_str());
 }
 
-// 打印某命令的完整详情
+// 打印某命令 / 语法 / 模块函数的完整详情（数据源统一用法表）
 static int printHelpDetail(const std::string& name) {
-    const clitext::Item* it = clitext::find(name);
-    if (!it) {
-        fprintf(stderr, "%s错误:%s 未知命令 '%s'（用 xen help 查看命令列表）\n",
-                col(stderr, cli_style::RED), col(stderr, cli_style::RESET), name.c_str());
+    std::string detail = clitext::detailOf(name);
+    if (detail.empty()) {
+        fprintf(stderr, "%s错误:%s 用法表中没有 '%s'（用 %sxen help -l [关键词]%s 查询已登记条目）\n",
+                col(stderr, cli_style::RED), col(stderr, cli_style::RESET), name.c_str(),
+                col(stderr, cli_style::CYAN), col(stderr, cli_style::RESET));
         return 2;
     }
-    fprintf(stdout, "%s\n", it->detail);
-    fprintf(stdout, "\n%s提示:%s xen help -p <n> 可查看其它命令列表。\n",
+    fprintf(stdout, "%s\n", detail.c_str());
+    fprintf(stdout, "\n%s提示:%s xen help -p <n> 翻页，xen help -l [关键词] 列出语法与模块函数。\n",
             col(stdout, cli_style::DIM), col(stdout, cli_style::RESET));
     return 0;
 }
 
-// xen help [ -p <n> | <命令> ]
+// xen help [ -p <n> | -l [关键词] | <命令|语法|模块.函数> ]
 static int cmdHelp(int argc, char** argv) {
     FILE* out = stdout;
     if (argc < 3) { printHelpPage(out, 1); return 0; }
@@ -119,6 +127,17 @@ static int cmdHelp(int argc, char** argv) {
         if (argc < 4) { printHelpPage(out, 1); return 0; }
         int n = atoi(argv[3]);
         printHelpPage(out, n);
+        return 0;
+    }
+    if (a == "-l" || a == "--list" || a == "--all") {
+        std::string prefix = argc >= 4 ? argv[3] : "";
+        std::string keys = clitext::listKeys(prefix);
+        if (keys.empty()) {
+            fprintf(stderr, "%s错误:%s 用法表中没有匹配 '%s' 的条目\n",
+                    col(stderr, cli_style::RED), col(stderr, cli_style::RESET), prefix.c_str());
+            return 2;
+        }
+        fprintf(out, "%s", keys.c_str());
         return 0;
     }
     return printHelpDetail(a);
@@ -583,11 +602,22 @@ static int cmdBuild(int argc, char** argv) {
         }
     }
 
+    // 单文件模式焊入扩展：--ext 接受 .cpp/.cxx 源码（按当前目标平台编译为 .so）
+    // 或已编译好的 .so（直接内嵌字节，不重编）。按命令行顺序加载。
+    auto hasSuffix = [](const std::string& s, const char* suf) {
+        size_t n = strlen(suf);
+        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+    };
     for (auto& es : extSrcs) {
+        if (hasSuffix(es, ".so") || hasSuffix(es, ".dll") || hasSuffix(es, ".dylib")) {
+            prog.extensions.push_back({es, readBinaryFile(es)});
+            continue;
+        }
         std::string soPath = tmpDir() + "/xen_build_ext_XXXXXX.so";
         if (mkstemps(&soPath[0], 3) < 0) { cli_style::err("临时文件创建失败\n"); return 1; }
         std::string cerr;
         if (!pkgCompileCxx(es, soPath, &cerr)) {
+            unlink(soPath.c_str());
             fprintf(stderr, "%s\n", cerr.c_str());
             return 1;
         }
