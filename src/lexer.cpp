@@ -5,6 +5,27 @@
 
 namespace lax {
 
+// 从字节序列 pos 处解码一个 UTF-8 字符（用于把非 ASCII 字符的可读原文与码点
+// 放进错误消息）。非法序列按单字节处理，保证报错路径绝不抛异常。
+static void decodeUtf8CharAt(const std::string& s, size_t pos, std::string& out, uint32_t& cp) {
+    unsigned char c = pos < s.size() ? (unsigned char)s[pos] : 0;
+    if (c < 0x80) { out.assign(1, (char)c); cp = c; return; }
+    size_t extra = 0;
+    uint32_t v = 0;
+    if ((c & 0xE0) == 0xC0) { extra = 1; v = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { extra = 2; v = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { extra = 3; v = c & 0x07; }
+    else { out.assign(1, (char)c); cp = c; return; }
+    if (pos + extra >= s.size()) { out.assign(1, (char)c); cp = c; return; }
+    for (size_t k = 1; k <= extra; k++) {
+        unsigned char cc = (unsigned char)s[pos + k];
+        if ((cc & 0xC0) != 0x80) { out.assign(1, (char)c); cp = c; return; }
+        v = (v << 6) | (cc & 0x3F);
+    }
+    out = s.substr(pos, extra + 1);
+    cp = v;
+}
+
 static const std::vector<std::string> KEYWORDS = {
     "import", "from", "def", "class", "interface", "enum",
     "if", "elif", "else", "for", "while", "with", "in", "is", "not",
@@ -244,8 +265,22 @@ Token Lexer::readString(char /*prefix*/) {
 Token Lexer::readName() {
     int startLine = line, startCol = col;
     std::string text;
-    while (!atEof() && (isalnum((unsigned char)cur()) || cur() == '_')) {
+    auto isNameChar = [](char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '_';
+    };
+    while (!atEof() && isNameChar(cur())) {
         text += cur(); advance();
+    }
+    // 标识符仅 ASCII：紧跟非 ASCII 字符（如 `a信`）时立即报错，不把它漏给后续分词
+    if (!atEof() && (unsigned char)cur() >= 0x80) {
+        std::string ch;
+        uint32_t cp = 0;
+        decodeUtf8CharAt(src, pos, ch, cp);
+        char hexbuf[16];
+        snprintf(hexbuf, sizeof hexbuf, "U+%04X", (unsigned)cp);
+        err(strfmt("标识符不能包含非 ASCII 字符 '", ch, "'（", hexbuf,
+                   "）：仅支持 ASCII 字母、数字与下划线"));
     }
     Token t; t.type = TokType::NAME; t.text = text;
     t.line = startLine; t.col = startCol;
@@ -405,6 +440,7 @@ std::vector<Token> Lexer::tokenize() {
             }
             t.strVal = content;
             t.text = content;
+            t.tmpl = true;
             out.push_back(t);
             lastWasNewline = false;
             continue;
@@ -474,6 +510,17 @@ std::vector<Token> Lexer::tokenize() {
             out.push_back(t);
             lastWasNewline = false;
             continue;
+        }
+
+        // ---- 非 ASCII 字符（字符串/注释之外）----
+        if ((unsigned char)c >= 0x80) {
+            std::string ch;
+            uint32_t cp = 0;
+            decodeUtf8CharAt(src, pos, ch, cp);
+            char hexbuf[16];
+            snprintf(hexbuf, sizeof hexbuf, "U+%04X", (unsigned)cp);
+            err(strfmt("不支持的字符 '", ch, "'（", hexbuf,
+                       "）：标识符仅支持 ASCII 字母、数字与下划线，中文不能直接作标识符或属性名"));
         }
 
         // ---- 标识符 / 关键字 ----

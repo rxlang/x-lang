@@ -2,11 +2,13 @@
 //
 // 用法表在 cli_text.h / native_usage_table.h，错误提示统一由 usage.h 查表：
 //   system.popen(cmd[, mode="r"[, data=None]]) -> str | int
+//   system.system(cmd) -> int（os.system 别名）
 //   仅位置参数；可选参数必须从前往后连续传入。
 #include "vm.h"
 #include "obj.h"
 #include "usage.h"
 #include <cstdio>
+#include <cstdlib>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -15,6 +17,11 @@ namespace lax {
 static std::string systemPopenUsage() {
     std::string u = usagetbl::usageOf("system.popen");
     return u.empty() ? "system.popen(cmd[, mode=\"r\"[, data=None]])" : u;
+}
+
+static std::string systemSystemUsage() {
+    std::string u = usagetbl::usageOf("system.system");
+    return u.empty() ? "system.system(cmd) -> int" : u;
 }
 
 static std::string rawArgString(const Value& v) {
@@ -72,9 +79,32 @@ NativeFunction systemPopenFunction() {
     };
 }
 
+// system.system(cmd) -> int：经 /bin/sh -c 执行命令，返回退出码（0 成功）；
+// 异常终止或无法启动返回 -1。
+NativeFunction systemSystemFunction() {
+    return [](VM&, CallArgs& a) -> Value {
+        const std::string usage = systemSystemUsage();
+        if (!a.kw.empty())
+            throw RuntimeError("TypeError: system.system 仅接受位置参数；用法: " + usage);
+        if (a.pos.size() != 1)
+            throw RuntimeError("TypeError: system.system 参数个数错误；用法: " + usage);
+        if (!a.pos[0].isObj() || a.pos[0].u.obj->type != ObjType::Str)
+            throw RuntimeError("TypeError: system.system 的 cmd 须为字符串；用法: " + usage);
+        std::string cmd = a.pos[0].as<StrObj>()->s;
+        if (cmd.empty())
+            throw RuntimeError("ValueError: system.system 的 cmd 不能为空；用法: " + usage);
+        int st = std::system(cmd.c_str());
+        if (st < 0) return Value((int64_t)-1);
+        if (WIFEXITED(st)) return Value((int64_t)WEXITSTATUS(st));
+        if (WIFSIGNALED(st)) return Value((int64_t)(128 + WTERMSIG(st)));
+        return Value((int64_t)-1);
+    };
+}
+
 ModuleObj* createSystemModule(VM& vm) {
     auto* m = new ModuleObj("system");
     vm.registerBuiltinInModule(m, "popen", systemPopenFunction());
+    vm.registerBuiltinInModule(m, "system", systemSystemFunction());
     return m;
 }
 

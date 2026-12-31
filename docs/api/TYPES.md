@@ -123,7 +123,7 @@ print(bytes([65, 66]))                # b'AB'
 | `clear()` / `copy()` | 清空/浅拷贝 |
 | `__len__()` | 键值对数 |
 
-字典保持插入顺序。
+字典对常规写入（字面量、下标赋值）保留插入顺序，但**键顺序不承诺**：不同接口可能给出不同顺序（例如 `json.loads` 按解码库的键名顺序输出，不保留源文本书写顺序）。需要稳定顺序时显式 `sorted(d.keys())` / `sorted(d.items())`。
 
 ```python
 d = {"a": 1}
@@ -206,7 +206,10 @@ ch.recv()
 
 ## 10. 文件对象
 
-由 `open(path[, mode])` 创建。
+由 `open(path[, mode])` 创建。**文本模式与二进制模式分工明确**：
+
+- **文本模式**（默认 / `"r"` / `"w"` / `"a"` / `"rt"` / `"wt"`）：`read` / `readline` / `readlines` 返回 `str`，按 UTF-8 严格解码；遇到非法 UTF-8 字节序列抛 `UnicodeDecodeError`（消息含文件路径、出错字节偏移与首字节值，并提示改用 `"rb"`），不会静默产出乱码码点串。
+- **二进制模式**（模式串含 `"b"`，如 `"rb"` / `"wb"`）：`read` / `readline` / `readlines` 返回 `bytearray`；`write` 接受 `bytearray` / `bytes` 按原始字节写入（也接受 `str`，按 UTF-8 原始字节写入）。
 
 | 方法 | 说明 |
 |------|------|

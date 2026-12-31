@@ -733,6 +733,7 @@ void registerBuiltins(VM& vm) {
         for (size_t i = 0; i < n; i++) {
             uint32_t ni = fr->fn->local_names[i];
             if (ni == UINT32_MAX || ni >= nm.size()) continue;
+            if (fr->locals[i].isUnbound()) continue;
             d->set(Value(new StrObj(nm[ni])), fr->locals[i]);
         }
         return Value(d);
@@ -1311,14 +1312,46 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
         vm.registerBuiltinInModule(m, "sub", [ensurePattern, needArgs, flagsOf](VM& v, CallArgs& a) -> Value {
             needArgs(a, 3, "sub");
             Value pv = ensurePattern(v, a.pos[0], flagsOf(a, 3));
-            std::string repl = strValue(a.pos[1]);
+            PatternObj* pat = pv.as<PatternObj>();
             std::string subj = strValue(a.pos[2]);
+            bool replIsStr = a.pos[1].isObj() && a.pos[1].u.obj->type == ObjType::Str;
+            bool replIsCallable = false;
+            if (!replIsStr) {
+                const Value& rv = a.pos[1];
+                if (rv.isObj() && (rv.u.obj->type == ObjType::Func ||
+                                   rv.u.obj->type == ObjType::BoundMethod ||
+                                   rv.u.obj->type == ObjType::Class))
+                    replIsCallable = true;
+                else if (rv.isObj() && rv.u.obj->type == ObjType::Instance) {
+                    auto* inst = rv.as<InstanceObj>();
+                    replIsCallable = inst->cls && inst->cls->methods.count(LAX_UID("__call__")) > 0;
+                }
+            }
+            if (!replIsStr && !replIsCallable)
+                v.runtimeError(strfmt("TypeError: re.sub 的替换参数须为 str 或可调用对象（回调接收 match），得到 ",
+                                      typeNameOf(a.pos[1])));
+            std::string repl = replIsStr ? strValue(a.pos[1]) : std::string();
             std::string result;
             size_t last = 0;
-            for (auto& h : regexFindAll(pv.as<PatternObj>(), subj, 3)) {
+            for (auto& h : regexFindAll(pat, subj, 3)) {
                 auto [pos, len] = h.groups[0].second;
                 result += subj.substr(last, pos - last);
-                result += expandRegexReplacement(repl, h, subj);
+                if (replIsStr) {
+                    result += expandRegexReplacement(repl, h, subj);
+                } else {
+                    auto* m2 = new RegexMatchObj();
+                    m2->subject = subj;
+                    m2->pattern = pat;
+                    pat->incref();
+                    m2->spans = h.groups;
+                    CallArgs ca;
+                    ca.pos.push_back(Value(m2));
+                    Value rv = v.callValue(a.pos[1], ca);
+                    if (!rv.isObj() || rv.u.obj->type != ObjType::Str)
+                        v.runtimeError(strfmt("TypeError: re.sub 的替换回调须返回 str，得到 ",
+                                              typeNameOf(rv)));
+                    result += rv.as<StrObj>()->s;
+                }
                 last = pos + len;
             }
             result += subj.substr(last);
@@ -1445,6 +1478,90 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             for (auto& e : grammars.as<DictObj>()->entries)
                 l->items.push_back(e.first);
             return Value(l);
+        });
+        // 统一诊断出口：与内置语法 / peg.parse 同一套格式
+        //   SyntaxError: file:line:col: 期望 <expected>（行 l 列 c，偏移 a..b）
+        // offset 为 0-based 码点偏移（与 peg 节点的 start/end 一致）。
+        auto lineColAt = [](const std::string& src, int64_t charOff, int& line, int& col) {
+            if (charOff < 0) charOff = 0;
+            line = 1;
+            col = 1;
+            size_t i = 0;
+            int64_t ci = 0;
+            while (i < src.size() && ci < charOff) {
+                size_t nxt = utf8Next(src, i);
+                if (src[i] == '\n') { line++; col = 1; }
+                else col++;
+                ci++;
+                i = nxt;
+            }
+        };
+        auto diagText = [lineColAt](const std::string& src, int64_t charOff,
+                                    const std::string& expected, const std::string& fn,
+                                    int64_t span) {
+            int line = 1, col = 1;
+            lineColAt(src, charOff, line, col);
+            if (charOff < 0) charOff = 0;
+            if (span < 1) span = 1;
+            std::string exp = expected.empty() ? "有效输入" : expected;
+            return strfmt("SyntaxError: ", fn, ":", line, ":", col, ": 期望 ", exp,
+                          "（行 ", line, " 列 ", col, "，偏移 ", charOff, "..",
+                          charOff + span, "）");
+        };
+        vm.registerBuiltinInModule(m, "line_col", [lineColAt, isStrV](VM&, CallArgs& a) -> Value {
+            if (a.pos.empty() || !isStrV(a.pos[0]))
+                throw RuntimeError("TypeError: ast.line_col(source, offset=0) 需要源码字符串");
+            std::string src = strValue(a.pos[0]);
+            int64_t off = 0;
+            if (a.pos.size() >= 2 && a.pos[1].isInt()) off = a.pos[1].u.i;
+            Value kv = a.get("offset", -1, Value());
+            if (kv.isInt()) off = kv.u.i;
+            int line = 1, col = 1;
+            lineColAt(src, off, line, col);
+            auto* d = new DictObj();
+            d->setStr("line", Value((int64_t)line));
+            d->setStr("col", Value((int64_t)col));
+            d->setStr("offset", Value(off));
+            return Value(d);
+        });
+        vm.registerBuiltinInModule(m, "diagnostic", [diagText, isStrV](VM&, CallArgs& a) -> Value {
+            if (a.pos.empty() || !isStrV(a.pos[0]))
+                throw RuntimeError("TypeError: ast.diagnostic(source, offset, expected, filename, span) 需要源码字符串");
+            std::string src = strValue(a.pos[0]);
+            int64_t off = 0, span = 1;
+            if (a.pos.size() >= 2 && a.pos[1].isInt()) off = a.pos[1].u.i;
+            std::string expected = a.pos.size() >= 3 ? strValue(a.pos[2]) : "";
+            std::string fn = a.pos.size() >= 4 ? strValue(a.pos[3]) : "<string>";
+            if (a.pos.size() >= 5 && a.pos[4].isInt()) span = a.pos[4].u.i;
+            Value ev = a.get("expected", -1, Value());
+            if (ev.isObj() && ev.u.obj->type == ObjType::Str) expected = strValue(ev);
+            Value fv = a.get("filename", -1, Value());
+            if (fv.isObj() && fv.u.obj->type == ObjType::Str) fn = strValue(fv);
+            Value sv = a.get("span", -1, Value());
+            if (sv.isInt()) span = sv.u.i;
+            Value ov = a.get("offset", -1, Value());
+            if (ov.isInt()) off = ov.u.i;
+            return Value(new StrObj(diagText(src, off, expected, fn, span)));
+        });
+        vm.registerBuiltinInModule(m, "fail", [diagText, isStrV](VM& v, CallArgs& a) -> Value {
+            if (a.pos.empty() || !isStrV(a.pos[0]))
+                throw RuntimeError("TypeError: ast.fail(source, offset, expected, filename, span) 需要源码字符串");
+            std::string src = strValue(a.pos[0]);
+            int64_t off = 0, span = 1;
+            if (a.pos.size() >= 2 && a.pos[1].isInt()) off = a.pos[1].u.i;
+            std::string expected = a.pos.size() >= 3 ? strValue(a.pos[2]) : "";
+            std::string fn = a.pos.size() >= 4 ? strValue(a.pos[3]) : "<string>";
+            if (a.pos.size() >= 5 && a.pos[4].isInt()) span = a.pos[4].u.i;
+            Value ev = a.get("expected", -1, Value());
+            if (ev.isObj() && ev.u.obj->type == ObjType::Str) expected = strValue(ev);
+            Value fv = a.get("filename", -1, Value());
+            if (fv.isObj() && fv.u.obj->type == ObjType::Str) fn = strValue(fv);
+            Value sv = a.get("span", -1, Value());
+            if (sv.isInt()) span = sv.u.i;
+            Value ov = a.get("offset", -1, Value());
+            if (ov.isInt()) off = ov.u.i;
+            v.runtimeError(diagText(src, off, expected, fn, span));
+            return Value();
         });
         vm.registerBuiltinInModule(m, "dump", [](VM&, CallArgs& a) -> Value {
             Value node = a.pos[0];

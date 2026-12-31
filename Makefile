@@ -214,7 +214,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/incdec_and_friends.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -236,6 +236,31 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	@$(BUILD)/xen help -l native | grep -q "仅位置参数" || \
 	 { echo "  [FAIL] xen help native"; exit 1; }
 	@echo "  [PASS] xen help 用法表查询"
+	@echo "== 诊断口径与词法边界 =="
+	@mkdir -p $(BUILD)/diag_smoke
+	@printf 'x = "$${"\nprint(x)\n' > $(BUILD)/diag_smoke/dollar.x
+	@out=$$($(BUILD)/xen run $(BUILD)/diag_smoke/dollar.x 2>&1); \
+	if [ "$$out" = '$${' ]; then echo "  [PASS] 普通字符串里的 \$${ 不触发插值"; \
+	else echo "  [FAIL] 普通字符串里的 \$${ 被吞: $$out"; exit 1; fi
+	@printf 'x = `a$${T`\n' > $(BUILD)/diag_smoke/unclosed.x
+	@out=$$($(BUILD)/xen run $(BUILD)/diag_smoke/unclosed.x 2>&1); \
+	if echo "$$out" | grep -q "插值未闭合" && echo "$$out" | grep -q ":1:7:"; then \
+		echo "  [PASS] 反引号插值未闭合定位到 \$${ 所在行列"; \
+	else echo "  [FAIL] 插值未闭合报错: $$out"; exit 1; fi
+	@printf '中文 = 1\n' > $(BUILD)/diag_smoke/cn.x
+	@out=$$($(BUILD)/xen run $(BUILD)/diag_smoke/cn.x 2>&1); \
+	if echo "$$out" | grep -q "仅支持 ASCII" && echo "$$out" | grep -q "U+4E2D"; then \
+		echo "  [PASS] 中文标识符报 ASCII 限制与码点"; \
+	else echo "  [FAIL] 中文标识符报错: $$out"; exit 1; fi
+	@printf 'd = {}\nd.中文 = 1\n' > $(BUILD)/diag_smoke/cn_attr.x
+	@out=$$($(BUILD)/xen run $(BUILD)/diag_smoke/cn_attr.x 2>&1); \
+	if echo "$$out" | grep -q "仅支持 ASCII"; then \
+		echo "  [PASS] 中文属性名报 ASCII 限制"; \
+	else echo "  [FAIL] 中文属性名报错: $$out"; exit 1; fi
+	@$(BUILD)/xen help os.system | grep -q "os.system(cmd)" || \
+	 { echo "  [FAIL] xen help os.system"; exit 1; }
+	@$(BUILD)/xen help system.system | grep -q "system.system(cmd)" || \
+	 { echo "  [FAIL] xen help system.system"; exit 1; }
 	@mkdir -p $(BUILD)/ext_smoke
 	@cp extensions/demo.cpp $(BUILD)/ext_smoke/demo.cpp
 	@printf 'import mathx\nprint(mathx.sqr(7), mathx.greet("x"))\n' > $(BUILD)/ext_smoke/app.x
@@ -348,7 +373,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/incdec_and_friends.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \
 		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
 		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
 		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \

@@ -1136,7 +1136,136 @@ static bool jitDenied(uint8_t op) {
     return false;
 }
 
+// 静态「可能读取未绑定局部」判定（用于把这类函数留在解释器里）。
+//
+// 解释器把未赋值的局部槽初始化为 TAG_UNBOUND，读取时抛 UnboundLocalError；
+// JIT 的 pushLocal 是直接搬 16 字节槽位的内联快路径，不检查哨兵。若把
+// 「某条路径上读到尚未赋值的局部」的函数编进 JIT，就会绕过该诊断。这里用
+// 字节码级必达赋值分析（交集数据流）保守判定：任一可达 LOAD_LOCAL 不保证
+// 已赋值 → 不参与 JIT。
+static bool fnMayReadUnboundLocal(const IRFunc& fn) {
+    const auto& code = fn.code;
+    const size_t nLoc = (size_t)fn.n_locals;
+    if (nLoc <= (size_t)fn.n_params || code.empty()) return false;
+
+    struct Ins { size_t ip; DecodedInsn d; };
+    std::vector<Ins> ins;
+    std::unordered_map<size_t, size_t> ipToIdx;
+    for (size_t ip = 0; ip < code.size();) {
+        DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
+        if (d.op == OP__COUNT || d.length == 0) break;
+        ipToIdx[ip] = ins.size();
+        ins.push_back({ip, d});
+        ip += d.length;
+    }
+    const size_t n = ins.size();
+    if (n == 0) return false;
+
+    struct Edge { size_t to; bool exc; };
+    std::vector<std::vector<Edge>> succ(n);
+    auto addEdge = [&](size_t from, size_t to, bool exc) {
+        auto it = ipToIdx.find(to);
+        if (it == ipToIdx.end()) return;
+        for (auto& e : succ[from])
+            if (e.to == it->second && e.exc == exc) return;
+        succ[from].push_back({it->second, exc});
+    };
+    for (size_t i = 0; i < n; i++) {
+        const auto& in = ins[i];
+        size_t next = in.ip + in.d.length;
+        auto target = [&]() -> size_t {
+            int64_t t = (int64_t)next + (int64_t)in.d.i32a;
+            return t < 0 ? (size_t)-1 : (size_t)t;
+        };
+        switch (in.d.op) {
+            case OP_JUMP:
+                addEdge(i, target(), false);
+                break;
+            case OP_JUMP_IF_FALSE: case OP_JUMP_IF_TRUE:
+            case OP_JUMP_IF_FALSE_OR_POP: case OP_JUMP_IF_TRUE_OR_POP:
+            case OP_FOR_ITER:
+                addEdge(i, target(), false);
+                addEdge(i, next, false);
+                break;
+            case OP_RETURN: case OP_RAISE: case OP_RERAISE: case OP_HALT:
+                break;
+            default:
+                addEdge(i, next, false);
+                break;
+        }
+    }
+    for (const auto& e : fn.excTable) {
+        for (size_t i = 0; i < n; i++) {
+            if (ins[i].ip >= e.start && ins[i].ip < e.end)
+                addEdge(i, e.target, true);
+        }
+    }
+
+    std::vector<uint8_t> reach(n, 0);
+    std::vector<size_t> work;
+    reach[0] = 1;
+    work.push_back(0);
+    while (!work.empty()) {
+        size_t u = work.back();
+        work.pop_back();
+        for (auto& e : succ[u])
+            if (!reach[e.to]) { reach[e.to] = 1; work.push_back(e.to); }
+    }
+
+    const size_t words = (nLoc + 63) / 64;
+    std::vector<std::vector<uint64_t>> in(n, std::vector<uint64_t>(words, ~0ULL));
+    auto clearBit = [](std::vector<uint64_t>& b, size_t i) {
+        b[i >> 6] &= ~((uint64_t)1 << (i & 63));
+    };
+    auto setBit = [](std::vector<uint64_t>& b, size_t i) {
+        b[i >> 6] |= (uint64_t)1 << (i & 63);
+    };
+    auto hasBit = [](const std::vector<uint64_t>& b, size_t i) {
+        return (b[i >> 6] >> (i & 63)) & 1u;
+    };
+    // 入口：仅形参槽已绑定
+    in[0].assign(words, 0);
+    for (size_t i = 0; i < (size_t)fn.n_params && i < nLoc; i++) setBit(in[0], i);
+
+    auto outOf = [&](size_t i) {
+        std::vector<uint64_t> out = in[i];
+        const auto& d = ins[i].d;
+        if (d.op == OP_STORE_LOCAL && (size_t)d.u16a < nLoc) setBit(out, d.u16a);
+        else if (d.op == OP_DELETE_LOCAL && (size_t)d.u16a < nLoc) clearBit(out, d.u16a);
+        return out;
+    };
+    bool changed = true;
+    int rounds = 0;
+    while (changed && rounds < 1000) {
+        changed = false;
+        ++rounds;
+        for (size_t u = 0; u < n; u++) {
+            if (!reach[u]) continue;
+            std::vector<uint64_t> out = outOf(u);
+            for (auto& e : succ[u]) {
+                if (e.to == 0 || !reach[e.to]) continue;
+                const auto& src = e.exc ? in[u] : out;
+                auto& dst = in[e.to];
+                for (size_t w = 0; w < words; w++) {
+                    uint64_t nv = dst[w] & src[w];
+                    if (nv != dst[w]) { dst[w] = nv; changed = true; }
+                }
+            }
+        }
+    }
+    if (changed) return true;   // 未收敛（异常复杂 CFG）→ 保守不编 JIT
+    for (size_t i = 0; i < n; i++) {
+        if (!reach[i] || ins[i].d.op != OP_LOAD_LOCAL) continue;
+        size_t idx = ins[i].d.u16a;
+        if (idx >= nLoc) continue;
+        if (idx < (size_t)fn.n_params) continue;
+        if (!hasBit(in[i], idx)) return true;
+    }
+    return false;
+}
+
 bool jitSupports(const IRFunc& fn) {
+    if (fnMayReadUnboundLocal(fn)) return false;
     const auto& code = fn.code;
     size_t ip = 0;
     while (ip < code.size()) {

@@ -58,6 +58,17 @@ text = system.popen("uname -s")                 # "Linux"
 code = system.popen("cat > out.txt", "w", "hi\n")
 ```
 
+```python
+system.system(cmd) -> int          # os.system(cmd) 为别名
+```
+
+经 `/bin/sh -c` 执行命令并返回退出码：正常结束返回其退出码（`0` 成功）、被信号终止返回 `128+信号值`、无法启动返回 `-1`。仅位置参数，空命令抛 `ValueError`；命令经 shell 解释，勿直接拼接不受信任的输入。需要读取 stdout 时用 `system.popen`。
+
+```python
+if os.system("true") == 0: print("ok")
+system.system("exit 3")            # 3
+```
+
 ## 2. `os` — 操作系统与文件系统
 
 | 函数 | 说明 |
@@ -70,6 +81,7 @@ code = system.popen("cat > out.txt", "w", "hi\n")
 | `getenv(key[,default])` / `putenv(key,value)` | 环境变量 |
 | `getpid()` / `cpu_count()` / `urandom(n)` | 进程 / CPU / 随机字节 |
 | `popen(cmd[, mode="r"[, data=None]])` | `system.popen` 的别名（见 §1.1） |
+| `system(cmd)` | `system.system` 的别名：经 shell 执行命令并返回退出码 `int`（`0` 成功） |
 | `path_join(*parts)` / `path_basename(p)` / `path_dirname(p)` / `path_splitext(p)` | 路径操作（`path_splitext` 仅在 basename 内找扩展点，忽略首位点） |
 | `os.path`（子对象） | `os.path.join/dirname/basename/exists/isfile/isdir/...` 与扁平函数等价；`import os.path` / `import os.path as osp` 可用 |
 | `path_normpath(p)` / `path_normalize(p)` | 规范化路径（折叠重复 `/`、解析 `.` 与 `..`） |
@@ -97,6 +109,8 @@ code = system.popen("cat > out.txt", "w", "hi\n")
 | `loads(text)` | 反序列化；完整支持 `\"` `\\` `\n` `\uXXXX` 等转义 |
 | `dump(obj, fp[,indent])` | 序列化到文件对象；若 `fp` 非文件对象则返回字符串 |
 | `load(fp)` | 从文件对象 / 字符串反序列化 |
+
+**键顺序**：`json.loads` / `json.load` 输出字典的键顺序不承诺（当前实现按键名排序），不保留源文本中的书写顺序；需要稳定顺序请显式 `sorted(obj.keys())`。字典字面量与常规写入保插入序，但跨接口同样不把键顺序当作语义保证。
 
 ```python
 import json
@@ -132,6 +146,8 @@ rng.shuffle(deck)
 ## 7. `re` — 正则表达式
 
 `compile` `match` `search` `fullmatch` `findall` `finditer` `sub` `split`。匹配对象支持 `group()` `groups()` `start()` `end()` `span()`。
+
+`sub(pattern, repl, string)` 的 `repl` 可以是 `str`（支持反斜杠分组引用）或**可调用对象**：回调接收匹配对象（与 `re.match` 的返回值同型，可用 `group()` 等），返回值必须为 `str`；`repl` 既非 `str` 又非可调用（或回调返回非 `str`）时抛 `TypeError`，不会静默转成字符串。
 
 **偏移口径**：`start()` / `end()` / `span()` 与 `str.find` / 切片一致，均为 **码点偏移**；字节偏移以 `byte_start()` / `byte_end()` / `byte_span()` 并存（`group` 同样有 `byte_start(g)` 等）。
 
@@ -439,6 +455,9 @@ concept 按结构化方法集合匹配，interface 按类链（`implements`/继�
 | `parse(src[, filename][, grammar])` | 解析源码，返回根节点（默认 `Module`）；`grammar` 可关键字传入，或传已注册语法名 / 解析函数 `fn(src, filename)` / 带 `parse(src, filename)` 的规则对象 |
 | `register_grammar(name, fn)` | 注册自定义语法（返回 `fn`）；默认已注册 `"x"` |
 | `grammars() -> list` | 已注册语法名列表 |
+| `line_col(src[, offset=0]) -> dict` | 0-based 码点偏移 → `{"line", "col", "offset"}`（行列 1-based 按码点） |
+| `diagnostic(src, offset, expected[, filename="<string>"[, span=1]]) -> str` | 生成与内置语法 / `peg.parse` 同格式的诊断串 |
+| `fail(src, offset, expected[, filename="<string>"[, span=1]])` | 以该诊断抛出（顶层显示 `SyntaxError: file:line:col: ...`），自定义 grammar 的拒载信息统一用这个出口 |
 | `dump(node) -> str` | 节点树的 JSON 字符串表示 |
 | `walk(node) -> list` | 深度优先（含自身）收集所有后代节点 |
 | `literal_eval(src)` | 解析并求值纯字面量表达式（常量） |
@@ -469,6 +488,17 @@ class Names(ast.NodeVisitor):
 v = Names()
 v.visit(ast.parse("a = b + c\n"))
 print(v.names)                                 # ["a", "b", "c"]
+
+# 自定义 grammar 的统一诊断出口（与内置语法 / peg.parse 同格式）
+def parse_mini(src, filename="<string>"):
+    if not src.startswith("let"):
+        ast.fail(src, 0, "关键字 let", filename, 3)
+    return peg.node("LetStmt", {})
+
+ast.register_grammar("mini", parse_mini)
+msg = ast.diagnostic("var x", 0, "关键字 let", "demo.dsl", 3)
+print(msg)   # SyntaxError: demo.dsl:1:1: 期望 关键字 let（行 1 列 1，偏移 0..3）
+print(ast.line_col("注: 42", 2))   # {"line": 1, "col": 3, "offset": 2}（码点计）
 ```
 
 ## 35. `tokenize` — 词法切分

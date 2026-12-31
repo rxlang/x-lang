@@ -113,6 +113,9 @@ private:
     ast::AST* parseArguments(bool allowDefaults, bool allowAnnotations);
     ast::AST* parseFString(const Token& tok);
     ast::AST* parseSubexpr(const std::string& src, int line, int col);
+    // 反引号模板字面量类型 `a${T}b`：统一做 `${` 配对检查（未闭合时报在 `${` 行列）
+    ast::AST* parseTemplateLiteral(const Token& t);
+    ast::TypeTemplate* parseTypeTemplate(const Token& t);
 
     // ---- 新特性语句 ----
     ast::AST* parseGo();

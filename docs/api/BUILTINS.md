@@ -58,6 +58,9 @@ range(1, 10, 2) # 1,3,5,7,9
 | `LookupError` | `Exception` |
 | `IndexError` / `KeyError` | `LookupError` |
 | `TypeError` / `ValueError` / `NameError` / `AttributeError` / `AssertionError` | `Exception` |
+| `UnicodeError` | `ValueError` |
+| `UnicodeDecodeError` | `UnicodeError` |
+| `UnboundLocalError` | `NameError` |
 | `RuntimeError` | `Exception` |
 | `NotImplementedError` / `RecursionError` | `RuntimeError` |
 | `OSError` / `ImportError` / `StopIteration` / `KeyboardInterrupt` / `SystemExit` | `Exception` |

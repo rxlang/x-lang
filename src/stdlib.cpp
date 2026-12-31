@@ -116,6 +116,7 @@ static ModuleObj* modDatetime(VM&);
 static ModuleObj* modShutil(VM&);
 // system 模块提供的 popen 实现（os.popen 为其别名）
 NativeFunction systemPopenFunction();
+NativeFunction systemSystemFunction();
 // 内部辅助（定义在模块实现后，前置声明以便互相调用）
 static Value modTextwrapWrapHelper(VM& vm, CallArgs& a);
 static Value modShutilCopyHelper(VM& vm, CallArgs& a);
@@ -1083,6 +1084,7 @@ static ModuleObj* modOs(VM& vm) {
     vm.registerBuiltinInModule(m, "cpu_count", [](VM&, CallArgs&) -> Value {
         return Value((int64_t)sysconf(_SC_NPROCESSORS_ONLN)); });
     vm.registerBuiltinInModule(m, "popen", systemPopenFunction());
+    vm.registerBuiltinInModule(m, "system", systemSystemFunction());
     vm.registerBuiltinInModule(m, "urandom", [](VM&, CallArgs& a) -> Value {
         int n = (int)num(arg(a, 0, "n"));
         std::string out;

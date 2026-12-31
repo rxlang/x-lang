@@ -7,6 +7,8 @@
 
 namespace lax {
 
+static inline void initUnboundLocals(std::vector<Value>& locals, size_t from, size_t n);
+
 // 调用期间临时切换 VM 的 program 上下文，退出作用域自动恢复。
 // exec/eval 会动态编译新程序，而被调用的函数可能定义在另一个 IRProgram 中；
 // 此时 execute/bindArgs 必须使用函数所属程序的常量池与名字池。
@@ -800,8 +802,14 @@ Value VM::execute(Frame& frame) {
                         if (i < fn.local_names.size() && fn.local_names[i] != UINT32_MAX &&
                             fn.local_names[i] < names.size())
                             ln = names[fn.local_names[i]];
+                        int lineNo = 0;
+                        for (const auto& pos : fn.lineTable) {
+                            if (pos.ip <= frame.insnIp) lineNo = (int)pos.line;
+                            else break;
+                        }
                         throw RuntimeError(strfmt("UnboundLocalError: 局部变量 '", ln,
-                                                 "' 在赋值前被删除或访问"));
+                                                 "' 未绑定（第 ", lineNo,
+                                                 " 行：赋值前被引用，或已被 del 删除）"));
                     }
                     push(frame.locals[i]);
                     break;
@@ -1028,6 +1036,7 @@ Value VM::execute(Frame& frame) {
                     bodyFrame.fn = &bodyFn;
                     bodyFrame.module = frame.module;
                     bodyFrame.locals.resize(bodyFn.n_locals);
+                    initUnboundLocals(bodyFrame.locals, 0, bodyFn.n_locals);
                     bodyFrame.cells.resize(bodyFn.n_cells);
                     for (size_t i = 0; i < bodyFn.n_cells; i++) bodyFrame.cells[i] = Value(new CellObj());
                     bodyFrame.derefs = cells;
@@ -1043,6 +1052,7 @@ Value VM::execute(Frame& frame) {
                         if (ni == UINT32_MAX) continue;
                         const std::string& nm = names[ni];
                         Value v = bodyFrame.locals[i];
+                        if (v.isUnbound()) continue;   // 类体里未赋值的槽不作为成员
                         if (v.isObj() && v.u.obj->type == ObjType::Func)
                             cls->methods[internUid(nm)] = v;
                         else
@@ -1309,6 +1319,7 @@ Value VM::execute(Frame& frame) {
                         for (size_t i = 0; i < frame.locals.size(); i++) {
                             uint32_t ni = i < fn.local_names.size() ? fn.local_names[i] : UINT32_MAX;
                             if (ni == UINT32_MAX) continue;
+                            if (frame.locals[i].isUnbound()) continue;
                             d->set(Value(new StrObj(names[ni])), frame.locals[i]);
                         }
                         push(Value(d));
@@ -1984,6 +1995,13 @@ struct CallDepthGuard {
 };
 } // namespace
 
+// 局部变量槽初始化：除形参与待绑定槽外全部置未绑定哨兵。
+// 读取未赋值的局部变量因此报 UnboundLocalError（而不是静默拿到 None）。
+static inline void initUnboundLocals(std::vector<Value>& locals, size_t from, size_t n) {
+    if (locals.size() < n) locals.resize(n);
+    for (size_t i = from; i < n; i++) locals[i] = vunbound();
+}
+
 Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     if (!fn->fn) throw RuntimeError("无效的函数对象");
     if (callDepth >= MAX_CALL_DEPTH)
@@ -2000,6 +2018,7 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
         g->fn = fn;
         g->module = fn->module;
         g->locals.resize(irf.n_locals);
+        initUnboundLocals(g->locals, irf.n_params, irf.n_locals);
         for (size_t i = 0; i < irf.n_cells; i++) g->cells.push_back(Value(new CellObj()));
         g->derefs = fn->cells;   // 闭包自由变量
         bindArgs(g->locals, irf, fn->defaults, args, names());
@@ -2011,6 +2030,7 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     frame.fn = &irf;
     frame.module = fn->module;
     frame.locals.resize(irf.n_locals);
+    initUnboundLocals(frame.locals, irf.n_params, irf.n_locals);
     for (size_t i = 0; i < irf.n_cells; i++) frame.cells.push_back(Value(new CellObj()));
     if (!fn->cells.empty()) frame.derefs = fn->cells;
     bindArgs(frame.locals, irf, fn->defaults, args, names());
@@ -2301,6 +2321,7 @@ Value VM::callFast(FuncObj* fn, const Value* argv, size_t npos) {
     frame.module = fn->module;
     frame.locals.resize(irf.n_locals);
     const size_t np = irf.n_params;
+    initUnboundLocals(frame.locals, np, irf.n_locals);
     for (size_t i = 0; i < npos; i++) frame.locals[i] = argv[i];
     if (npos < np) {
         const size_t nDef = fn->defaults.size();
@@ -2471,6 +2492,7 @@ ModuleObj* VM::loadModule(uint32_t idx) {
     frame.fn = &prog->funcs[m.func_idx];
     frame.module = mod;
     frame.locals.resize(frame.fn->n_locals);
+    initUnboundLocals(frame.locals, 0, frame.fn->n_locals);
     for (size_t i = 0; i < frame.fn->n_cells; i++) frame.cells.push_back(Value(new CellObj()));
     if (isExcMark(execute(frame))) {
         // 模块体里 raise 且无人接：import 语句的调用方是解释器帧，
@@ -2566,6 +2588,7 @@ ModuleObj* VM::loadPkgModule(const std::string& name, const std::vector<uint8_t>
         frame.progRef = progPtr;
         frame.module = mod;
         frame.locals.resize(frame.fn->n_locals);
+        initUnboundLocals(frame.locals, 0, frame.fn->n_locals);
         for (size_t i = 0; i < frame.fn->n_cells; i++)
             frame.cells.push_back(Value(new CellObj()));
         if (isExcMark(execute(frame)))
@@ -2634,6 +2657,7 @@ Value VM::doExec(const Value& codeV, ModuleObj* globals) {
         frame.progRef = code->prog;   // 保持动态程序存活
         frame.module = mod;
         frame.locals.resize(frame.fn->n_locals);
+        initUnboundLocals(frame.locals, 0, frame.fn->n_locals);
         for (size_t i = 0; i < frame.fn->n_cells; i++)
             frame.cells.push_back(Value(new CellObj()));
         result = execute(frame);
@@ -2676,6 +2700,7 @@ void VM::run(const IRProgram& program) {
     frame.fn = &program.funcs[program.main_func];
     frame.module = mainMod;
     frame.locals.resize(frame.fn->n_locals);
+    initUnboundLocals(frame.locals, 0, frame.fn->n_locals);
     for (size_t i = 0; i < frame.fn->n_cells; i++)
         frame.cells.push_back(Value(new CellObj()));
     Value r = execute(frame);

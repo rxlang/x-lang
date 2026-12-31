@@ -2421,6 +2421,48 @@ const std::unordered_map<std::string, NativeMethod>& genMethods() {
     return m;
 }
 
+// 严格 UTF-8 校验：返回 false 时 badPos 为第一个非法字节的偏移。
+// 文本模式读文件必须过这一关——否则文本 API 会把二进制内容当普通字符串
+// 交出去，len/切片按"码点"计数得到不可用的乱码，且没有任何提示。
+static bool utf8Validate(const std::string& s, size_t& badPos) {
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { i++; continue; }
+        int need = 0;
+        if (c >= 0xC2 && c <= 0xDF) need = 1;
+        else if (c >= 0xE0 && c <= 0xEF) need = 2;
+        else if (c >= 0xF0 && c <= 0xF4) need = 3;
+        else { badPos = i; return false; }
+        if (i + (size_t)need >= n) { badPos = i; return false; }
+        for (int k = 1; k <= need; k++) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) { badPos = i; return false; }
+        }
+        // 过长编码与代理区（U+D800..DFFF）也是非法 UTF-8
+        if (c == 0xE0 && (unsigned char)s[i + 1] < 0xA0) { badPos = i; return false; }
+        if (c == 0xED && (unsigned char)s[i + 1] > 0x9F) { badPos = i; return false; }
+        if (c == 0xF0 && (unsigned char)s[i + 1] < 0x90) { badPos = i; return false; }
+        if (c == 0xF4 && (unsigned char)s[i + 1] > 0x8F) { badPos = i; return false; }
+        i += (size_t)need + 1;
+    }
+    return true;
+}
+
+// 文本模式读写回报：解码失败时给出文件名、字节偏移与首字节，并提示二进制模式。
+static void checkTextUtf8(VM& vm, const FileObj* f, const std::string& data, long baseOffset) {
+    size_t bad = 0;
+    if (utf8Validate(data, bad)) return;
+    unsigned char b = bad < data.size() ? (unsigned char)data[bad] : 0;
+    char hexbuf[16];
+    snprintf(hexbuf, sizeof hexbuf, "0x%02X", (unsigned)b);
+    vm.runtimeError(strfmt(
+        "UnicodeDecodeError: 文本模式按 UTF-8 解码失败（文件 '", f->path, "'，字节偏移 ",
+        baseOffset + (long)bad, "，首字节 ", hexbuf,
+        "）；二进制数据请用 open(path, \"rb\") 读取为 bytearray"));
+}
+
 // 文本模式 read(n)：按 UTF-8 码点读取 n 个字符（不截断多字节字符）
 static std::string readTextChars(FILE* fp, size_t n) {
     std::string out;
@@ -2458,29 +2500,37 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
             bool bin = f->mode.find('b') != std::string::npos;
             if (a.get("size", 0, Value()).isInt()) {
                 size_t n = (size_t)a.get("size", 0, Value()).u.i;
-                if (!bin)
-                    return Value(makeStr(readTextChars(f->fp, n)));
+                if (!bin) {
+                    long base = ftell(f->fp);
+                    std::string t = readTextChars(f->fp, n);
+                    checkTextUtf8(vm, f, t, base >= 0 ? base : 0);
+                    return Value(makeStr(t));
+                }
                 std::string buf(n, '\0');
                 size_t got = n ? fread(&buf[0], 1, n, f->fp) : 0;
                 buf.resize(got);
                 return makeFileBytes(buf);
             }
+            long base = ftell(f->fp);
             std::string out;
             char buf[4096];
             size_t n;
             while ((n = fread(buf, 1, sizeof buf, f->fp)) > 0) out.append(buf, n);
+            if (!bin) checkTextUtf8(vm, f, out, base >= 0 ? base : 0);
             return bin ? makeFileBytes(out) : Value(makeStr(out));
         }},
         {"readline", [makeFileBytes](VM& vm, Value self, CallArgs&) -> Value {
             auto* f = self.as<FileObj>();
             if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             bool bin = f->mode.find('b') != std::string::npos;
+            long base = ftell(f->fp);
             std::string line;
             int c = 0;
             while ((c = fgetc(f->fp)) != EOF) {
                 line += (char)c;
                 if (c == '\n') break;
             }
+            if (!bin) checkTextUtf8(vm, f, line, base >= 0 ? base : 0);
             return bin ? makeFileBytes(line) : Value(makeStr(line));
         }},
         {"readlines", [makeFileBytes](VM& vm, Value self, CallArgs&) -> Value {
@@ -2489,15 +2539,21 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
             bool bin = f->mode.find('b') != std::string::npos;
             auto* r = new ListObj();
             std::string line;
+            long lineStart = ftell(f->fp);
             int c;
             while ((c = fgetc(f->fp)) != EOF) {
                 line += (char)c;
                 if (c == '\n') {
+                    if (!bin) checkTextUtf8(vm, f, line, lineStart >= 0 ? lineStart : 0);
                     r->items.push_back(bin ? makeFileBytes(line) : Value(makeStr(line)));
                     line.clear();
+                    lineStart = ftell(f->fp);
                 }
             }
-            if (!line.empty()) r->items.push_back(bin ? makeFileBytes(line) : Value(makeStr(line)));
+            if (!line.empty()) {
+                if (!bin) checkTextUtf8(vm, f, line, lineStart >= 0 ? lineStart : 0);
+                r->items.push_back(bin ? makeFileBytes(line) : Value(makeStr(line)));
+            }
             return Value(r);
         }},
         {"write", [](VM& vm, Value self, CallArgs& a) -> Value {
@@ -5056,6 +5112,7 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
             if (src.isObj() && src.u.obj->type == ObjType::File) {
                 auto* f = src.as<FileObj>();
                 if (f->closed || !f->fp) return false;
+                long base = ftell(f->fp);
                 std::string line;
                 int c;
                 while ((c = fgetc(f->fp)) != EOF) {
@@ -5063,6 +5120,7 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
                     if (c == '\n') break;
                 }
                 if (line.empty() && c == EOF) return false;
+                checkTextUtf8(vm, f, line, base >= 0 ? base : 0);
                 out = Value(makeStr(line));
                 hasValue = true;
                 return true;
@@ -5646,6 +5704,8 @@ static const ExcClsDef kExcClasses[] = {
     {"KeyError", "LookupError"},
     {"TypeError", "Exception"},
     {"ValueError", "Exception"},
+    {"UnicodeError", "ValueError"},
+    {"UnicodeDecodeError", "UnicodeError"},
     {"NameError", "Exception"},
     {"UnboundLocalError", "NameError"},
     {"AttributeError", "Exception"},

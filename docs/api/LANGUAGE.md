@@ -19,7 +19,7 @@ if True:
 
 ### 1.2 标识符与关键字
 
-标识符由字母、下划线开头，可包含数字与下划线。
+标识符由 ASCII 字母或下划线开头，后续只允许 ASCII 字母、数字与下划线（`[A-Za-z_][A-Za-z0-9_]*`）。**中文等非 ASCII 字符不能用作标识符、属性名或字段名**，编译时报「不支持的字符 '…'（U+XXXX）：标识符仅支持 ASCII 字母、数字与下划线」；字符串、注释与输出文本不受此限。属性名同样必须是 ASCII 标识符。
 
 关键字：
 
@@ -57,9 +57,13 @@ c = """三引号
 d = r"\d+"                      # 原始串，不转义
 e = f"Hello, {name}! {1+2}"     # 插值串，{} 内为表达式
 g = rf"\d+={n}"                 # 原始插值串（rf / fr 均可）
+h = `反引号字符串`               # 第三种引号：普通字符串，不是 shell 调用
+t = `id-${string}`              # 含 ${...} 时是模板字面量类型（见类型系统）
 ```
 
 支持常见转义：`\n`、`\t`、`\r`、`\\`、`\"`、`\'` 等。字符串按 UTF-8 Unicode 字符计长、下标与切片（`len("你好") == 2`、`"你好世界"[::-1] == "界世好你"`）；`bytearray` / `bytes` 按字节语义。
+
+反引号字符串与单/双引号同为字符串字面量，只是第三种引号写法；**它不是 shell 调用，也不做命令替换**。反引号内不做 `{}` 插值；当内容含 `${...}` 时按模板字面量类型处理（如 ``q: `id-${string}` = "id-1"``），在表达式位置求值为类型描述串；`${` 缺少匹配 `}` 时编译错误定位在 `${` 所在行列（报「插值未闭合」）。普通单/双引号字符串中的 `${` 是普通文本，原样保留、不触发插值——插值只有 `f"..."` / `rf"..."` 的 `{}` 形式。
 
 ### 1.5 字面量容器
 
@@ -84,7 +88,7 @@ obj = Object { name: "test", nested: [1, 2] }
 | `list` | 列表（可变） | `[1, 2]` |
 | `tuple` | 元组（不可变） | `(1, 2)` |
 | `set` | 集合 | `{1, 2}` |
-| `dict` | 字典（保序） | `{"a": 1}` |
+| `dict` | 字典（键顺序不承诺） | `{"a": 1}` |
 | `range` | 整数序列 | `range(5)`、`range(1, 10, 2)` |
 | `bytearray` | 字节数组（可变，元素 `0..255`） | `bytearray(8)`、`bytearray("hi")` |
 | `bytes` | 字节序列（不可变） | `bytes([65, 66])` |
@@ -251,11 +255,14 @@ del a, b[0]              # 一次删多个目标，从左到右
 
 - 属性删除走 `delAttr`：实例属性、模块属性、类属性/方法都能删；删不到抛 `AttributeError`。
 - 下标删除走 `delIndex`：列表（下标/切片）、字典；自定义类型实现 `__delitem__(self, k)` 即可支持 `del obj[k]`。
-- 名字删除只作用于**全局绑定**（模块级变量）：删掉后再读该名字按 `NameError` 处理。
-  局部变量是栈槽，`del 局部变量` 编译期报错：`del 暂不支持删除局部变量 'x'`。
+- 名字删除作用于**全局绑定**（模块级变量）：删掉后再读该名字按 `NameError` 处理。
+- 局部变量同样支持 `del`：删除后该槽位回到未绑定状态，再次读取抛 `UnboundLocalError`（带变量名与行号）。
+- 闭包捕获的局部变量（Cell）不支持 `del`，由编译期拒绝。
 - 内建 `delattr(obj, "name")` 与 `del obj.name` 完全等价。
 
 ### 4.6 断言与作用域
+
+读取尚未赋值的局部变量不会得到 `None`，而是抛 `UnboundLocalError`（`NameError` 子类），消息包含变量名与出错行号；解释器与 JIT 行为一致。常见触发：函数内先引用后赋值（`g = g + 1`）、分支未覆盖、`del` 之后再次读取。
 
 ```python
 assert x >= 0, "x must be non-negative"   # 失败抛 AssertionError（可捕获）
@@ -746,10 +753,13 @@ Exception ├ ArithmeticError ── ZeroDivisionError / OverflowError
           ├ LookupError ────── IndexError / KeyError
           ├ RuntimeError ───── NotImplementedError / RecursionError
           ├ OSError ────────── IOError
-          └ TypeError / ValueError / NameError / AttributeError /
-            AssertionError / ImportError / StopIteration /
-            KeyboardInterrupt / SystemExit
+          ├ ValueError ─────── UnicodeError ── UnicodeDecodeError
+          ├ NameError ──────── UnboundLocalError
+          └ TypeError / AttributeError / AssertionError / ImportError /
+            StopIteration / KeyboardInterrupt / SystemExit
 ```
+
+文本模式下读取非法 UTF-8 抛出 `UnicodeDecodeError`（属 `UnicodeError` / `ValueError`）。
 
 异常对象接口：`str(e)` → 消息、`repr(e)` → `ValueError('坏值')`、
 `e.type` / `e.message` / `e.args`、`type(e)` → 异常类、`isinstance(e, ValueError)`。

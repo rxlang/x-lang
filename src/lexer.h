@@ -33,6 +33,7 @@ struct Token {
     // STRING
     std::string strVal;    // 解码后的内容
     bool raw = false, fstring = false;
+    bool tmpl = false;     // 反引号字符串（类型位置含 ${} 时为模板字面量类型）
     std::vector<FStrSeg> fsegs;
 
     std::string typeName() const {

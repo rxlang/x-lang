@@ -435,6 +435,50 @@ XEN_GITEE_TOKEN（发对应平台 release）。CI 环境自动读取 GITHUB_REPO
 注意: 命令经 shell 解释，勿直接拼接不受信任的输入。)HELP"
     },
     {
+        "system.system",
+        "system.system(cmd) -> int",
+        "经 shell 执行命令并返回退出码（0 成功）；os.system 等价",
+        0,
+        R"HELP(system.system — 执行 shell 命令并返回退出码
+
+用法:
+  system.system(cmd) -> int
+  os.system(cmd) -> int          # 同一函数的别名
+
+参数（仅位置参数）:
+  cmd    要交给 /bin/sh -c 执行的命令字符串（必填，非空）
+
+返回:
+  退出码 int：进程正常结束返回其退出码（0 表示成功）；
+  被信号终止返回 128+信号值；无法启动返回 -1。
+
+错误用法:
+  system.system()              → TypeError: 用法 system.system(cmd) -> int
+  system.system(cmd="echo hi") → TypeError: system.system 仅接受位置参数
+  system.system("")            → ValueError: system.system 的 cmd 不能为空
+
+示例:
+  if os.system("true") == 0:
+      print("ok")
+  code = system.system("exit 3")    # 3
+
+另见: system.popen 可读取命令输出 / 写入 stdin。
+注意: 命令经 shell 解释，勿直接拼接不受信任的输入。)HELP"
+    },
+    {
+        "os.system",
+        "os.system(cmd) -> int",
+        "system.system 的别名：执行 shell 命令并返回退出码",
+        0,
+        R"HELP(os.system — 执行 shell 命令并返回退出码
+
+用法:
+  os.system(cmd) -> int
+
+等价于 system.system(cmd)：经 /bin/sh -c 执行命令，返回退出码 int（0 成功）。
+详见 xen help system.system。若需读取命令 stdout，用 system.popen / os.popen。)HELP"
+    },
+    {
         "openssl.hash",
         "openssl.hash(data, alg=\"sha256\") -> str",
         "计算十六进制摘要；第一参是数据，第二参才是算法名",

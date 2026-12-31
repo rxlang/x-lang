@@ -1249,7 +1249,7 @@ AST* Parser::parsePostfix() {
             if (opt && checkOp("(")) { parseCall(true); continue; }
             if (opt && checkOp("[")) { parseSubscript(true); continue; }
             // 属性名允许关键字（如 re.match、obj.in）
-            if (cur().type != TokType::NAME) err("期望属性名");
+            if (cur().type != TokType::NAME) err("期望属性名（须为 ASCII 标识符）");
             Token name = cur();
             pos++;
             Attribute* n = make<Attribute>();
@@ -1292,6 +1292,64 @@ AST* Parser::parseSubexpr(const std::string& src, int line, int col) {
     } catch (XError& e) {
         throw;
     }
+}
+
+TypeTemplate* Parser::parseTypeTemplate(const Token& t) {
+    TypeTemplate* tt = make<TypeTemplate>();
+    const std::string& s = t.strVal;
+    // 源码位置：t.line/t.col 是开引号位置，内容第一个码点在 col+1；
+    // 逐码点推进并在换行处重置列，保证多行反引号里的 `${` 也指到准确行列。
+    auto posAt = [&](size_t idx, int& ln, int& cl) {
+        ln = t.line;
+        cl = t.col + 1;
+        for (size_t k = 0; k < idx && k < s.size(); k++) {
+            unsigned char c = (unsigned char)s[k];
+            if (c == '\n') { ln++; cl = 1; }
+            else if ((c & 0xC0) != 0x80) cl++;
+        }
+    };
+    std::string buf;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '$' && i + 1 < s.size() && s[i + 1] == '{') {
+            int line = 1, col = 1;
+            posAt(i, line, col);
+            tt->literals.push_back(buf);
+            buf.clear();
+            size_t exprStart = i + 2;
+            std::string inner;
+            i += 2;
+            int depth = 0;
+            bool closed = false;
+            for (; i < s.size(); i++) {
+                if (s[i] == '{') depth++;
+                else if (s[i] == '}') {
+                    if (depth == 0) { closed = true; break; }
+                    depth--;
+                }
+                inner += s[i];
+            }
+            if (!closed) {
+                throw XError(strfmt(filename, ":", line, ":", col,
+                                    ": 插值未闭合：'${' 缺少匹配的 '}'"),
+                             filename, line, col);
+            }
+            if (inner.empty()) {
+                throw XError(strfmt(filename, ":", line, ":", col, ": 插值表达式为空"),
+                             filename, line, col);
+            }
+            int eline = 1, ecol = 1;
+            posAt(exprStart, eline, ecol);
+            tt->types.push_back(parseSubexpr(inner, eline, ecol));
+            continue;
+        }
+        buf += s[i];
+    }
+    tt->literals.push_back(buf);
+    return tt;
+}
+
+AST* Parser::parseTemplateLiteral(const Token& t) {
+    return parseTypeTemplate(t);
 }
 
 AST* Parser::parseFString(const Token& tok) {
@@ -1340,31 +1398,10 @@ AST* Parser::parseAtom() {
     }
     if (t.type == TokType::STRING) {
         if (t.fstring) { pos++; return parseFString(t); }
-        // 反引号模板（含 ${}）→ 模板字面量类型
-        if (t.strVal.find("${") != std::string::npos) {
-            TypeTemplate* tt = make<TypeTemplate>();
+        // 反引号模板（含 ${}）→ 模板字面量类型；普通字符串里的 `${` 就是字面量
+        if (t.tmpl && t.strVal.find("${") != std::string::npos) {
             pos++;
-            const std::string& s = t.strVal;
-            std::string buf;
-            for (size_t i = 0; i < s.size(); i++) {
-                if (s[i] == '$' && i + 1 < s.size() && s[i + 1] == '{') {
-                    tt->literals.push_back(buf);
-                    buf.clear();
-                    std::string inner;
-                    i += 2;
-                    int depth = 0;
-                    for (; i < s.size(); i++) {
-                        if (s[i] == '{') depth++;
-                        else if (s[i] == '}') { if (depth == 0) break; depth--; }
-                        inner += s[i];
-                    }
-                    tt->types.push_back(parseSubexpr(inner, t.line, t.col));
-                    continue;
-                }
-                buf += s[i];
-            }
-            tt->literals.push_back(buf);
-            return tt;
+            return parseTemplateLiteral(t);
         }
         Constant* n = make<Constant>();
         n->value = t.strVal;
@@ -1873,33 +1910,12 @@ AST* Parser::parseTypePrimary() {
         expectOp(")");
         return t;
     }
-    // 模板字面量类型 `a${T}b`
-    if (cur().type == TokType::STRING && cur().text.find('$') != std::string::npos &&
-        !cur().text.empty()) {
-        // 反引号内容含 ${}——解析
-        const std::string& s = cur().strVal;
+    // 模板字面量类型 `a${T}b`（仅反引号字符串；未闭合的 `${` 报在其所在行列）
+    if (cur().type == TokType::STRING && cur().tmpl &&
+        cur().strVal.find("${") != std::string::npos) {
+        Token t = cur();
         pos++;
-        TypeTemplate* tt = make<TypeTemplate>();
-        std::string buf;
-        for (size_t i = 0; i < s.size(); i++) {
-            if (s[i] == '$' && i + 1 < s.size() && s[i + 1] == '{') {
-                tt->literals.push_back(buf);
-                buf.clear();
-                std::string inner;
-                i += 2;
-                int depth = 0;
-                for (; i < s.size(); i++) {
-                    if (s[i] == '{') depth++;
-                    else if (s[i] == '}') { if (depth == 0) break; depth--; }
-                    inner += s[i];
-                }
-                tt->types.push_back(parseSubexpr(inner, cur().line, cur().col));
-                continue;
-            }
-            buf += s[i];
-        }
-        tt->literals.push_back(buf);
-        return tt;
+        return parseTypeTemplate(t);
     }
     // 字面量类型
     if (cur().type == TokType::STRING) {
