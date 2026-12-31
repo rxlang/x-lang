@@ -71,6 +71,8 @@
 
 `KEYWORDS` 表在 `lexer.cpp` 中以字符串数组定义，`isKeyword()` 线性查找。词法层不把关键字单独分类，Parser 用 `checkName()` / `matchName()` 按文本识别。
 
+**上下文关键字**：`macro` / `extend` 不在 `KEYWORDS` 中，而是语句起始形式的上下文关键字（可作变量、参数、类字段、方法名、属性键、字符串键与标签）。`parseStmt` 在语句开头用 `looksLikeMacroDef()`（`macro` 后接 NAME 再后接 `(`）与 `looksLikeExtendDef()`（行内顶层 `:` 之前有目标表达式，遇 `=` `,` `;` 或换行即判否）前瞻决定是否进入宏 / 扩展块解析，避免把 `macro = 1`、`extend(1)`、`extend:` 标签误判为定义。
+
 ## 2. 语法分析（Parser）
 
 ### 2.1 实现方式
@@ -98,7 +100,7 @@
 | `parseImport()` | `import` / `from ... import`，支持相对形式前导点（`.m` / `..pkg.m`）与 `import *` |
 | `parseReturn/Assert/GlobalNonlocal()` | 返回、断言、作用域声明 |
 
-新特性语句：`parseGo()`、`parseDefer()`、`parseSelect()`、`parseSwitch()`、`parseTypeAlias()`、`parseConceptDef()`、`parseConstexprDecl()`、`parseComprehensions()`。
+新特性语句：`parseGo()`、`parseDefer()`、`parseSelect()`、`parseSwitch()`、`parseTypeAlias()`、`parseConceptDef()`、`parseConstexprDecl()`、`parseComprehensions()`、`parseMacroDef()`（`macro name(...):` 语句起始上下文关键字，产出 `MacroDef`）、`parseExtendDef()`（`extend Type:` 语句起始上下文关键字，块内只允许 `def`，产出 `ExtendDef`）。
 
 ### 2.3 表达式优先级链
 

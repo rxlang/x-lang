@@ -1,6 +1,6 @@
 # 标准库与能力层实现
 
-对应源码：`src/stdlib.cpp`、`src/builtins.cpp`、`src/sqlmod.cpp`、`src/pegmod.cpp`、`src/quotemod.cpp`、`src/cordismod.cpp`、`src/utilmod.cpp`、`src/proxymod.cpp`、`src/buildgraphmod.cpp`、`src/sourcemapmod.cpp`、`third_party/nlohmann/json.hpp`、`third_party/xhash/xhash.h`。对外接口见 [标准库 API](../api/STDLIB.md)。
+对应源码：`src/stdlib.cpp`、`src/builtins.cpp`、`src/systemmod.cpp`、`src/sqlmod.cpp`、`src/pegmod.cpp`、`src/quotemod.cpp`、`src/cordismod.cpp`、`src/utilmod.cpp`、`src/proxymod.cpp`、`src/buildgraphmod.cpp`、`src/sourcemapmod.cpp`、`src/native_builtins.cpp`、`src/native/`、`third_party/nlohmann/json.hpp`、`third_party/xhash/xhash.h`。对外接口见 [标准库 API](../api/STDLIB.md)。
 
 ## 1. 设计动机
 
@@ -8,7 +8,7 @@
 
 后续愿望清单能力层把可导入模块名扩展到 **40 个**：在 30 个基础上新增 `os.path` 别名、`urllib` 顶层模块，以及 7 个能力模块 `peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（别名 `incremental`）、`sourcemap`。实现要点见本文 §8。
 
-再往后补上 `cmd`（全局指令管理，读写 `$X_HOME/cmds.json`），可导入模块名共 **41 个**。
+再往后补上 `cmd`（全局指令管理，读写 `$X_HOME/cmds.json`）、`system`（进程调用），以及与 `xen` 一体编译的三个内嵌原生库 `fiso` / `socket` / `openssl`，当前可导入模块名共 **45 个**（43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名）。
 
 ## 2. 单文件库选型
 
@@ -41,9 +41,9 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
 }
 ```
 
-`createExtendedModule`（stdlib.cpp）按名字分派到 23 个 `modXxx(vm)` 创建函数，每个函数用 `vm.registerBuiltinInModule(m, name, fn)` 注册 native 函数。`createBuiltinModule`（builtins.cpp）随后分派能力层与语言内核模块：`peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph`（`incremental` 同实现，模块名不同）/ `sourcemap`，以及 `os.path` 子对象、`urllib` 顶层转发等。`VM::builtinModule` 负责惰性创建与缓存（引用计数 + 模块表）。
+`createExtendedModule`（stdlib.cpp）按名字分派到 23 个满血顶层标准库模块（另有 `os.path` / `urllib.parse` 两个子模块名，合计 25 个分支），每个函数用 `vm.registerBuiltinInModule(m, name, fn)` 注册 native 函数。`createBuiltinModule`（builtins.cpp）随后分派能力层与语言内核模块：`peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph`（`incremental` 同实现，模块名不同）/ `sourcemap`，以及 `system` 进程调用、`cmd` 全局指令管理、`os.path` 子对象、`urllib` 顶层转发等。`VM::builtinModule` 负责惰性创建与缓存（引用计数 + 模块表）；`fiso` / `socket` / `openssl` 三个内嵌原生库由 `native_builtins.cpp` 的 `registerNativeBuiltin(vm, name)` 直接注册（`src/native/` 的实现经 `xwrap.hpp` 包装为宿主 `NativeFunction`，表格 `native_usage_table.h` 与 `cli_text.h` 共用同一张 `xen help` 用法表）。
 
-编译器侧 `isBuiltinModuleName` 维护 42 个内置模块名清单，`import urllib.parse` 走 `IRMOD_BUILTIN`；`urllib.parse` 绑定名为 `urllib`，故 `modUrllib` 返回的模块暴露 `.parse` 子模块属性；`import os.path` 同理绑定 `os` 并暴露 `.path`。
+编译器侧 `isBuiltinModuleName` 维护 45 个内置模块名清单（43 个顶层 + `os.path` / `urllib.parse`），`import urllib.parse` 走 `IRMOD_BUILTIN`；`urllib.parse` 绑定名为 `urllib`，故 `modUrllib` 返回的模块暴露 `.parse` 子模块属性；`import os.path` 同理绑定 `os` 并暴露 `.path`。
 
 ## 4. "类"式对象的实现（不改动对象模型）
 

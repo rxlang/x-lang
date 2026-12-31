@@ -214,6 +214,18 @@ const NativeMethod* methodByUid(ObjType t, uint32_t uid);
 标量类型（int/float）的方法在 `loadAttr()` 中特判（`ObjType::Int/Float` 返回
 `nullptr`，走标量分支），方法如 `bit_length()`、`is_integer()`。
 
+**扩展方法槽（`extend`）**：每个类型的方法查找还会检查 `VM::extMethods` 槽——键为
+`typeKeyOf(obj)`（内建类型为 `ObjType` 小整数，用户类为类指针 `| 1<<63`）→ `uid → FuncObj`。
+`extend Type:` 在编译期通过 `OP_SET_ATTRS` kind 2 注册，调用按整数 uid + 类型 id O(1) 命中，
+不扫字符串；实例沿 `cls->bases` 查一次基类扩展槽（有限 hop）。`OP_LOAD_METHOD_SOFT`
+（UFCS）先查常规方法表与 `extMethods`，未命中才回退全局同名函数。
+
+**属性元表**：`OP_SET_ATTRS` 把属性装饰器写入 `FuncObj::metaAttrs` / `ClassObj::metaAttrs` /
+字段元表。对外查询由 `metaDictValue`（字典拷贝）、`fieldMetaDictValue(cls)`（字段名 → 字典）、
+`methodMetaDictValue(cls, &vm)`（方法名 → 字典，直接查方法表与 `extMethods` 槽、不扫字符串）
+实现；函数 / 类读 `__attrs__`，类字段读 `__field_attrs__`，方法读 `__method_attrs__`，
+实例与绑定方法自动转发到类 / 函数元表，并出现在 `dir()` 中。
+
 ## 7. 调用协议
 
 ```cpp
@@ -256,12 +268,13 @@ vm.builtins["int"]   = builtinTypeClass(ObjType::Int);
 
 ## 9. 内置模块注册
 
-`createBuiltinModule(vm, name)` 按模块名创建 `ModuleObj` 并注册函数。当前共 42 个内置模块名：
+`createBuiltinModule(vm, name)` 按模块名创建 `ModuleObj` 并注册函数。当前共 45 个内置模块名（43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名）：
 
 - 基础/内核模块（`sys` / `os` / `os.path` / `math` / `json` / `time` / `random` / `re` / `argparse` / `ast` / `tokenize` / `cmd`）在 `builtins.cpp`；`system`（`popen`）在 `systemmod.cpp`；
 - 满血模块（`hashlib` / `base64` / `binascii` / `uuid` / `urllib` / `urllib.parse` / `pathlib` / `collections` / `itertools` / `datetime` …）在 `stdlib.cpp`；
 - `sql` / `registry` 在 `sqlmod.cpp`；
-- 能力层 `peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph`（`incremental` 别名）/ `sourcemap` 分别在 `pegmod.cpp` / `quotemod.cpp` / `cordismod.cpp` / `utilmod.cpp` / `proxymod.cpp` / `buildgraphmod.cpp` / `sourcemapmod.cpp`。
+- 能力层 `peg` / `quote` / `cordis` / `util` / `proxy` / `buildgraph`（`incremental` 别名）/ `sourcemap` 分别在 `pegmod.cpp` / `quotemod.cpp` / `cordismod.cpp` / `utilmod.cpp` / `proxymod.cpp` / `buildgraphmod.cpp` / `sourcemapmod.cpp`；
+- 内嵌原生库 `fiso` / `socket` / `openssl` 由 `native_builtins.cpp` 注册（实现位于 `src/native/`），无需 `xen add`。
 
 实现要点见 [标准库与能力层实现](STDLIB.md)。类式 API 统一采用 `InstanceObj` + `shared_ptr` 状态 + 闭包捕获，不新增 `ObjType`，与 JIT 解耦。
 

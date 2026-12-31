@@ -81,6 +81,8 @@ for (;;) {
   接不住才走 `propagateExc()` 向上传播，**不再 throw**；
 - `OP_RETURN`：先执行 `frame.defers`（LIFO），再返回值；
 - `OP_IMPORT_*`：加载模块并压栈/取属性；
+- `OP_SET_ATTRS`：按 kind 分派——0 写函数 / 类元表，1 写类字段元表（额外从栈取字段名），2 把扩展方法注册进目标类型的方法槽；扩展槽重复或与类方法 / 内建方法同名时运行期拒绝覆盖并抛 `扩展方法冲突`（编译期已判定的冲突不会走到这里）；
+- `OP_LOAD_METHOD_SOFT`：UFCS 方法槽优先——`opLoadMethod(f, nameIdx, /*soft=*/true)` 先在类方法 / 扩展槽 / 内建方法中按整数 uid + 类型 id 查找，命中按方法调用，未命中回退为全局同名函数并把接收者作为首参；
 - 新特性指令见 [并发实现](CONCURRENCY.md)。
 
 ## 3. 调用

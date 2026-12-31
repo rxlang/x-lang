@@ -23,6 +23,9 @@
 ```
 compileSource
   ├─ Lexer::tokenize() → Parser::parseModule() → AST
+  ├─ expandMacros(mod)         编译期 AST→AST 卫生宏展开（先于作用域分析）
+  ├─ checkExpansionConflicts(mod)  宏 / extend / 属性元表编译期冲突检查
+  ├─ desugarUFCS(mod)          给顶层函数同名调用打 Call.ufcs 标记
   ├─ buildCtxTree(mod)       构建函数上下文树
   ├─ collectScopes(node, ctx) 收集作用域
   ├─ resolveScope(ctx)        解析变量归属（Local/Cell/Free/Global/Builtin）
@@ -153,7 +156,7 @@ struct Gen {
 
 ### 5.4 import 处理
 
-`isBuiltinModuleName()` 判断 42 个内置模块名；文件模块按源码位置查找并调用 `compileModuleSource()`，结果缓存于 `moduleCache`（path → func idx）与 `moduleNameCache`（name → func idx，相对名以「起点目录 + 原名」为键避免同名串扰）。编译期把 AST 节点映射到模块表索引，生成 `OP_IMPORT_MODULE`（u32 module_idx）、`OP_IMPORT_ATTR`（u32 name_idx）与 `OP_IMPORT_STAR`（u32 module_idx）。
+`isBuiltinModuleName()` 判断 45 个内置模块名（43 个顶层 + `os.path` / `urllib.parse`）；文件模块按源码位置查找并调用 `compileModuleSource()`，结果缓存于 `moduleCache`（path → func idx）与 `moduleNameCache`（name → func idx，相对名以「起点目录 + 原名」为键避免同名串扰）。编译期把 AST 节点映射到模块表索引，生成 `OP_IMPORT_MODULE`（u32 module_idx）、`OP_IMPORT_ATTR`（u32 name_idx）与 `OP_IMPORT_STAR`（u32 module_idx）。
 
 **解析算法（2.6 / 4.4 包模型）**：
 
@@ -232,6 +235,12 @@ STORE_ATTR name
 - **动态建类**：`type(name, bases, dict)` 由内建函数在运行时创建 `ClassObj`（见 [对象模型](OBJECTS.md) §8）；
 - **位置表**：`markPos()` 在每个语句/表达式起始记录 `IRPos{ip,line,col,endLine,endCol}`（与上一项同行列去重），生成结束写入 `IRFunc::lineTable`，供反汇编、运行时错误范围与 sourcemap 使用。
 
+### 5.10 宏展开、属性元表与扩展方法
+
+- **卫生宏（`expandMacros`）**：在 `buildCtxTree` 之前执行。先收集模块顶层 `MacroDef`（重复定义报 `编译期展开冲突`），再逐语句 / 表达式匹配调用并做 AST → AST 替换：形参替换为实参 AST（`cloneAST`），宏体内新绑定的本地名（赋值目标、`for` 变量、内层 `def` / `class`、`except` / `with` / 推导式绑定等，排除形参）按 gensym 风格重命名为唯一名字；宏体为单条 `return expr` 时作为表达式宏。宏可调用其他宏，但 `active` 栈检测到直接 / 间接递归即报冲突；展开深度上限 16；宏自身不生成运行时绑定。展开结果直接参与后续作用域 / 闭包 / 命名检查。
+- **属性元表（`emitAttrMeta` / `emitFieldAttrs`）**：`isMetadataAttr` 识别 `@route` / `@inject` / `@serialize` / `@meta` / `@attr(...)`（无参值 `True`，`@attr(name, value)` 与 `@attr(name=value)` 等价），其余装饰器走原运行时装饰链。编译期用 `isReservedMetaKey` 拒绝 `__x__` 形式的保留键并检查同一目标重复键（均 `errConflict`）；随后生成 `OP_SET_ATTRS`（kind 0=函数 / 类，kind 1=类字段并附带字段名），由 VM 写入 `__attrs__` / `__field_attrs__`。类体方法装饰器分别写入 `__method_attrs__`。
+- **扩展方法与 UFCS（`ExtendDef` / `desugarUFCS`）**：`ExtendDef` 块内只允许 `FunctionDef`（其它语句编译期报错）；每个方法先生成为普通函数，再用 `OP_SET_ATTRS` kind 2 把 `(类型对象, 方法名, 方法函数)` 注册进类型方法槽（内建类型由 `builtinTypeIdByName` 得小整数 id，用户类按类指针标记；子类实例继承基类扩展方法）。`checkExpansionConflicts` 编译期拒绝同一目标重复注册、与已有类方法（含基类）或内建类型方法同名（`errConflict`）；目标无法静态解析时（如 `type()` 动态类）由 VM 在 `OP_SET_ATTRS` 运行期拒绝并抛 `扩展方法冲突`。`desugarUFCS` 只给「模块顶层存在同名函数」的 `x.f(...)` 置 `Call.ufcs`（不删除调用、不改实参）；`genExpr` 据此发射 `OP_LOAD_METHOD_SOFT`，`*args` 展开路径（`expandLast`）保持普通 `OP_LOAD_METHOD`。详见 [FEATURES §12](../FEATURES.md#12-属性--卫生宏--方法扩展已落地)。
+
 ## 6. 常量折叠与优化
 
 - `constFoldExpr()` / `constFoldExprWithArgs()` 对二元/一元运算的字面量表达式做编译期求值；
@@ -251,3 +260,5 @@ STORE_ATTR name
 - `lineTable`：`(code_offset, line)` 行号表，仅行号变化时记录。
 
 `IRClass` 保存接口名、类级变量注解与文档字符串。这些数据供运行时反射（`__doc__`、`__annotations__` 等）使用。
+
+属性元表不占用 IR 字段：它由 `OP_SET_ATTRS` 在运行时写入对象元表（`__attrs__` / `__field_attrs__` / `__method_attrs__`），与上述 IR 反射元数据一起构成完整反射面。

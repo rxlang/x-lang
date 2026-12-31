@@ -53,11 +53,14 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 1. `Lexer::tokenize()` 产生 token；
 2. `Parser::parseModule()` 产生 AST；
-3. `buildCtxTree()` / `collectScopes()` / `resolveScope()` 建立函数上下文与作用域树；
-4. `assignIRIndices()` 给函数/类分配 IR 索引；
-5. `genFunction()` 逐函数生成字节码；
-6. `optimize()` 做跳转链合并；
-7. 返回 `IRProgram`。
+3. `expandMacros()` 编译期 AST → AST 卫生宏展开（gensym 重命名、禁止递归、深度上限 16，先于作用域分析）；
+4. `checkExpansionConflicts()` 检查宏 / `extend` / 属性元表的编译期展开冲突（`编译期展开冲突：…` 定位到行）；
+5. `desugarUFCS()` 给「模块顶层有同名函数」的 `x.f(...)` 调用打 `Call.ufcs` 标记（不改调用结构，运行期走 `OP_LOAD_METHOD_SOFT`）；
+6. `buildCtxTree()` / `collectScopes()` / `resolveScope()` 建立函数上下文与作用域树；
+7. `assignIRIndices()` 给函数/类分配 IR 索引；
+8. `genFunction()` 逐函数生成字节码；
+9. `optimize()` 做跳转链合并；
+10. 返回 `IRProgram`。
 
 `CompileOptions` 控制 import 查找目录、优化开关、文件读取回调与模块缓存。
 
@@ -204,7 +207,7 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 
 **SQL / 注册表**：`sql` 与 `registry` 为内置模块（`sqlmod.cpp`）：SQLite 3.49 amalgamation（公有领域，`third_party/sqlite/`）按 C 编译；注册表为类 Windows 的根/子键/值树，SQLite WAL 存储、每进程独立连接，支持 global / project（registrySeed 播种）/ `x-uid:` 临时注册表。
 
-`createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），提供 23 个满血标准库模块；连同内核模块（`sys`/`argparse`/`ast`/`tokenize`/`re`/`cmd`）、`os.path` 别名、`sqlmod.cpp` 的 `sql`/`registry` 以及能力层 7 个模块（`pegmod.cpp` 的 `peg` 与 `ast.parse(grammar=)` 支撑、`quotemod.cpp` 的 `quote`、`cordismod.cpp` 的 `cordis`、`utilmod.cpp` 的 `util`、`proxymod.cpp` 的 `proxy`、`buildgraphmod.cpp` 的 `buildgraph`/`incremental`、`sourcemapmod.cpp` 的 `sourcemap`），合计 **41 个可导入模块名**。其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque、SourceMap Builder、Cordis Context、ServiceLoader、Proxy 等）复用 `InstanceObj` + `shared_ptr` 状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
+`createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），提供 23 个满血顶层标准库模块（另有 `os.path` / `urllib.parse` 两个子模块名）；连同内核模块（`sys`/`argparse`/`ast`/`tokenize`/`re`/`cmd`）、`system` 进程调用模块、`sqlmod.cpp` 的 `sql`/`registry`、能力层 8 个模块名（`pegmod.cpp` 的 `peg` 与 `ast.parse(grammar=)` 支撑、`quotemod.cpp` 的 `quote`、`cordismod.cpp` 的 `cordis`、`utilmod.cpp` 的 `util`、`proxymod.cpp` 的 `proxy`、`buildgraphmod.cpp` 的 `buildgraph`/`incremental`、`sourcemapmod.cpp` 的 `sourcemap`）以及 `native_builtins.cpp` 内嵌的三个原生库（`fiso`/`socket`/`openssl`），合计 **45 个可导入模块名**（43 个顶层 + 2 个子模块名）。其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque、SourceMap Builder、Cordis Context、ServiceLoader、Proxy 等）复用 `InstanceObj` + `shared_ptr` 状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
 
 ### 6.2 扩展 ABI
 

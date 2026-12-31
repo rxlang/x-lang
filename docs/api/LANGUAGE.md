@@ -609,7 +609,7 @@ from os import getcwd, listdir
 print(os.getcwd(), osp.join("a", "b"), argv, m.sqrt(4))
 ```
 
-- 内置模块（41 个模块名）：`sys`、`os`（含 `os.path`）、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`、`cmd`、`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`、`incremental`、`sourcemap`
+- 内置模块（45 个模块名 = 43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名）：`sys`、`os`（含 `os.path`）、`system`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`、`sql`、`registry`、`cmd`、`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`、`incremental`、`sourcemap`、`fiso`、`socket`、`openssl`
 - 文件模块：`import mymodule` 会在当前目录（及编译搜索目录）查找 `mymodule.x`
 - 包模块：未命中内置与源码时，依次查「内嵌包 → 项目 `.x/module/` → 全局 `~/.x/module/`」
 - `from` 导入的名单可以用括号包裹并跨行书写（允许尾逗号与 `as` 别名）：

@@ -63,20 +63,21 @@ using FieldValue = std::variant<
 Module, ExprStmt, Assign, AugAssign, AnnAssign, FunctionDef,
 ClassDef, InterfaceDef, EnumDef, Return, Assert, For, While, If,
 Match, MatchCase, Import, ImportFrom, Global, Nonlocal, Pass, Break, Continue,
-Constant, Name, BinOp, UnaryOp, BoolOp, Compare, Call, Attribute, Subscript,
-Slice, Lambda, List, Tuple, Set, Dict, ObjectLit, Yield, arguments, arg, Alias,
-IfExp,
+Constant, Name, BinOp, UnaryOp, IncDec, BoolOp, Compare, Call, Attribute,
+Subscript, Slice, Lambda, List, Tuple, Set, Dict, ObjectLit, Yield, arguments,
+arg, Alias, IfExp,
 MatchValue, MatchSingleton, MatchSequence, MatchMapping, MatchAs, MatchOr,
 MatchClass, Coalesce,
 TypeAlias, TypeAssert, TypeNonNull, TypeQuery, Await, Go, Defer, Select,
 SelectCase, ChanType, Switch, SwitchCase, Labeled, ListComp, DictComp, SetComp,
-GenExpr, Comprehension, Instanceof, ConceptDef, ConstexprDecl,
+GenExpr, Comprehension, Instanceof, ConceptDef, ConstexprDecl, XenCmdStmt,
+MacroDef, ExtendDef,
 TypeName, TypeLiteral, TypeOptional, TypeUnion, TypeIntersect, TypeKeyof,
 TypeConditional, TypeMapped, TypeInfer, TypeTemplate, ChanRecv, ChanSend,
 Try, ExceptHandler, Raise, With, WithItem, Del
 ```
 
-新语法相关字段：`For`/`While` 增加 `orelse`（循环 `else` 块）；`Attribute`/`Subscript`/`Call` 增加 `optional` 标志（`?.` 可选链）；`Dict.keys[i] == nullptr` 表示该条目是 `**` 展开；`MatchMapping` 增加 `rest`（`**rest` 绑定名）；`Coalesce` 表示 `??`。
+新语法相关字段：`For`/`While` 增加 `orelse`（循环 `else` 块）；`Attribute`/`Subscript`/`Call` 增加 `optional` 标志（`?.` 可选链）；`Dict.keys[i] == nullptr` 表示该条目是 `**` 展开；`MatchMapping` 增加 `rest`（`**rest` 绑定名）；`Coalesce` 表示 `??`；`IncDec` 表示前缀/后缀 `++`/`--`；`Call` 增加 `ufcs` 标志（`x.f(...)` 且 `f` 为模块顶层函数时由 `desugarUFCS` 在编译期置位）；`MacroDef` 保存宏名、形参列表与宏体语句，`ExtendDef` 保存目标类型表达式与扩展方法列表（两者是 `macro` / `extend` 语句起始上下文关键字对应的节点）。
 
 通过不同的宏参数展开：
 

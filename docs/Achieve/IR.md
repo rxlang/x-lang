@@ -27,6 +27,8 @@
 
 `OP_LOAD_ATTR`、`OP_STORE_ATTR`、`OP_LOAD_METHOD`（u32 name_idx）、`OP_LOAD_INDEX`、`OP_STORE_INDEX`。
 
+UFCS 方法调用用 `OP_LOAD_METHOD_SOFT`（u32 name_idx，栈: obj → func, self）：先查方法槽（类方法 / `extend` 扩展槽 / 内建方法，按整数 uid + 类型 id 查表），未命中才回退全局同名函数并把 `obj` 作为首参；`*args` 展开路径与普通方法派发仍走 `OP_LOAD_METHOD`。
+
 删除（`del`）用三条对称指令：`OP_DELETE_NAME`（u32 name_idx，删全局绑定）、
 `OP_DELETE_ATTR`（u32 name_idx，栈上为对象）、`OP_DELETE_INDEX`（栈上为容器与下标）。
 
@@ -76,6 +78,14 @@
 | `OP_DELETE_NAME` | u32 name_idx | 删除全局绑定，不存在抛 `NameError` |
 | `OP_DELETE_ATTR` | u32 name_idx | `del obj.attr`（栈：对象） |
 | `OP_DELETE_INDEX` | — | `del obj[idx]`（栈：容器、下标） |
+| `OP_DELETE_LOCAL` | u16 slot | 删除局部绑定（置未绑定哨兵，之后访问抛 `UnboundLocalError`；闭包 cell/free 由编译期拒绝） |
+| `OP_RESET_CELL` | u16 idx | 新建空 `CellObj` 放回 cell 槽，供推导式每轮迭代独立 cell |
+| `OP_AWAIT` | — | 协程驱动（`await`） |
+| `OP_MAKE_CONCEPT` | u32 name_idx, u32 methods_const_idx | 构造概念类型对象（供 `isinstance` 方法集检查） |
+| `OP_IMPORT_STAR` | u32 module_idx | `from m import *`：按模块 `__all__`（缺省跳过 `_` 私有名）拷入当前模块 |
+| `OP_EXC_MATCH` | — | 栈: exc, cls → bool；`except` 子句类型匹配，等价 `isinstance` |
+| `OP_SET_ATTRS` | u8 kind, u16 n | 属性元表 / 扩展方法登记：kind 0=函数/类、1=类字段（多一个字段名）、2=extend 扩展方法（栈: 类型对象, 方法名, 方法函数，n=1）；kind 0/1 栈: target, [field_name], name1, value1, …, nameN, valueN |
+| `OP_LOAD_METHOD_SOFT` | u32 name_idx | UFCS：栈 obj → func, self；方法槽优先，未命中回退全局同名函数、obj 作首参 |
 
 ### 1.10 异常表（excTable）
 

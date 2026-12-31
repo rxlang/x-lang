@@ -270,6 +270,17 @@ args.get("name")
 
 实例可通过 `class`（或运行时 `type(name, bases, dict)`）定义属性与方法；`__init__` 在构造时调用；`__add__`、`__eq__` 等特殊方法用于运算符重载；`__len__` 供 `len()` 调用。
 
+**属性元表**：`@route` / `@inject` / `@serialize` / `@meta` / `@attr("name", value)` / `@attr(name=value)` 是轻量元数据装饰器，编译期直接写入对象元表（无注解处理器、不改变运行时装饰语义）：
+
+| 属性 | 说明 |
+|------|------|
+| `f.__attrs__` / `C.__attrs__` | 函数 / 类元数据字典；无参属性值为 `True`，其余属性参数在定义处求值 |
+| `C.__field_attrs__` | 类字段元数据：字段名 → 字典（如 `@serialize(skip=True)` → `C.__field_attrs__["password"]`） |
+| `C.__method_attrs__` | 方法元数据：方法名 → 字典；`extend` 扩展方法的元数据一并合并 |
+| `instance.__attrs__` / `bound.__attrs__` | 实例与绑定方法自动转发到类 / 函数元表 |
+
+元表键不得使用 `__x__` 形式的内建特殊名；同一目标重复声明同一键、`extend` 方法重名等冲突编译期报 `编译期展开冲突：…` 并定位到行。`dir()` 可见上述特殊属性名。语法见 [语言参考 §5.4](LANGUAGE.md#54-装饰器)，`xen help attr` 可查用法。
+
 ## 15. 模块对象
 
 由 `import` 得到的模块对象可通过属性访问其顶层绑定，也可反射读写：

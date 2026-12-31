@@ -200,15 +200,16 @@ Exception
 - 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径）、
   `dir(mod)`/`getattr(mod, name)` 枚举模块常量、函数、类、concept 与类型别名，
   因此 `if __name__ == "__main__": main()` 可直接使用
-- **42 个内置模块名**（满血版，含别名与愿望清单能力层，见 [标准库](api/STDLIB.md)）：
-  - 基础：`sys`、`os`、`system`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`，另含 `os.path` 命名空间别名与 `cmd`（全局指令管理）（基础 12 + 别名 1）
-  - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`（6 个）
+- **45 个内置模块名**（43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名，见 [标准库](api/STDLIB.md)）：
+  - 基础与内核：`sys`、`os`、`system`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`cmd`（全局指令管理）（12 个），另含 `os.path` 命名空间别名（1 个子模块名）
+  - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib`、`urllib.parse`（6 个，其中 `urllib.parse` 为子模块名）
   - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`（6 个）
   - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`（7 个）
   - 数据与配置：`sql`（内嵌 SQLite 3.49，Connection/Statement）、`registry`（类 Windows
     根/子键/值树，global / project / `x-uid:` 临时注册表，SQLite WAL + 每进程独立连接）（2 个）
-  - 愿望清单能力层：`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（`incremental`）、`sourcemap`（8 个模块名 / 7 个实现）
-  - 合计：基础 13 + 编码/哈希 6 + 数据结构 6 + 函数式与文本 7 + 数据与配置 2 + 能力层 8 = **42 个模块名**
+  - 能力层：`peg`、`quote`、`cordis`、`util`、`proxy`、`buildgraph`（`incremental`）、`sourcemap`（8 个模块名 / 7 个实现）
+  - 内嵌原生库：`fiso`、`socket`、`openssl`（与 `xen` 一体编译，无需 `xen add`，仅位置参数）（3 个）
+  - 合计：12 + 别名 1 + 编码/哈希 6 + 数据结构 6 + 函数式与文本 7 + 数据与配置 2 + 能力层 8 + 原生库 3 = **45 个模块名**（43 个顶层 + 2 个子模块名）
 - 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
 - 标准输入输出：`print`、`input`
 
@@ -223,7 +224,7 @@ Exception
   - `issubclass(C, (A, B))` 支持类元组；非类参数一律抛 `TypeError`（不再静默返回 `False`）
   - `type(name, bases, dict)`：`name` 须为字符串、`bases` 为类元组/列表、`dict` 为命名空间字典，否则 `TypeError`；等价于动态定义 `class`（含方法/属性/继承/`__match_args__`）
   - `dir(mod)` / `getattr(mod, name)` 枚举模块导出面：常量、函数、类、interface、concept、类型别名
-- 类自描述属性：`C.__name__`、`C.__doc__`、`C.__annotations__`，以及 `C.__methods__`（仅 concept，方法名列表）、`C.__ops__`（任意类，重载运算符名列表）——均可经 `getattr` / `hasattr` 查询，`dir(C)` 可见
+- 类自描述属性：`C.__name__`、`C.__doc__`、`C.__annotations__`，以及 `C.__methods__`（仅 concept，方法名列表）、`C.__ops__`（任意类，重载运算符名列表）、`C.__attrs__` / `C.__field_attrs__` / `C.__method_attrs__`（属性元表，见 §12.1）——均可经 `getattr` / `hasattr` 查询，`dir(C)` 可见
 - 字符串：`chr`、`ord`、`hex`、`oct`、`bin`、`format`
 - 元编程：`compile`、`exec`、`eval`、`locals`（当前帧局部变量快照字典）、`globals`（当前模块全局命名空间快照字典）、`ast.parse/dump/walk`、`tokenize.tokenize`
 - 其他：`open`、`input`、`make`、`sleep1ms`
@@ -300,7 +301,7 @@ Exception
 > **统一冲突诊断**：宏展开问题、`extend` 方法槽冲突、属性元表键冲突统一使用 `编译期展开冲突：…` 文案并定位到行，不静默覆盖已有方法分派 / 元表键；运行期无法静态判定的 `extend` 冲突同样拒绝覆盖（`扩展方法冲突`）。
 
 
-三项均按既定口径实现并纳入回归测试（`tests/attributes.x`、`tests/hygienic_macros.x`、`tests/methods_extend.x`）。原则一致：**轻量、编译期可判定、不引入重量级机制，不破坏快反射与 DI 框架的性能模型**。
+三项均按既定口径实现并纳入回归测试（`tests/attributes.x`、`tests/hygienic_macros.x`、`tests/methods_extend.x`、`tests/context_keywords.x`、`tests/expansion_conflicts.x` 与 `tests/conflicts/` 编译期冲突夹具）。原则一致：**轻量、编译期可判定、不引入重量级机制，不破坏快反射与 DI 框架的性能模型**。用法表已登记 `xen help attr` / `xen help macro` / `xen help extend` / `xen help ufcs` / `xen help conflict`。
 
 ### 12.1 属性 attributes：轻量元表
 

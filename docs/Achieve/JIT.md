@@ -74,7 +74,7 @@ IS/IS_NOT/IN/NOT_IN`）、`OP_UNARY_NEG/POS/NOT`、`OP_JUMP` / `OP_JUMP_IF_FALSE
 `OP_JUMP_IF_TRUE` / `OP_JUMP_IF_*_OR_POP`、`OP_RETURN`。
 
 **通用辅助指令**（走 `lax_jit_op`，内部直接调解释器那份 `VM::opXxx`，语义只有一份）：
-`OP_LOAD_ATTR` / `OP_STORE_ATTR` / `OP_DELETE_ATTR` / `OP_LOAD_METHOD`、
+`OP_LOAD_ATTR` / `OP_STORE_ATTR` / `OP_DELETE_ATTR` / `OP_LOAD_METHOD` / `OP_LOAD_METHOD_SOFT`、
 `OP_LOAD_INDEX` / `OP_STORE_INDEX` / `OP_DELETE_INDEX`、
 `OP_LOAD_CELL` / `OP_STORE_CELL` / `OP_LOAD_DEREF` / `OP_STORE_DEREF`、
 `OP_GET_ITER` / `OP_FOR_ITER`、`OP_BUILD_LIST/TUPLE/SET/DICT`、
@@ -87,12 +87,14 @@ IS/IS_NOT/IN/NOT_IN`）、`OP_UNARY_NEG/POS/NOT`、`OP_JUMP` / `OP_JUMP_IF_FALSE
 （隐藏类单态 IC）；全局读 → `lax_jit_load_global_ic`（单态 IC，慢路径退到
 `lax_jit_load_global`）；`OP_LOAD_METHOD` → 内建容器方法单态 IC（`JitMethodIC`：
 按接收者 ObjType 缓存方法 stub，命中时生成码直接压 `(stub, self)`，未命中走
-`lax_jit_load_method_ic` 并回填）；`OP_FOR_ITER` → `lax_jit_for_iter`。
+`lax_jit_load_method_ic` 并回填）；`OP_LOAD_METHOD_SOFT` 不走 IC，统一走
+`lax_jit_op` / `jitAux`（`opDepth` 记为 1，栈净效果 obj → func, self）；`OP_FOR_ITER` → `lax_jit_for_iter`。
 
 有意不纳入：`OP_CALL_EXPAND`（参数个数运行期才定，栈上界无法静态计算）、
 `OP_YIELD`（控制流跨 yield）、`OP_RAISE` / `OP_RERAISE`、`DEFER`、以及
 **异常表非空的整个函数**（`jitSupports` 入口直接判定 `fn.excTable.empty()`，
-JIT 帧没有 unwind table，无法在生成码里就地分发 handler）。
+JIT 帧没有 unwind table，无法在生成码里就地分发 handler）。`OP_SET_ATTRS` 等定义期
+元表 / 扩展方法登记指令也不纳入白名单：含这些指令的函数回退解释执行，语义与 VM 一致。
 
 新增指令进 JIT 的流程见 [架构文档](../ARCHITECTURE.md) §4.4 的 `LAX_JIT_DENY`。
 

@@ -20,6 +20,8 @@ xen <command> [options] [arguments]
 | `xen pack [build] [path] [-o out.xe] [--targets ...] [-m Makefile]` | 构建模块并打包为 `.xe`，支持多平台交叉编译与自定义 Makefile（`--makefile` 同义） |
 | `xen install [file.xe] [--local]` | 安装 `.xe`；无参数则解析 `x.json` / `x.mod.json` 的 `deps` 从 registry 安装并生成 `x.lock.json` |
 | `xen add @scope/name[@ver] [--local]` | 从 registry 下载并安装包（GitHub 源自动走镜像） |
+| `xen list [--local]`（别名 `ls`） | 列出本地已安装的包 |
+| `xen remove @scope/name [--local] [--cache]`（别名 `uninstall`/`rm`） | 卸载本地包并清理源缓存 |
 | `xen search <关键词>` | 搜索 registry 中的包 |
 | `xen info @scope/name [@ver]` | 查看包 / 版本详情 |
 | `xen publish [dir] [--to github,gitee] [--ci\|--local] [--force\|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]` | 打包并发 release + 提交 registry |
@@ -334,6 +336,35 @@ VM + JIT (x86-64/x86-32/arm64/arm32)
 ```
 
 第二行是编译时注入的源码 commit 与 UTC 构建时间（`make` 从 `git rev-parse` 取），用来快速判断「跑的是不是最新代码」：改完源码忘了 `make`、或者 `build/native/xen` 与 `~/.local/bin/xen` 不是同一个文件时，这一行会立刻暴露。
+
+## 15. `xen list`
+
+```bash
+xen list [--local]     # 别名 ls
+```
+
+列出本地已安装的包（每行 `@scope/name`、版本、描述，取安装时的 `meta.json`）；`--local` 读项目 `.x/module/`，缺省读全局 `$X_HOME/module/`。
+
+## 16. `xen remove`
+
+```bash
+xen remove @scope/name [@ver] [--local] [--cache]   # 别名 uninstall / rm
+```
+
+卸载本地包并清理 registry 源缓存（下载的 `.xe`）；`--local` 卸载项目 `.x/module/` 的包（默认全局），`--cache` 只清下载缓存、不删已安装模块。只影响本地，不调用 registry 删除（远端用 `xen unpublish`）。
+
+## 17. `xen help`
+
+`xen help` 自身登记在第 1 页用法表中：
+
+```bash
+xen help                      # 第 1 页：运行与编译
+xen help -p <n>               # 翻页（1~5）
+xen help <key>                # 条目详情：命令 / 语法 / 模块.函数（如 macro、extend、attr、conflict、system.popen）
+xen help -l [关键词]           # 列出用法表条目（缺省全部）
+```
+
+全部条目集中在 `src/cli_text.h` + `src/native_usage_table.h`；未知 key 或 `-l` 无匹配时以退出码 2 结束。别名 `xen --help` / `xen -h`。
 
 ## 环境变量
 

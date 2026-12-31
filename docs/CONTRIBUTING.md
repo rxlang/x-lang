@@ -33,6 +33,11 @@ make test-san    # TSAN（线程安全，需重新编译）
 # 单独跑某个功能测试
 ./build/native/xen run tests/exceptions.x
 ./build/native/xen run tests/sql_registry.x   # SQL + 注册表
+./build/native/xen run tests/attributes.x     # 属性元表（__attrs__ 等）
+./build/native/xen run tests/hygienic_macros.x # AST 卫生宏
+./build/native/xen run tests/methods_extend.x  # extend 扩展方法与 UFCS
+./build/native/xen run tests/context_keywords.x # macro/extend 上下文关键字
+./build/native/xen run tests/expansion_conflicts.x # 编译期展开冲突（含 tests/conflicts/ 夹具）
 
 # 包机制端到端（init/pack/install/import 2/缓存/build/scripts/扩展 CLI）
 sh tests/pkg_e2e.sh
@@ -80,11 +85,17 @@ JIT 三模式一致性比对是硬性门禁。
 | `src/proxymod.cpp` | `proxy` 模块：子类代理、动态代理与 AOP 拦截链 |
 | `src/buildgraphmod.cpp` | `buildgraph` / `incremental` 模块：增量构建 DAG、指纹与账本 |
 | `src/sourcemapmod.cpp` | `sourcemap` 模块：Source Map v3 生成、VLQ 与位置解码 |
+| `src/systemmod.cpp` | `system` 模块：`popen` / `system`（`os.popen` / `os.system` 同实现） |
+| `src/native_builtins.cpp`、`src/native/` | 内嵌原生库 `fiso` / `socket` / `openssl`：`registerNativeBuiltin` 直接注册，`src/native/` 含 bionic 条件编译 |
+| `src/native_usage_table.h` | 原生函数签名表（由 `x.skills/skills/10-native-libs/SKILL.md` 生成，供 `xen help` 展开） |
+| `src/cli_text.h` | `xen` 统一用法表：CLI 命令、语言语法、模块符号与原生函数签名集中定义 |
+| `src/cli_style.h` | CLI 颜色输出规则（`NO_COLOR` / 非 TTY 自动降级） |
+| `src/usage.{h,cpp}` | 运行时用法查询入口（参数错误提示复用同一张表） |
 | `src/sampler.cpp` | `LAX_SAMPLE=1` 的 PC 采样剖析器 |
 | `src/ext_api.cpp`、`abi.h` | 扩展 ABI（含全局注册指令 `lax_register_command`） |
 | `src/pkg.{h,cpp}` | 包机制：清单读写、`.xe` 容器、`_x_` 缓存、C++ 扩展编译、路径解析 |
 | `src/sqlmod.cpp` | `sql` 模块（内嵌 SQLite）与 `registry` 模块（类 Windows 注册表） |
-| `src/main.cpp` | xen CLI（run/ast/build/init/pack/install/add/search/info/publish/unpublish/update/cmd）与动态派发 |
+| `src/main.cpp` | xen CLI（run/ast/build/init/pack/install/add/list/remove/search/info/publish/unpublish/update/cmd/help）与动态派发 |
 | `third_party/sqlite/` | vendored SQLite amalgamation（公有领域，**必须按 C 编译**） |
 
 架构细节见 [架构文档](ARCHITECTURE.md)。
@@ -119,10 +130,10 @@ JIT 三模式一致性比对是硬性门禁。
 
 以添加一条新语句为例：
 
-1. **词法**：若引入新关键字，加入 `lexer.cpp` 的 `KEYWORDS`；新运算符加入 `readOperator()`。
+1. **词法**：若引入新关键字，加入 `lexer.cpp` 的 `KEYWORDS`；新运算符加入 `readOperator()`。只在特定语句形态生效的词优先做成**语句起始上下文关键字**（如 `macro` / `extend`：不进 `KEYWORDS`，在 `parser.cpp` 的 `parseStmt` 用 `looksLikeXxxDef()` 前瞻分派），避免占用标识符命名空间。
 2. **AST**：在 `ast.h` 的 `LAX_AST_NODES` 宏中声明节点，定义字段、`fields()`、`fieldTypes()`、`getField/setField`，并在 `ast.cpp` 中实现 `dump/repr` 支持。
 3. **语法**：在 `parser.h` 声明解析函数，在 `parser.cpp` 实现，并接入 `parseStatement()` 或表达式优先级链。
-4. **语义**：在 `compiler.cpp` 的 `genStmt()` / `genExpr()` 中加入代码生成；涉及变量作用域时更新 `Scope` 解析；涉及循环控制时更新 `LoopCtx`。
+4. **语义**：在 `compiler.cpp` 的 `genStmt()` / `genExpr()` 中加入代码生成；涉及变量作用域时更新 `Scope` 解析；涉及循环控制时更新 `LoopCtx`。编译期展开（宏、`extend`、属性元表）产生的冲突统一走 `Compiler::errConflict()`（`编译期展开冲突：…`，定位到行），不静默覆盖。
 5. **IR**：按上文“新指令清单”同步更新。
 6. **运行时**：在 `vm.cpp` 实现指令语义；需要对象支持时在 `obj.h/.cpp` 增加对象类型与方法。
 7. **JIT**：若该指令出现在可编译函数中，需在 `jitSupports()` 中排除或实现后端原语。
@@ -153,6 +164,7 @@ JIT 三模式一致性比对是硬性门禁。
 - JIT 属性/全局 IC 及引用计数内联代码位于 `jit_sljit.cpp`：改写值槽时必须**先给新值补引用、再释放旧对象**
   （旧对象可能是该槽值的唯一持有者）；`g_sharedRefs` 非零时 IC 快路径必须退回慢路径。
 - 新增测试放 `tests/` 后，除直接跑通外要加入 `Makefile` 的功能测试列表与 JIT 一致性列表；
+  新特性测试：`attributes.x`、`hygienic_macros.x`、`methods_extend.x`、`context_keywords.x`、`expansion_conflicts.x`（配合 `tests/conflicts/*.x` 编译期失败夹具，`make test` 校验 `rc==1` 且含 `编译期展开冲突：` 与指定片段）；
   愿望清单相关测试：`closure_layer.x`、`syntax_wishes.x`、`pkgmodel/main.x`、`peg_parser.x`、`quote_codegen.x`、`dynamic_proxy.x`、`spi_loader.x`、`cordis.x`、`buildgraph.x`、`sourcemap.x`；
   JIT 内建特化测试：`jit_builtins.x`。
 
@@ -176,7 +188,8 @@ JIT 三模式一致性比对是硬性门禁。
   [JIT 实现](Achieve/JIT.md) §5.1、[对象模型实现](Achieve/OBJECTS.md) §1 的哨兵说明。
 - 改动包机制/IR 版本时，同步更新 [包机制](api/PACKAGES.md)、[IR 实现](Achieve/IR.md) §4.4、
   [打包与扩展实现](Achieve/PACKAGING.md) §6。
-- 改 CLI 行为时，同步更新 [命令行接口](api/CLI.md) 与 `xen help` 文本。
+- 改 CLI 行为时，同步更新 [命令行接口](api/CLI.md) 与 `xen help` 文本（`src/cli_text.h` 统一用法表；新语法 / 新模块函数 / 新冲突诊断文案都要登记条目，可用 `xen help <key>` 与 `xen help -l` 验证）。
+- 改属性 / 宏 / `extend` / UFCS 时，同步检查 [特性总览](FEATURES.md) §12、[语言参考](api/LANGUAGE.md) §5.4/§5.6/§6.7 与 [编译器实现](Achieve/COMPILER.md) §5.10。
 
 ## 9. 提交规范
 

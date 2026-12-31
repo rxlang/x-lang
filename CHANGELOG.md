@@ -4,6 +4,13 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-31（文档全面核对与更新）
+
+- **内置模块名口径统一为 45 个**（43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名，含 `system` 与内嵌原生库 `fiso` / `socket` / `openssl`）：更新 `README`、`docs/README.md`、`docs/FEATURES.md`、`docs/ARCHITECTURE.md`、`docs/api/README.md`、`docs/api/LANGUAGE.md`、`docs/api/PACKAGES.md`、`docs/api/STDLIB.md`（补充 `argparse` 章节与 `urllib` 顶层说明）、`docs/Achieve/STDLIB.md`、`docs/Achieve/OBJECTS.md`、`docs/Achieve/COMPILER.md`。
+- **实现文档补齐新特性**：`Achieve/IR.md` 指令表补全 `OP_SET_ATTRS`、`OP_LOAD_METHOD_SOFT` 及 `OP_AWAIT` / `OP_DELETE_LOCAL` / `OP_RESET_CELL` / `OP_MAKE_CONCEPT` / `OP_IMPORT_STAR` / `OP_EXC_MATCH`；`Achieve/AST.md` 节点清单补 `IncDec` / `XenCmdStmt` / `MacroDef` / `ExtendDef` 并注明 `Call.ufcs`；`Achieve/COMPILER.md` 新增 §5.10（宏展开、属性元表、扩展方法与 UFCS）并更新编译流程；`Achieve/VM.md`、`OBJECTS.md`、`JIT.md`、`LEXER_PARSER.md` 同步说明。
+- **API / 贡献文档**：`api/TYPES.md` 新增属性元表接口（`__attrs__` / `__field_attrs__` / `__method_attrs__`）；`api/BUILTINS.md` 补充反射元表说明并修复失效锚点；`api/CLI.md` 命令总览补 `xen list` / `xen remove` 并新增 §15–§17（`list` / `remove` / `help`）；`docs/CONTRIBUTING.md` 同步新测试清单、上下文关键字与统一冲突诊断的扩展约定。
+- **x.skills**：`07-stdlib` 模块口径改为 45 个并补内嵌原生库行，`README` 与 `09-packages-cli` 补充 `xen help` 用法说明，重建 `skills/INDEX.md`。
+
 ### 2026-12-31（补齐 `xen help` 用法表：help 自身与 macro / extend / ufcs / attr / conflict）
 
 - **CLI**：统一用法表（`src/cli_text.h`）补上 `help` 命令自身的第 1 页条目与详情（`-p <n>` / `-l [关键词]` / `<key>` 三种用法、5 页目录、退出码），此前 `xen help help` 报「用法表中没有 'help'」。

@@ -1,6 +1,6 @@
 # 标准库（满血版）
 
-x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由四类来源构成：
+x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由六类来源构成（合计 45 个内置模块名 = 43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名）：
 
 | 来源 | 模块 |
 |------|------|
@@ -67,6 +67,23 @@ system.system(cmd) -> int          # os.system(cmd) 为别名
 ```python
 if os.system("true") == 0: print("ok")
 system.system("exit 3")            # 3
+```
+
+## 1.2 `argparse` — 命令行参数解析
+
+| 接口 | 说明 |
+|------|------|
+| `argparse.ArgumentParser([prog], prog=..., description=...)` | 创建参数解析器（`prog` 用于报错前缀） |
+| `parser.add_argument(flag_or_name, ...)` | 声明参数，返回 `parser` 以便链式调用；支持 `--name` / `-n --name` 选项、位置参数，关键字参数 `help` / `type`（`int`/`float`）/ `default` / `action="store_true"` / `required` / `choices` / `dest` |
+| `parser.parse_args([argv_list])` | 解析参数（缺省取 `sys.argv[1:]`），返回参数命名空间（属性访问，或 `get` / `set` / `keys`，见 [内建类型方法 §12](TYPES.md#12-参数命名空间)）；未定义的 `--x` 或缺少取值时打印错误并以退出码 2 结束 |
+
+```python
+import argparse
+p = argparse.ArgumentParser("demo")
+p.add_argument("--port", type=int, default=8080)
+p.add_argument("-v", "--verbose", action="store_true")
+args = p.parse_args()
+print(args.port, args.verbose)
 ```
 
 ## 2. `os` — 操作系统与文件系统
@@ -195,7 +212,7 @@ assert h.hexdigest() == "90015098...f72"
 
 ## 11. `urllib.parse` — URL 编码
 
-`quote(s)` `unquote(s)` `urlencode(dict)`。`import urllib.parse` 绑定名为 `urllib`，也可用 `from urllib.parse import quote`。
+`quote(s)` `unquote(s)` `urlencode(dict)`。`import urllib.parse` 绑定名为 `urllib`，也可用 `from urllib.parse import quote`。`import urllib` 同样可用，并暴露 `.parse` 子模块属性。
 
 与 Python 一致的语义：
 

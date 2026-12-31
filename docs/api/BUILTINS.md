@@ -127,6 +127,8 @@ issubclass(D, C)                # True
 `dict` 不是字典、参数个数不是 1 或 3。`namespace` 中的函数值成为方法，其余成为类属性；
 继承关系与 `__match_args__` 推导与 `class` 语句一致。
 
+反射对象还可读取属性元表：函数 / 类的 `__attrs__`、类字段的 `__field_attrs__`、方法的 `__method_attrs__`（`extend` 扩展方法一并合并），实例与绑定方法自动转发；详见 [内建类型方法 §14](TYPES.md#14-用户定义类型) 与 `xen help attr`。
+
 ## 4. 数学与聚合
 
 | 函数 | 说明 |
@@ -175,7 +177,7 @@ sorted([3, 1, 2], reverse=True)           # [3, 2, 1]
 
 ### `open(path, mode="r") -> file`
 
-打开文件，返回文件对象；方法见 [内建类型方法](TYPES.md#8-文件对象)。
+打开文件，返回文件对象；方法见 [内建类型方法](TYPES.md#10-文件对象)。
 
 ```python
 f = open("data.txt", "w")

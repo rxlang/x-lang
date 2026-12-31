@@ -13,8 +13,9 @@
 - **语法**：缩进块、`if/elif/else`、`for/while`（含 `else`）、`break/continue`（含标签 break）、`match/case` 模式匹配（含 `{**rest}` 字典剩余模式）、`switch/case`、可选链 `?.` 与空值合并 `??`、字典展开 `{**d}`、列表/字典/集合推导式、生成器表达式（`sum(x for x in y)`）、`lambda`、闭包、生成器、`global/nonlocal`、装饰器、`with` 上下文管理器（`__enter__`/`__exit__`）、`super()` 父类调用、`del`（全局名 / 属性 / 下标元素）、相对 import / 目录包 / `__all__`、`xen_cmd`（把脚本注册成全局 `xen` 指令）。
 - **异常**：`try/except/else/finally`（类型继承匹配、元组类型、`as` 绑定、裸 `except`）、`raise` / 裸 `raise`，内建异常层次（`Exception` → `ArithmeticError` / `LookupError` / `TypeError` / `ValueError` / `RuntimeError` …），运行时错误与 `assert` 同样可捕获，未捕获时打印回溯并以退出码 1 结束。帧间传播走状态位而非 C++ 栈展开，`raise`+`except` 热路径与 CPython 同量级。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
+- **扩展能力**：`@route` / `@inject` / `@serialize` / `@meta` / `@attr` 属性装饰器写入轻量元表（`__attrs__` / `__field_attrs__` / `__method_attrs__`）；`macro` 编译期 AST 卫生宏（gensym 重命名、禁止递归、深度上限 16）；`extend Type:` 扩展方法与 UFCS（`x.f(...)` 方法槽优先、未命中回退顶层函数 `f(x, ...)`）；宏 / `extend` / 元表三类编译期展开冲突统一报 `编译期展开冲突：…`。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
-- **标准库**：约 50 个内置函数与类型，**42 个内置模块名**（满血版）。除基础模块 `os`（含 `os.path`） `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，`sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表）、`cmd`（全局指令管理），以及能力层 `peg`（PEG/解析组合子 + 带位置通用节点） `quote`（准引用 / hygienic codegen） `cordis`（插件框架） `util`（SPI ServiceLoader） `proxy`（子类代理/动态代理/AOP） `buildgraph`（`incremental` 增量构建 DAG） `sourcemap`（Source Map v3 生成）；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
+- **标准库**：约 50 个内置函数与类型，**45 个内置模块名**（43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名）。除基础模块 `os`（含 `os.path`） `sys` `system` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，另有 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，`sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表）、`cmd`（全局指令管理），能力层 `peg`（PEG/解析组合子 + 带位置通用节点） `quote`（准引用 / hygienic codegen） `cordis`（插件框架） `util`（SPI ServiceLoader） `proxy`（子类代理/动态代理/AOP） `buildgraph`（`incremental` 增量构建 DAG） `sourcemap`（Source Map v3 生成），以及与 `xen` 一体编译的原生库 `fiso` / `socket` / `openssl`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
 - **工程能力**：IR 可序列化为二进制（当前 v6：v4 起含导出面/注册表种子/内嵌包等包段，v5 增加仅关键字参数槽，v6 位置表含列与结束位置），`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌；`xen` 内置包管理（`init`/`pack`/`install`/`add`/`search`/`info`/`publish`/`unpublish`/`update`），`.xe` 包携带各平台 C++ 扩展，`x.install.sh` 一键安装、`xen update` 自更新。
 - **全局指令**：脚本里写 `xen_cmd "name" "说明":` + 缩进块，就能把一段脚本注册成**全局** `xen` 指令 —— `xen <name>` 在任意目录可调用，不必写 C++ 扩展，也不像 `x.json` 的 `scripts` 那样只在项目目录内可见。指令体里可拿到 `args`（指令名之后的参数）与 `sys.argv`。C++ 扩展（`xen cmd register`）与脚本指令共用同一张全局表（`$X_HOME/cmds.json`），**注册与管理三侧互通**：CLI 的 `xen cmd list|remove`、x 侧内置 `cmd` 模块（`cmd.list()` / `cmd.info()` / `cmd.exists()` / `cmd.remove()`）、C++ 扩展侧扩展 ABI 3 的 `lax_command_*`。详见 [语言文档](docs/api/LANGUAGE.md#47-注册全局指令xen_cmd)。
@@ -85,6 +86,7 @@ xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）
 
 | 命令 | 作用 |
 | --- | --- |
+| `xen help [-p <n> \| -l [关键词] \| <key>]` | 分页命令表 / 条目详情 / 关键词检索（统一用法表） |
 | `xen run <file.x\|脚本名> [args...]` | 编译并执行（VM + JIT）；项目入口 / x.json scripts |
 | `xen ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
 | `xen build <file.x\|.> [-o out] [--ext e.cpp]` | 打包为独立可执行文件；项目目录可整包（含内嵌依赖） |
@@ -92,6 +94,8 @@ xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）
 | `xen pack build [path] [-o out.xe] [--targets ...]` | 构建模块并打包为 `.xe`（元信息 + .e + 各平台 C++ 扩展） |
 | `xen install [file.xe] [--local]` | 安装 `.xe` 包（默认全局 `~/.x/module/`，`--local` 装项目 `.x/`）；无参数则解析项目 `x.json`/`x.mod.json` 的 `dependencies` 逐个安装并生成 `x.lock.json` |
 | `xen add @scope/name[@ver] [--local]` | 从 registry 下载并安装包（GitHub 源自动走镜像） |
+| `xen list [--local]`（别名 `ls`） | 列出本地已安装的包 |
+| `xen remove @scope/name [--local] [--cache]`（别名 `uninstall`/`rm`） | 卸载本地包并清理源缓存 |
 | `xen search <关键词>` | 搜索 registry 中的包 |
 | `xen info @scope/name [@ver]` | 查看包 / 版本详情 |
 | `xen publish [dir] [--to github,gitee] [--ci\|--local] [--force\|--republish] [--url U] [--scope S] [--repo O/R] [--xe PATH]` | 打包并发 release + 提交 registry |
@@ -272,11 +276,17 @@ x-lang/
 │   ├── buildgraphmod.cpp  # buildgraph / incremental 模块：增量构建 DAG 与账本
 │   ├── sourcemapmod.cpp   # sourcemap 模块：Source Map v3 生成与位置解码
 │   ├── sampler.cpp        # LAX_SAMPLE=1 的采样剖析器
+│   ├── cli_text.h         # xen 统一用法表（CLI 命令 / 语法 / 模块符号 / 原生函数签名）
+│   ├── cli_style.h        # CLI 颜色输出规则（NO_COLOR / 非 TTY 自动降级）
+│   ├── usage.{h,cpp}      # 运行时用法查询入口（参数错误提示复用用法表，不硬编码）
+│   ├── native_builtins.cpp # 内嵌原生库注册（fiso / socket / openssl，仅位置参数）
+│   ├── native_usage_table.h # 原生函数签名表（由 x.skills 生成，供 xen help 展开）
+│   ├── native/            # 内嵌原生库实现（fiso / socket / openssl，含 bionic 条件编译）
 │   ├── ext_api.cpp        # 扩展 ABI（C 接口 + dlopen + 全局指令注册）
 │   ├── abi.h              # 对外暴露的扩展头文件
 │   ├── pkg.{h,cpp}        # 包机制：清单 / .xe 容器 / _x_ 缓存 / C++ 扩展编译
 │   ├── sqlmod.cpp         # sql 模块（SQLite）与 registry 模块（注册表）
-│   └── main.cpp           # xen CLI（run/ast/build/init/pack/install/update/cmd）
+│   └── main.cpp           # xen CLI（run/ast/build/init/pack/install/update/cmd/help 等）
 ├── third_party/sljit/     # vendored SLJIT（BSD-2-Clause，四架构 JIT 后端）
 ├── third_party/nlohmann/  # vendored nlohmann/json（MIT）
 ├── third_party/xhash/     # 自写哈希与编码单文件库（MIT）
@@ -350,6 +360,12 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 ./build/native/xen run tests/comprehensive.x      # 综合覆盖
 ./build/native/xen run tests/fixes.x              # 历轮修复的回归
 ./build/native/xen run tests/sql_registry.x       # SQL API + 注册表 API
+./build/native/xen run tests/incdec_and_friends.x # ++/--、re 命名组、csv.read、Counter 自增、chan 迭代
+./build/native/xen run tests/attributes.x         # 属性装饰器与轻量元表（__attrs__ 等）
+./build/native/xen run tests/hygienic_macros.x    # AST 卫生宏（gensym 重命名 / 递归拒绝 / 深度上限）
+./build/native/xen run tests/methods_extend.x     # extend 扩展方法与 UFCS 方法槽
+./build/native/xen run tests/context_keywords.x   # macro / extend 语句起始上下文关键字
+./build/native/xen run tests/expansion_conflicts.x # 宏 / extend / 元表统一冲突诊断（含 tests/conflicts 夹具）
 ./build/native/xen run tests/closure_layer.x      # 收口层（re 偏移/os.path/pop/导出面）
 ./build/native/xen run tests/syntax_wishes.x      # 语法层（?. / ?? / 展开 / 循环 else / 动态类）
 ./build/native/xen run tests/pkgmodel/main.x      # 包模型（相对 import/目录包/命名空间/__all__）
