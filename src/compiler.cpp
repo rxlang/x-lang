@@ -1352,16 +1352,42 @@ bool Compiler::isMetadataAttr(AST* decor, std::string& attrName, AST*& valueExpr
     return true;
 }
 
+// 元表键保留口径：对象模型/反射的 `__x__` 特殊名不得作为属性键，
+// 否则元表键会与内建特殊属性同名、在读取时分派不清。
+static bool isReservedMetaKey(const std::string& n) {
+    if (n.size() >= 4 && n.compare(0, 2, "__") == 0 &&
+        n.compare(n.size() - 2, 2, "__") == 0)
+        return true;
+    static const std::unordered_set<std::string> reserved = {
+        "__name__", "__file__", "__class__", "__doc__", "__annotations__",
+        "__methods__", "__ops__", "__match_args__", "__attrs__",
+        "__field_attrs__", "__method_attrs__", "__bases__", "__dict__", "__module__",
+    };
+    return reserved.count(n) != 0;
+}
+
 std::vector<AST*> Compiler::emitAttrMeta(Gen& g, const std::vector<AST*>& decorators,
                                          const std::function<void(Gen&)>& loadTarget,
                                          uint8_t kind, const std::string& fieldName) {
-    struct Entry { std::string name; AST* value; };
+    struct Entry { std::string name; AST* value; int line; };
     std::vector<Entry> metas;
     std::vector<AST*> normal;
     for (auto* d : decorators) {
         std::string nm; AST* ve = nullptr;
-        if (isMetadataAttr(d, nm, ve)) metas.push_back({nm, ve});
+        if (isMetadataAttr(d, nm, ve)) metas.push_back({nm, ve, d->line});
         else normal.push_back(d);
+    }
+    // 编译期校验：元表键不得撞内建特殊名，同一目标上不得重复声明（不静默覆盖）
+    std::unordered_map<std::string, int> seenKeys;
+    for (auto& e : metas) {
+        if (isReservedMetaKey(e.name))
+            errConflict(strfmt("元表键 '", e.name,
+                               "' 与内建特殊名冲突（'__x__' 形式保留给对象模型与反射），不静默覆盖"),
+                        e.line);
+        auto ins = seenKeys.emplace(e.name, e.line);
+        if (!ins.second)
+            errConflict(strfmt("元表键 '", e.name, "' 重复声明（第 ", ins.first->second,
+                               " 行已声明），不静默覆盖"), e.line);
     }
     if (!metas.empty()) {
         loadTarget(g);
@@ -3853,8 +3879,8 @@ void Compiler::expandMacros(Module* mod) {
     std::function<std::vector<AST*>(const MacroInfo&, Call*, int)> instantiate =
         [&](const MacroInfo& mi, Call* c, int depth) -> std::vector<AST*> {
         if (c->args.size() != mi.params.size())
-            err(strfmt("宏 ", mi.name, " 需要 ", mi.params.size(), " 个参数，实际传入 ",
-                       c->args.size()), c->line);
+            errConflict(strfmt("宏 '", mi.name, "' 需要 ", mi.params.size(),
+                               " 个参数，实际传入 ", c->args.size()), c->line);
         // 实参在调用点展开：允许同一宏的嵌套调用（如 twice(twice(3))），
         // 递归禁令只针对宏体内部，深度由 depth 上限兜底。
         auto savedActive = active;
@@ -3875,7 +3901,9 @@ void Compiler::expandMacros(Module* mod) {
                         if (auto* r = dynamic_cast<Return*>(body[0])) ex = r->value;
                         else if (auto* es = dynamic_cast<ExprStmt*>(body[0])) ex = es->value;
                     }
-                    if (!ex) err("宏 " + nm->id + " 不能用作表达式", argNode->line);
+                    if (!ex)
+                        errConflict("宏 '" + nm->id + "' 不能用作表达式（宏体不是单表达式）",
+                                    argNode->line);
                     argNode = ex;
                 }
             }
@@ -3931,7 +3959,9 @@ void Compiler::expandMacros(Module* mod) {
     };
 
     expandStmts = [&](std::vector<AST*>& list, int depth) {
-        if (depth > 16) err("宏展开超过最大深度 16（可能存在循环展开）", 0);
+        if (depth > 16)
+            errConflict("宏展开超过最大深度 16（可能存在循环展开）",
+                        list.empty() ? 0 : list[0]->line);
         std::vector<AST*> out;
         for (auto* s : list) {
             if (auto* es = dynamic_cast<ExprStmt*>(s)) {
@@ -3940,11 +3970,12 @@ void Compiler::expandMacros(Module* mod) {
                         auto it = macros.find(nm->id);
                         if (it != macros.end()) {
                             if (std::find(active.begin(), active.end(), nm->id) != active.end())
-                                err("宏 " + nm->id + " 不能递归调用自身", c->line);
+                                errConflict("宏 '" + nm->id + "' 不能递归调用自身（会无限展开）",
+                                            c->line);
                             active.push_back(nm->id);
                             auto body = instantiate(it->second, c, depth);
+                            expandStmts(body, depth + 1);   // 保留 active，直接递归在这里报冲突
                             active.pop_back();
-                            expandStmts(body, depth + 1);
                             for (auto* bs : body) out.push_back(bs);
                             continue;
                         }
@@ -3958,25 +3989,29 @@ void Compiler::expandMacros(Module* mod) {
 
     expandNode = [&](AST* n, int depth) -> AST* {
         if (!n) return nullptr;
-        if (depth > 16) err("宏展开超过最大深度 16（可能存在循环展开）", n->line);
+        if (depth > 16)
+            errConflict("宏展开超过最大深度 16（可能存在循环展开）", n->line);
         // 表达式位置的宏调用：要求宏体为单条 Return / ExprStmt
         if (auto* c = dynamic_cast<Call*>(n)) {
             if (auto* nm = dynamic_cast<Name*>(c->func)) {
                 auto it = macros.find(nm->id);
                 if (it != macros.end()) {
                     if (std::find(active.begin(), active.end(), nm->id) != active.end())
-                        err("宏 " + nm->id + " 不能递归调用自身", c->line);
+                        errConflict("宏 '" + nm->id + "' 不能递归调用自身（会无限展开）",
+                                    c->line);
                     active.push_back(nm->id);
                     auto body = instantiate(it->second, c, depth);
-                    active.pop_back();
                     AST* ex = nullptr;
                     if (body.size() == 1) {
                         if (auto* r = dynamic_cast<Return*>(body[0])) ex = r->value;
                         else if (auto* es = dynamic_cast<ExprStmt*>(body[0])) ex = es->value;
                     }
                     if (!ex)
-                        err("宏 " + nm->id + " 不能用作表达式（宏体不是单表达式）", c->line);
-                    return expandNode(ex, depth + 1);
+                        errConflict("宏 '" + nm->id + "' 不能用作表达式（宏体不是单表达式）",
+                                    c->line);
+                    AST* res = expandNode(ex, depth + 1);   // 保留 active，直接递归报冲突
+                    active.pop_back();
+                    return res;
                 }
             }
         }
@@ -4010,7 +4045,8 @@ void Compiler::expandMacros(Module* mod) {
         if (!n) return;
         if (auto* md = dynamic_cast<MacroDef*>(n)) {
             if (macros.count(md->name))
-                err(strfmt("宏 ", md->name, " 重复定义"), md->line);
+                errConflict(strfmt("宏 '", md->name, "' 重复定义（第 ",
+                                   macros[md->name].line, " 行已定义）"), md->line);
             macros[md->name] = MacroInfo{md->name, paramsOf(md->args), md->body, md->line};
         }
         for (auto& f : n->fields()) {
@@ -4069,14 +4105,137 @@ void Compiler::desugarUFCS(Module* mod) {
     for (auto* s : mod->body) visit(s);
 }
 
+// ---------------------------------------------------------------- 编译期展开冲突检查
+// extend 扩展方法：同一目标类型重复注册、与已有类方法/内建方法同名时
+// 编译期直接报「编译期展开冲突」，不静默落到已有方法分派上。
+// 目标类型无法在编译期解析（如动态构造的类）时，由运行期 OP_SET_ATTRS 兜底拒绝覆盖。
+void Compiler::checkExpansionConflicts(Module* mod) {
+    struct ClassInfo {
+        std::string name;
+        std::unordered_map<std::string, int> methods;   // 方法名 -> 行号
+        std::vector<std::string> bases;
+    };
+    std::unordered_map<std::string, ClassInfo> classes;
+    for (auto* cn : mod->walk()) {
+        auto* n = const_cast<AST*>(cn);
+        if (auto* cd = dynamic_cast<ClassDef*>(n)) {
+            ClassInfo ci;
+            ci.name = cd->name;
+            for (auto* st : cd->body)
+                if (auto* fd = dynamic_cast<FunctionDef*>(st))
+                    ci.methods[fd->name] = fd->line;
+            for (auto* b : cd->bases)
+                if (auto* bn = dynamic_cast<Name*>(b)) ci.bases.push_back(bn->id);
+            classes[cd->name] = ci;
+        } else if (auto* ide = dynamic_cast<InterfaceDef*>(n)) {
+            ClassInfo ci;
+            ci.name = ide->name;
+            for (auto* st : ide->body)
+                if (auto* fd = dynamic_cast<FunctionDef*>(st))
+                    ci.methods[fd->name] = fd->line;
+            classes.emplace(ide->name, ci);
+        }
+    }
+
+    // 目标表达式的可读渲染（用于冲突文案与重复注册判定）
+    std::function<std::string(AST*)> render = [&](AST* t) -> std::string {
+        if (!t) return "";
+        if (auto* nm = dynamic_cast<Name*>(t)) return nm->id;
+        if (auto* at = dynamic_cast<Attribute*>(t)) {
+            std::string b = render(at->value);
+            return b.empty() ? "" : b + "." + at->attr;
+        }
+        if (auto* su = dynamic_cast<Subscript*>(t)) {
+            std::string b = render(su->value), ix = render(su->index);
+            return (b.empty() || ix.empty()) ? "" : b + "[" + ix + "]";
+        }
+        if (auto* c = dynamic_cast<Constant*>(t)) {
+            if (auto* pi = std::get_if<int64_t>(&c->value)) return std::to_string(*pi);
+            if (auto* ps = std::get_if<std::string>(&c->value)) return *ps;
+            if (auto* pb = std::get_if<bool>(&c->value)) return *pb ? "True" : "False";
+            return "None";
+        }
+        return "";
+    };
+
+    // 沿模块内类继承链查已有方法（返回所属类名与行号）
+    std::function<bool(const std::string&, const std::string&,
+                       std::unordered_set<std::string>&,
+                       std::string&, int&)> lookupClassMethod;
+    lookupClassMethod = [&](const std::string& cname, const std::string& mname,
+                            std::unordered_set<std::string>& seen,
+                            std::string& owner, int& mline) -> bool {
+        if (!seen.insert(cname).second) return false;
+        auto it = classes.find(cname);
+        if (it == classes.end()) return false;
+        auto mit = it->second.methods.find(mname);
+        if (mit != it->second.methods.end()) {
+            owner = cname;
+            mline = mit->second;
+            return true;
+        }
+        for (auto& b : it->second.bases)
+            if (lookupClassMethod(b, mname, seen, owner, mline)) return true;
+        return false;
+    };
+
+    // 同一目标类型（按目标表达式标识）→ 方法名 -> 首次注册行号
+    std::unordered_map<std::string, std::unordered_map<std::string, int>> seenByType;
+    for (auto* cn : mod->walk()) {
+        auto* xd = dynamic_cast<ExtendDef*>(const_cast<AST*>(cn));
+        if (!xd) continue;
+        std::string label = render(xd->target);
+        if (label.empty()) label = xd->target ? xd->target->clsName() : "<expr>";
+        std::string key = render(xd->target);
+        if (key.empty())
+            key = "@" + std::to_string(xd->line) + ":" + std::to_string(xd->col);
+
+        const ClassInfo* ci = nullptr;
+        int btid = -1;
+        if (auto* nm = dynamic_cast<Name*>(xd->target)) {
+            auto cit = classes.find(nm->id);
+            if (cit != classes.end()) ci = &cit->second;
+            else btid = builtinTypeIdByName(nm->id);
+        }
+
+        for (auto* st : xd->body) {
+            auto* fd = dynamic_cast<FunctionDef*>(st);
+            if (!fd) continue;
+            auto& mt = seenByType[key];
+            auto pit = mt.find(fd->name);
+            if (pit != mt.end())
+                errConflict(strfmt("extend ", label, " 的方法 '", fd->name,
+                                   "' 重复注册（第 ", pit->second, " 行已定义），不静默覆盖"),
+                            fd->line);
+            mt[fd->name] = fd->line;
+
+            if (ci) {
+                std::unordered_set<std::string> seen;
+                std::string owner;
+                int mline = 0;
+                if (lookupClassMethod(ci->name, fd->name, seen, owner, mline))
+                    errConflict(strfmt("extend ", label, " 定义的方法 '", fd->name,
+                                       "' 与类 '", owner, "' 已有的方法同名（第 ", mline,
+                                       " 行定义），不静默覆盖"), fd->line);
+            } else if (btid >= 0) {
+                if (builtinTypeHasMethod(btid, fd->name))
+                    errConflict(strfmt("extend ", label, " 定义的方法 '", fd->name,
+                                       "' 与内建类型 '", label, "' 的已有方法同名，不静默覆盖"),
+                                fd->line);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 模块编译
 uint32_t Compiler::compileModuleSource(const std::string& src, const std::string& name) {
     Lexer lx(src, name);
     Parser p(lx.tokenize(), name);
     Module* mod = p.parseModule();
 
-    // 编译期 AST→AST 卫生宏展开 + UFCS 脱糖（先于作用域分析与命名检查）
+    // 编译期 AST→AST 卫生宏展开 + 冲突检查 + UFCS 脱糖（先于作用域分析与命名检查）
     expandMacros(mod);
+    checkExpansionConflicts(mod);
     desugarUFCS(mod);
 
     // import 2 命名检查（导出面重名 / from-import 与作用域已有名冲突）

@@ -65,6 +65,9 @@ private:
     }
 
     // ---- 语句 ----
+    // 上下文关键字前瞻：仅语句起始的 `macro name(...):` / `extend <target>:` 形式生效
+    bool looksLikeMacroDef() const;
+    bool looksLikeExtendDef() const;
     std::vector<ast::AST*> parseStmtList(bool allowDedentEnd = false);
     std::vector<ast::AST*> parseStatement();
     std::vector<ast::AST*> parseStatementInner();

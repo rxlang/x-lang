@@ -1680,9 +1680,29 @@ Value VM::execute(Frame& frame) {
                             d->setStr(fieldName, Value(fld));
                         }
                     } else if (kind == 2) {
-                        // 扩展方法槽：按类型 id 登记，O(1) 查表
+                        // 扩展方法槽：按类型 id 登记，O(1) 查表。
+                        // 编译期已拦截能静态判定的冲突；这里兜底动态目标（如
+                        // type() 构造的类 / 跨模块 extend），拒绝静默覆盖。
                         auto& tbl = extMethods[typeKeyOf(target)];
-                        for (auto& [an, av] : pairs) tbl[internUid(an)] = av;
+                        for (auto& [an, av] : pairs) {
+                            uint32_t uid = internUid(an);
+                            if (tbl.count(uid))
+                                throw RuntimeError(strfmt(
+                                    "扩展方法冲突：类型上已注册方法 '", an,
+                                    "'（重复 extend），不静默覆盖"));
+                            if (target.isObj() && target.u.obj->type == ObjType::Class) {
+                                auto* cls = static_cast<ClassObj*>(target.u.obj);
+                                Value old;
+                                if (findClassMethodUid(cls, uid, old))
+                                    throw RuntimeError(strfmt(
+                                        "扩展方法冲突：类已有方法 '", an, "'，不静默覆盖"));
+                                if (cls->isBuiltin && cls->builtinType >= 0 &&
+                                    methodByUid((ObjType)cls->builtinType, uid))
+                                    throw RuntimeError(strfmt(
+                                        "扩展方法冲突：内建类型已有方法 '", an, "'，不静默覆盖"));
+                            }
+                            tbl[uid] = av;
+                        }
                     } else if (target.isObj()) {
                         Obj* o = target.u.obj;
                         if (o->type == ObjType::Func) {

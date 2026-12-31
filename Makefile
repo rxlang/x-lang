@@ -211,7 +211,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
 	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
-	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x \
+	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x tests/context_keywords.x tests/expansion_conflicts.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
 	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \
@@ -360,6 +360,22 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	   ! echo "$$out" | grep -q "意外的符号 ''"; then \
 		echo "  [PASS] 意外符号报错显示可读 token"; \
 	else echo "  [FAIL] 意外符号报错检查: rc=$$rc $$out"; exit 1; fi
+	@# 宏 / extend（含 UFCS 方法槽）/ 属性元表：统一「编译期展开冲突」诊断，不静默覆盖
+	@for spec in \
+	  "macro_expr.x|宏体不是单表达式" \
+	  "macro_rec.x|不能递归调用自身" \
+	  "ext_existing.x|与类 'P' 已有的方法同名" \
+	  "ext_dup.x|重复注册" \
+	  "ext_builtin.x|与内建类型 'str' 的已有方法同名" \
+	  "meta_reserved.x|与内建特殊名冲突" \
+	  "meta_dup.x|重复声明"; do \
+		f=$${spec%%|*}; pat=$${spec#*|}; \
+		out=$$($(BUILD)/xen run tests/conflicts/$$f 2>&1); rc=$$?; \
+		if [ $$rc -eq 1 ] && echo "$$out" | grep -q "编译期展开冲突：" && \
+		   echo "$$out" | grep -q "$$pat"; then \
+			echo "  [PASS] 编译期展开冲突: $$f ($$pat)"; \
+		else echo "  [FAIL] 编译期展开冲突 $$f: rc=$$rc $$out"; exit 1; fi; \
+	done
 	@echo "== JIT 一致性 =="
 	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
 	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
@@ -370,7 +386,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
-	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x \
+	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x tests/context_keywords.x tests/expansion_conflicts.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
 	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \

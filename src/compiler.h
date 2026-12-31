@@ -189,6 +189,7 @@ private:
 
     // 轻量属性元表（@route / @inject / @serialize / @attr）：编译期识别并登记
     void expandMacros(ast::Module* mod);
+    void checkExpansionConflicts(ast::Module* mod);
     void desugarUFCS(ast::Module* mod);
     bool isMetadataAttr(ast::AST* decor, std::string& attrName, ast::AST*& valueExpr);
     std::vector<ast::AST*> emitAttrMeta(Gen& g, const std::vector<ast::AST*>& decorators,
@@ -231,6 +232,10 @@ private:
     [[noreturn]] void err(const std::string& msg, int line = 0) {
         throw XError(strfmt(curFile, line > 0 ? strfmt(":", line) : std::string(""), ": ", msg),
                      curFile, line, 0);
+    }
+    // 编译期展开冲突统一文案：宏 / extend（UFCS 方法槽）/ 属性元表三类共用
+    [[noreturn]] void errConflict(const std::string& msg, int line = 0) {
+        err("编译期展开冲突：" + msg, line);
     }
 
     friend class ScopeBuilder;

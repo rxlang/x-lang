@@ -158,8 +158,8 @@ std::vector<AST*> Parser::parseStatementInner() {
     if (checkName("switch")) return {parseSwitch()};
     if (checkName("concept")) return {parseConceptDef()};
     if (checkName("constexpr")) return {parseConstexprDecl()};
-    if (checkName("macro")) return {parseMacroDef()};
-    if (checkName("extend")) return {parseExtendDef()};
+    if (looksLikeMacroDef()) return {parseMacroDef()};
+    if (looksLikeExtendDef()) return {parseExtendDef()};
     if (checkName("xen_cmd")) return {parseXenCmd()};
     // type Name = ...（类型别名；type 后必须跟 NAME 且其后为 '='）
     if (checkName("type") && peek().type == TokType::NAME &&
@@ -495,6 +495,46 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
     }
     expectOp(")");
     return res;
+}
+
+bool Parser::looksLikeMacroDef() const {
+    if (!checkName("macro")) return false;
+    const Token& n = peek();          // 宏名必须是合法标识符
+    if (n.type != TokType::NAME || isKeyword(n.text)) return false;
+    const Token& p = peek(2);         // 后接形参列表 '('，区别于 `macro(x)` 调用
+    return p.type == TokType::OP && p.text == "(";
+}
+
+bool Parser::looksLikeExtendDef() const {
+    if (!checkName("extend")) return false;
+    size_t i = pos + 1;
+    int depth = 0;
+    bool sawTarget = false;
+    while (i < toks.size()) {
+        const Token& t = toks[i];
+        if (t.type == TokType::NEWLINE || t.type == TokType::EOF_ ||
+            t.type == TokType::INDENT || t.type == TokType::DEDENT)
+            return false;
+        if (t.type == TokType::OP) {
+            if (t.text == "(" || t.text == "[" || t.text == "{") {
+                depth++;
+                sawTarget = true;
+            } else if (t.text == ")" || t.text == "]" || t.text == "}") {
+                depth--;
+            } else if (depth == 0 && t.text == ":") {
+                // `extend Type:` 需要类型表达式；`extend:` 是标签、`extend: T = ...` 是注解赋值
+                return sawTarget;
+            } else if (depth == 0 && (t.text == "=" || t.text == "," || t.text == ";")) {
+                // 赋值/逗号/分号开头的语句不是扩展块（extend 作为普通标识符）
+                return false;
+            }
+        }
+        if (depth == 0 && (t.type == TokType::NAME || t.type == TokType::NUMBER ||
+                           t.type == TokType::STRING))
+            sawTarget = true;
+        i++;
+    }
+    return false;
 }
 
 AST* Parser::parseMacroDef() {

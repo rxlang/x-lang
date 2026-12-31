@@ -4,6 +4,15 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-31（macro / extend 改为上下文关键字；统一「编译期展开冲突」诊断）
+
+- **关键字收窄**：`macro` / `extend` 从保留字表移除，改为语句起始形式的上下文关键字（`macro name(...):` / `extend Type:`）；变量、参数、类字段、方法名、属性键、字符串键、标签等标识符位置可继续使用同名单词，原有宏定义与扩展块语法不变。解析器新增 `looksLikeMacroDef` / `looksLikeExtendDef` 前瞻，避免把 `macro = 1`、`extend(1)`、`extend:` 标签误判为定义。
+- **统一冲突诊断**：新增 `Compiler::errConflict`，宏 / `extend`（含 UFCS 方法槽）/ 属性元表三类编译期展开冲突共用 `编译期展开冲突：…` 文案并定位到行：
+  - 宏：参数个数不符、表达式位置使用语句宏（宏体不是单表达式）、直接/间接递归（修复此前先 pop active 导致退化成深度超限的问题）、深度上限、重复定义；
+  - `extend`：同一目标类型重复注册同名方法、与已有类方法（含基类）或内建类型方法同名，编译期拒绝而不是静默落到已有分派；`type()` 动态类等编译期无法解析目标的情况由运行期 `OP_SET_ATTRS` 兜底抛 `扩展方法冲突`；
+  - 元表：`__x__` 内建特殊名不得作为元表键，同一目标上重复声明同一元表键报冲突，不静默覆盖。
+- 测试：新增 `tests/context_keywords.x`、`tests/expansion_conflicts.x` 与 `tests/conflicts/` 7 个编译期冲突夹具（Makefile `make test` 校验）。
+
 ### 2026-12-31（落地 attributes 元表 / AST 卫生宏 / 扩展方法与 UFCS）
 
 按 `docs/FEATURES.md` §12 口径完成三项能力并纳入回归测试：

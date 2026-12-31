@@ -943,6 +943,10 @@ bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm)
 // 内建类型类对象（单例）
 class ClassObj;
 Value builtinTypeClass(ObjType t);   // 内建类型类对象（单例，返回持有引用的 Value）
+// 编译期诊断辅助：内建类型名 → ObjType 编号（-1 表示不是内建类型名）；
+// 内建类型是否已声明同名方法（含标量方法表）。
+int builtinTypeIdByName(const std::string& name);
+bool builtinTypeHasMethod(int builtinType, const std::string& name);
 // 类型描述检查（as/satisfies/instanceof 运行时）
 bool typeCheckDesc(VM& vm, const std::string& desc, const Value& v);
 // 沿类层次查方法（只查 methods，不绑定、不构造 BoundMethod）；找到返回 true。

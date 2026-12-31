@@ -3493,6 +3493,37 @@ const std::unordered_map<std::string, NativeMethod>& parserMethods() {
     return m;
 }
 
+int builtinTypeIdByName(const std::string& name) {
+    static const std::unordered_map<std::string, int> m = {
+        {"int", (int)ObjType::Int}, {"float", (int)ObjType::Float},
+        {"bool", (int)ObjType::Bool}, {"NoneType", (int)ObjType::NoneType},
+        {"str", (int)ObjType::Str}, {"String", (int)ObjType::Str},
+        {"list", (int)ObjType::List}, {"tuple", (int)ObjType::Tuple},
+        {"dict", (int)ObjType::Dict}, {"set", (int)ObjType::Set},
+        {"range", (int)ObjType::Range},
+        {"bytearray", (int)ObjType::ByteArray}, {"bytes", (int)ObjType::ByteArray},
+        {"function", (int)ObjType::Func}, {"generator", (int)ObjType::Generator},
+        {"iterator", (int)ObjType::Iterator}, {"file", (int)ObjType::File},
+        {"module", (int)ObjType::Module}, {"code", (int)ObjType::Code},
+        {"slice", (int)ObjType::Slice}, {"cell", (int)ObjType::Cell},
+        {"pattern", (int)ObjType::Pattern}, {"match", (int)ObjType::RegexMatch},
+        {"token", (int)ObjType::Token}, {"astnode", (int)ObjType::AstNode},
+        {"ArgumentParser", (int)ObjType::ArgParser},
+        {"Namespace", (int)ObjType::ArgNamespace},
+        {"Exception", (int)ObjType::ExceptionObj},
+        {"method", (int)ObjType::BoundMethod},
+        {"Integer", (int)ObjType::Int}, {"Double", (int)ObjType::Float},
+        {"Boolean", (int)ObjType::Bool},
+    };
+    auto it = m.find(name);
+    return it == m.end() ? -1 : it->second;
+}
+
+bool builtinTypeHasMethod(int builtinType, const std::string& name) {
+    if (builtinType < 0) return false;
+    return methodByUid((ObjType)builtinType, internUid(name)) != nullptr;
+}
+
 // ---------------------------------------------------------------- 内建类型类对象（单例）
 Value builtinTypeClass(ObjType t) {
     static std::unordered_map<int, Value> cache;
