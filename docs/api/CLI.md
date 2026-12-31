@@ -6,12 +6,13 @@
 xen <command> [options] [arguments]
 ```
 
-不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页；`xen help <命令|语法|模块.函数>` 查看详细用法（如 `xen help run`、`xen help match`、`xen help system.popen`、`xen help openssl.hash`、`xen help native`）；`xen help -l [关键词]` 列出用法表全部条目（如 `xen help -l fiso`）。全部 CLI 命令、语言语法、标准库符号与 286 个原生函数签名集中在 `src/cli_text.h` + `src/native_usage_table.h` 的同一张表里，运行时参数错误的用法串也来自该表，逻辑代码不硬编码。颜色规则见 `src/cli_style.h`：错误/编译错误为红色、警告黄色、提示青色、进度暗色、成功绿勾，运行时错误的异常名/行号/插入符也着色；非 TTY 或设置 `NO_COLOR` / `TERM=dumb` 时自动关闭颜色（无颜色下输出与旧版逐字节一致，不影响脚本解析）。
+不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页；`xen help <命令|语法|模块.函数>` 查看详细用法（如 `xen help run`、`xen help match`、`xen help macro`、`xen help extend`、`xen help attr`、`xen help conflict`、`xen help system.popen`、`xen help openssl.hash`、`xen help native`）；`xen help -l [关键词]` 列出用法表全部条目（如 `xen help -l fiso`）。全部 CLI 命令、语言语法、标准库符号与 286 个原生函数签名集中在 `src/cli_text.h` + `src/native_usage_table.h` 的同一张表里，运行时参数错误的用法串也来自该表，逻辑代码不硬编码。颜色规则见 `src/cli_style.h`：错误/编译错误为红色、警告黄色、提示青色、进度暗色、成功绿勾，运行时错误的异常名/行号/插入符也着色；非 TTY 或设置 `NO_COLOR` / `TERM=dumb` 时自动关闭颜色（无颜色下输出与旧版逐字节一致，不影响脚本解析）。
 
 ## 命令总览
 
 | 命令 | 作用 |
 |------|------|
+| `xen help [-p <n> \| -l [关键词] \| <key>]` | 查看分页命令表 / 条目详情 / 关键词检索（统一用法表；`xen help help` 自身也有条目） |
 | `xen run <file.x\|脚本名> [args...]` | 编译并运行脚本（VM + JIT）；支持项目入口与 x.json scripts |
 | `xen ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
 | `xen build <file.x\|.> [-o out] [--ext e.cpp]` | 打包为独立可执行文件；项目目录可整包（含内嵌依赖与注册表种子） |

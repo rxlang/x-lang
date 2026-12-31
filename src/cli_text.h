@@ -39,6 +39,27 @@ inline const std::size_t PAGE_COUNT = sizeof(PAGES) / sizeof(PAGES[0]);
 inline const Item ITEMS[] = {
     // ---- 第 1 页：运行与编译 ----
     {
+        "help",
+        "xen help [-p <n> | -l [关键词] | <命令|语法|模块.函数>]",
+        "查看分页命令表 / 条目详情 / 关键词检索",
+        1,
+        R"HELP(xen help — 帮助与统一用法表
+
+用法:
+  xen help                       第 1 页：运行与编译
+  xen help -p <n>                翻到第 n 页（1~5：运行与编译 / 项目与包管理 /
+                                 Registry 仓库 / 系统与扩展 / 通用选项与环境变量）
+  xen help <key>                 查看条目详情：CLI 命令、语言语法（如 if / macro /
+                                 extend / ufcs / attr / conflict）、模块函数
+                                 （system.popen）、原生函数（fiso.read）
+  xen help -l [关键词]           按关键词列出用法表全部条目（缺省列出全部）
+
+说明: 全部 CLI 命令、语言语法、标准库符号与原生函数签名集中在同一张表
+（src/cli_text.h + src/native_usage_table.h），运行时参数错误的用法串也取自该表。
+别名: xen --help / xen -h；不带参数运行 xen 输出第 1 页并以退出码 2 结束；
+未知 key 输出错误并以退出码 2 结束。)HELP"
+    },
+    {
         "run",
         "xen run [file.x|脚本名] [--ext so] [--no-opt] [--no-jit|--jit] [--jit-threshold N] [--trace] [--] [args...]",
         "编译并运行脚本（VM + JIT）",
@@ -658,6 +679,36 @@ switch / case 为历史形态（值相等分派）。)HELP"
 一律仅位置参数，且可选参数必须从前往后连续传。)HELP"
     },
     {
+        "macro",
+        "macro name(params): ...",
+        "编译期 AST 卫生宏（展开为语句或表达式，无运行时绑定）",
+        0,
+        R"HELP(macro — 编译期卫生宏
+
+用法:
+  macro swap(a, b):
+      tmp = a
+      a = b
+      b = tmp
+
+  macro twice(v):
+      return v + v
+
+  swap(x, y)          # 语句宏：按语句序列展开
+  twice(twice(3))     # 表达式宏：宏体为单条 return expr 时得 12
+
+规则:
+  · 编译期 AST → AST 展开，先于作用域分析；宏自身无运行时绑定（dir() 不可见）。
+  · 语句宏按语句序列展开；宏体为单条 return expr 时作为表达式宏。
+  · 卫生性: 宏体内新绑定的本地名（赋值、循环变量、内层 def/class）重命名为唯一
+    名字，不污染调用点同名变量；形参替换为调用点实参表达式，在调用点作用域求值。
+  · 实参个数不符、表达式位置使用语句宏、重复定义、直接/间接递归、展开深度超过
+    16，均报 `编译期展开冲突：…` 并定位到行。
+  · 不支持循环/条件生成代码，非图灵完备宏系统。
+
+相关: xen help conflict / xen help extend / xen help attr)HELP"
+    },
+    {
         "class",
         "class Name(Base[, ...]): ...",
         "类与继承（含接口、concept、运算符重载、参数属性）",
@@ -690,6 +741,100 @@ switch / case 为历史形态（值相等分派）。)HELP"
   Service.__methods__        # 约束要求的方法名列表
 
 说明: concept 名会注册进所在模块命名空间，可由 dir(mod) / getattr(mod, "Name") 取用。)HELP"
+    },
+    {
+        "attr",
+        "@attr(\"name\", value) / @route / @inject / @serialize / @meta",
+        "轻量元数据装饰器：写入 __attrs__ / __field_attrs__ / __method_attrs__ 元表",
+        0,
+        R"HELP(attr — 属性元表（轻量元数据）
+
+用法:
+  @route
+  def home(req):
+      ...
+
+  @attr("method", "GET")
+  @attr(url="/home")
+  def page(req):
+      ...
+
+  class User:
+      @serialize(skip=True)
+      password: str
+
+  home.__attrs__                      # {"route": True, "method": "GET", ...}
+  User.__field_attrs__["password"]    # {"serialize": True, "skip": True}
+  User.__method_attrs__["login"]      # 方法元数据（extend 扩展方法一并合并）
+
+规则:
+  · @route / @inject / @serialize / @meta 无参写法值为 True；@attr("name", value)
+    与 @attr(name=value) 等价，属性参数在定义处求值。
+  · 轻量元表而非注解处理器：不进运行时装饰链；实例与绑定方法自动转发到类 /
+    函数的元表；其余装饰器仍按原语义在定义时运行时应用。
+  · 元表键不得使用 `__x__` 形式的内建特殊名，同一目标上同一键不得重复声明，
+    否则报 `编译期展开冲突：…` 并定位到行。
+
+相关: xen help class / xen help extend / xen help conflict)HELP"
+    },
+    {
+        "extend",
+        "extend Type:\\n    def method(self, ...): ...",
+        "为类或内建类型注册扩展方法（按类型 id 进方法槽）",
+        0,
+        R"HELP(extend — 扩展方法
+
+用法:
+  class Point:
+      def __init__(self, x, y):
+          self.x = x; self.y = y
+
+  extend Point:
+      def norm2(self):
+          return self.x * self.x + self.y * self.y
+
+  extend str:
+      def shout(self):
+          return self + "!"
+
+  p = Point(3, 4)
+  p.norm2()             # 25；f = p.norm2; f() 同样得 25（绑定方法）
+  "hi".shout()          # "hi!"
+
+规则:
+  · 块内只能定义 def 方法；按类型 id 注册进方法槽（内建类型与用户类均支持，
+    子类实例继承基类扩展方法），调用按类型 id 命中，不扫字符串。
+  · 扩展方法可挂轻量属性装饰器，元数据合并进 Type.__method_attrs__。
+  · 同一目标重复注册同名扩展方法，或与已有类方法（含基类）/ 内建方法同名，
+    编译期报 `编译期展开冲突：…` 并定位到行，不静默覆盖；编译期无法解析目标
+    类型时（如 type() 动态构造的类）运行期拒绝覆盖并抛 `扩展方法冲突`。
+  · macro / extend 是语句起始的上下文关键字，可作变量、参数、字段、标签名。
+
+相关: xen help ufcs / xen help attr / xen help conflict)HELP"
+    },
+    {
+        "ufcs",
+        "x.f(a, ...) → 方法槽优先，未命中回退 f(x, a, ...)",
+        "统一函数调用语法：顶层函数可写成方法调用形式",
+        0,
+        R"HELP(ufcs — 统一函数调用语法
+
+用法:
+  def double(x):
+      return x * 2
+
+  3.double()          # 6，等价 double(3)
+
+规则:
+  · 模块顶层存在函数 f 时，x.f(a) 在编译期标记（Call.ufcs），不改变普通方法派发。
+  · 运行期先查方法槽：类方法 / extend 扩展槽 / 内建方法命中即按方法调用；未命中
+    回退为普通调用 f(x, a)，以 x 为首参。
+  · 因此 set.add、cordis.Context.plugin 不会被顶层同名函数遮蔽；*args 展开路径
+    保持普通方法派发。
+  · 编译期脱糖为方法槽查找或普通调用（优先按整数 uid + 类型 id 查表），禁止
+    运行时反射扫字符串。
+
+相关: xen help extend)HELP"
     },
     {
         "try",
@@ -790,6 +935,30 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
   with open("a.bin", "rb") as f: raw = f.read()
   text = raw.decode()
   with open("b.bin", "wb") as f: f.write(raw))HELP"
+    },
+
+    {
+        "conflict",
+        "编译期展开冲突：<原因>（宏 / extend / 属性元表统一诊断）",
+        "三类编译期展开冲突的统一文案、覆盖范围与定位规则",
+        0,
+        R"HELP(conflict — 编译期展开冲突诊断
+
+统一文案:
+  编译期展开冲突：<具体原因>
+  定位到出错行；错误位置与普通编译错误一致（源码行 + 插入符）。
+
+覆盖范围:
+  · 宏（macro）: 重复定义、实参个数不符、表达式位置使用语句宏、直接/间接递归、
+    展开深度超过 16；
+  · 扩展方法（extend / UFCS）: 同一目标重复注册同名方法、与已有类方法（含基类）
+    或内建类型方法同名；
+  · 属性元表（attr）: 元表键使用 __x__ 形式的内建特殊名、同一目标重复声明同一键。
+
+原则: 编译期能判定的冲突一律编译期报错、不静默覆盖；仅 type() 动态构造类等编译期
+无法解析目标的场景，由运行期 OP_SET_ATTRS 拒绝覆盖并抛 `扩展方法冲突`。
+
+相关: xen help macro / xen help extend / xen help attr)HELP"
     },
 
 // 三内置原生库的全部函数签名：展开进同一张表，供 xen help <模块.函数> 与参数错误共同查询。

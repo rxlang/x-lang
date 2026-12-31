@@ -4,6 +4,12 @@
 
 ## Unreleased（v1.0.0 之后的滚动开发）
 
+### 2026-12-31（补齐 `xen help` 用法表：help 自身与 macro / extend / ufcs / attr / conflict）
+
+- **CLI**：统一用法表（`src/cli_text.h`）补上 `help` 命令自身的第 1 页条目与详情（`-p <n>` / `-l [关键词]` / `<key>` 三种用法、5 页目录、退出码），此前 `xen help help` 报「用法表中没有 'help'」。
+- **语言语法条目**：新增 `macro`（AST 卫生宏：语句/表达式形态、gensym 重命名、禁止递归、深度上限 16）、`extend`（扩展方法块、按类型 id 注册、子类继承、属性合并）、`ufcs`（方法槽优先、未命中回退 `f(x, ...)`）、`attr`（属性装饰器与 `__attrs__` / `__field_attrs__` / `__method_attrs__` 元表）、`conflict`（宏 / extend / 属性元表统一的 `编译期展开冲突：…` 诊断范围与运行期兜底）；均可由 `xen help <key>` 查看、`xen help -l` 检索。
+- 文档：`docs/api/CLI.md` 命令总览补 `xen help` 行并更新示例 key；`docs/api/LANGUAGE.md` 在属性元表 / §5.6 宏 / §6.7 extend 与 UFCS 处标注对应 `xen help` 条目。
+
 ### 2026-12-31（macro / extend 改为上下文关键字；统一「编译期展开冲突」诊断）
 
 - **关键字收窄**：`macro` / `extend` 从保留字表移除，改为语句起始形式的上下文关键字（`macro name(...):` / `extend Type:`）；变量、参数、类字段、方法名、属性键、字符串键、标签等标识符位置可继续使用同名单词，原有宏定义与扩展块语法不变。解析器新增 `looksLikeMacroDef` / `looksLikeExtendDef` 前瞻，避免把 `macro = 1`、`extend(1)`、`extend:` 标签误判为定义。
