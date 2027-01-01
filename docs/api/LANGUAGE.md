@@ -571,6 +571,11 @@ f = p.norm2; f()      # 25（绑定方法）
 ```python
 x: int = 42
 z: int | string = 1              # 联合类型
+frags: Frag[] = []               # 数组简写，等价 list<Frag>
+named: list[Frag] = []           # 方括号泛型，等价 list<Frag>
+loose: unknown[] = []            # 等价 list<unknown>
+grid: dict[str, list[Frag]] = {} # 方括号泛型可嵌套
+maybe: Frag? = None              # 可空
 
 def identity<T>(value: T) -> T:  # 泛型
     return value
@@ -590,6 +595,8 @@ concept Numeric:
 def f<T: Numeric>(x: T) -> T:
     return x
 ```
+
+**泛型注解写法（数组与方括号泛型）**：`Frag[]`（数组后缀）与 `list[Frag]`、`list<Frag>` 三种写法等价，后缀可叠加（`Frag[][]` ≡ `list<list<Frag>>`、`(Frag | int)[]` ≡ `list<Frag | int>`）；`dict[str, list[Frag]]`、`tuple[int, str]`、`set[int]` 同理。注解元数据（`__annotations__`）、类型描述串与错误文案中统一规范化为 `list<Frag>` 形式；`type Frags = Frag[]` 的运行时绑定也是该描述串。`satisfies` / `as` / `instanceof` 对泛型做运行时检查：`list` / `set` 逐元素、`dict` 逐键值、`tuple` 逐位置（单参数按同质元组），空容器满足任意元素类型；`unknown` / `any` 为顶端类型、任意值均满足，`unknown[]` 即任意列表；自定义泛型类（如 `Box<int>`）运行时无类型实参，擦除后按基类型检查。注解本身仍是运行时约束描述而非静态推导。
 
 类型注解、泛型参数、接口列表作为元数据保留，可用于反射。`concept` 同时在运行时创建概念类型对象，`isinstance(x, C)` 会按概念声明的方法集做结构化检查。带约束的泛型函数 `def f<T: C>(x: T)` 在调用时校验实参：内置标量/容器类型宽松通过，自定义类型须具备概念要求的方法，否则抛 `TypeError`。`as`、`satisfies`、`instanceof`、`typeof`、`!` 在运行时求值。
 

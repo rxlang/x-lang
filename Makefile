@@ -214,7 +214,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x tests/context_keywords.x tests/expansion_conflicts.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x tests/generic_annotations.x; do \
 		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -261,6 +261,8 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	 { echo "  [FAIL] xen help os.system"; exit 1; }
 	@$(BUILD)/xen help system.system | grep -q "system.system(cmd)" || \
 	 { echo "  [FAIL] xen help system.system"; exit 1; }
+	@$(BUILD)/xen help types | grep -q "list\[Frag\]" || \
+	 { echo "  [FAIL] xen help types"; exit 1; }
 	@mkdir -p $(BUILD)/ext_smoke
 	@cp extensions/demo.cpp $(BUILD)/ext_smoke/demo.cpp
 	@printf 'import mathx\nprint(mathx.sqr(7), mathx.greet("x"))\n' > $(BUILD)/ext_smoke/app.x
@@ -389,7 +391,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x tests/context_keywords.x tests/expansion_conflicts.x \
 	          tests/closure_layer.x tests/syntax_wishes.x tests/pkgmodel/main.x tests/peg_parser.x tests/quote_codegen.x \
 	          tests/dynamic_proxy.x tests/spi_loader.x tests/cordis.x \
-	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x; do \
+	          tests/buildgraph.x tests/sourcemap.x tests/adv_opt.x tests/system_popen.x tests/diagnostics_contract.x tests/generic_annotations.x; do \
 		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
 		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
 		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \

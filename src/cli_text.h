@@ -683,6 +683,41 @@ switch / case 为历史形态（值相等分派）。)HELP"
 一律仅位置参数，且可选参数必须从前往后连续传。)HELP"
     },
     {
+        "types",
+        "T / T[] / T? / A | B / list[T] / list<T> / dict[K, V] / unknown[]",
+        "类型注解与泛型写法：数组简写、方括号泛型、联合/可空与运行时检查",
+        0,
+        R"HELP(types — 类型注解与泛型写法
+
+用法:
+  x: int = 42
+  frags: Frag[] = []              # 数组简写，等价 list<Frag>
+  named: list[Frag] = []          # 方括号泛型，等价 list<Frag>
+  loose: unknown[] = []           # 等价 list<unknown>
+  grid: dict[str, list[Frag]] = {}
+  maybe: Frag? = None             # 可空
+  choice: int | string = 1        # 联合
+
+规则:
+  · 后缀可叠加：Frag[][] ≡ list<list<Frag>>；(Frag | int)[] ≡ list<Frag | int>。
+  · 三种泛型写法 Frag[] / list[Frag] / list<Frag> 等价；注解元数据与错误文案里
+    统一规范化为 list<Frag>（dict<K, V> / tuple<A, B> / set<T> 同理）。
+  · satisfies / as / instanceof 在运行时检查泛型：list/set 逐元素、dict 逐键值、
+    tuple 逐位置；空容器满足任意元素类型。自定义泛型类（如 Box<int>）擦除参数
+    按基类检查。
+  · unknown 与 any 是顶端类型，任意值均满足；裸 unknown 可直接用于注解，
+    type A = unknown 绑定描述串 "unknown"（不再 NameError）。
+  · 注解本身不强制写时校验，定位是运行时约束描述（见 xen help def / class）。
+
+示例:
+  frags: Frag[] = [Frag("a")]
+  assert (frags satisfies Frag[]) == frags
+  assert ([1, "x"] satisfies unknown[]) == [1, "x"]
+  assert (None satisfies Frag[]?) is None
+
+相关: xen help def / xen help class / xen help concept / xen help attr)HELP"
+    },
+    {
         "macro",
         "macro name(params): ...",
         "编译期 AST 卫生宏（展开为语句或表达式，无运行时绑定）",

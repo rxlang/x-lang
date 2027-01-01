@@ -293,3 +293,19 @@ args.get("name")
 | `mod.__name__` / `mod.__file__` | 模块名与源文件路径（内置模块无 `__file__`） |
 
 方法表的注册方式见 [对象模型实现](../Achieve/OBJECTS.md)。
+
+## 16. 类型描述串与泛型检查
+
+类型注解在运行时以描述串形式保存（`__annotations__` 与 `type X = ...` 的绑定值），`satisfies` / `as` / `instanceof` 按描述串做检查：
+
+| 写法 | 规范化描述串 | 运行时检查 |
+|------|--------------|------------|
+| `Frag[]`、`list[Frag]`、`list<Frag>` | `list<Frag>` | 值为 `list`，且每个元素满足 `Frag` |
+| `unknown[]` | `list<unknown>` | 值为 `list`（`unknown` 任意值均满足） |
+| `Frag[][]` | `list<list<Frag>>` | 每个元素本身也满足 `Frag[]`；空容器恒满足 |
+| `dict[str, int]` | `dict<str, int>` | 值为 `dict`，逐键/值检查 |
+| `tuple[int, str]` | `tuple<int, str>` | 值为 `tuple`，长度与各位置匹配；单参数按同质元组 |
+| `set[int]` | `set<int>` | 值为 `set`，逐元素检查 |
+| `Box<int>`（自定义类） | `Box<int>` | 擦除类型实参，按基类型 `Box` 检查 |
+
+`unknown` / `any` 是顶端类型，任意值均满足；`type A = unknown` 运行时绑定描述串 `"unknown"`。数组简写与方括号泛型都只是解析期语法糖，编译器统一改写为 `list<T>` / `dict<K, V>` 等规范形式。

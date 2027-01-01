@@ -1904,7 +1904,7 @@ AST* Parser::parseTypeConditional() {
         TypeConditional* tc = make<TypeConditional>();
         tc->checkType = check;
         // extends 目标不含 ? 后缀（? 是条件分隔符）
-        tc->extendsType = parseTypePrimary();
+        tc->extendsType = parseTypePostfix(false);
         expectOp("?");
         tc->thenType = parseType();
         expectOp(":");
@@ -1932,16 +1932,42 @@ AST* Parser::parseTypeIntersect() {
     return it;
 }
 
-AST* Parser::parseTypePostfix() {
+AST* Parser::parseTypePostfix(bool allowOptional) {
     AST* t = parseTypePrimary();
-    // 可空后缀 T?
-    while (checkOp("?")) {
-        pos++;
-        TypeOptional* o = make<TypeOptional>();
-        o->inner = t;
-        t = o;
+    // 后缀可叠加：T?（可空）、T[]（数组简写 ≡ list<T>）、T[Arg, ...]（方括号泛型 ≡ T<Arg, ...>）
+    while (true) {
+        if (allowOptional && checkOp("?")) {
+            pos++;
+            TypeOptional* o = make<TypeOptional>();
+            o->inner = t;
+            t = o;
+            continue;
+        }
+        if (checkOp("[")) {
+            if (peek(1).type == TokType::OP && peek(1).text == "]") {
+                // T[]：数组类型简写，规范化为 list<T>
+                pos += 2;
+                TypeName* ln = make<TypeName>();
+                ln->name = "list";
+                ln->typeArgs.push_back(t);
+                t = ln;
+                continue;
+            }
+            // list[Frag] / dict[str, int]：方括号泛型参数，仅作用于裸类型名
+            TypeName* tn = dynamic_cast<TypeName*>(t);
+            if (tn && tn->typeArgs.empty()) {
+                pos++;   // '['
+                while (true) {
+                    tn->typeArgs.push_back(parseType());
+                    if (matchOp(",")) continue;
+                    break;
+                }
+                expectOp("]");
+                continue;
+            }
+        }
+        break;
     }
-    // 泛型后缀（在 NAME 上：Foo<Bar>）——primary已处理；此处仅处理别名后的
     return t;
 }
 

@@ -5543,6 +5543,35 @@ static bool satisfyConcept(VM& vm, const Value& v, const std::string& methods) {
     return true;
 }
 
+// 拆出外层泛型描述 "Name<Arg1, Arg2>"；不是泛型形式返回 false。
+static bool splitGenericDesc(const std::string& desc, std::string& base,
+                             std::vector<std::string>& args) {
+    if (desc.size() < 3 || desc.back() != '>') return false;
+    int depth = 0;
+    size_t open = std::string::npos;
+    for (size_t i = 0; i < desc.size(); i++) {
+        char c = desc[i];
+        if (c == '<') {
+            if (depth == 0) open = i;
+            depth++;
+        } else if (c == '>') {
+            depth--;
+            if (depth < 0) return false;
+            if (depth == 0 && i != desc.size() - 1) return false;   // 末尾还有 "> ..." → 非单一泛型
+        }
+    }
+    if (open == std::string::npos || depth != 0) return false;
+    base = trimStr(desc.substr(0, open));
+    if (base.empty()) return false;
+    std::string inside = desc.substr(open + 1, desc.size() - open - 2);
+    args = splitTop(inside, ',');
+    for (auto& a : args) {
+        a = trimStr(a);
+        if (a.empty()) return false;
+    }
+    return !args.empty();
+}
+
 static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
     std::string desc = trimStr(desc0In);
     if (desc.empty() || desc == "any" || desc == "object" || desc == "unknown") return true;
@@ -5550,6 +5579,57 @@ static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
     if (!desc.empty() && desc.back() == '?') {
         if (v.isNone()) return true;
         return typeCheckOne(vm, desc.substr(0, desc.size() - 1), v);
+    }
+    // 泛型类型 Name<Arg1, ...>：容器按元素/键值检查，其余类型擦除参数按基类型检查
+    {
+        std::string gbase;
+        std::vector<std::string> gargs;
+        if (splitGenericDesc(desc, gbase, gargs)) {
+            if (gbase == "list" || gbase == "array") {
+                if (!(v.isObj() && v.u.obj->type == ObjType::List)) return false;
+                if (gargs.size() == 1) {
+                    for (auto& el : v.as<ListObj>()->items)
+                        if (!typeCheckDesc(vm, gargs[0], el)) return false;
+                }
+                return true;
+            }
+            if (gbase == "set") {
+                if (!(v.isObj() && v.u.obj->type == ObjType::Set)) return false;
+                if (gargs.size() == 1) {
+                    for (auto& el : v.as<SetObj>()->items)
+                        if (!typeCheckDesc(vm, gargs[0], el)) return false;
+                }
+                return true;
+            }
+            if (gbase == "tuple") {
+                if (!(v.isObj() && v.u.obj->type == ObjType::Tuple)) return false;
+                auto& items = v.as<TupleObj>()->items;
+                if (gargs.size() == items.size()) {
+                    for (size_t i = 0; i < items.size(); i++)
+                        if (!typeCheckDesc(vm, gargs[i], items[i])) return false;
+                    return true;
+                }
+                // 单个参数视作同质元组（tuple<int>）
+                if (gargs.size() == 1) {
+                    for (auto& el : items)
+                        if (!typeCheckDesc(vm, gargs[0], el)) return false;
+                    return true;
+                }
+                return false;
+            }
+            if (gbase == "dict") {
+                if (!(v.isObj() && v.u.obj->type == ObjType::Dict)) return false;
+                if (gargs.size() == 2) {
+                    for (auto& e : v.as<DictObj>()->entries) {
+                        if (!typeCheckDesc(vm, gargs[0], e.first)) return false;
+                        if (!typeCheckDesc(vm, gargs[1], e.second)) return false;
+                    }
+                }
+                return true;
+            }
+            // 自定义泛型类等：运行时无类型实参，擦除后按基类型检查
+            return typeCheckOne(vm, gbase, v);
+        }
     }
     // 字面量类型（引号字符串/数字/true/false/null）
     if (desc.size() >= 2 && (desc.front() == '"' || desc.front() == char(39))) {

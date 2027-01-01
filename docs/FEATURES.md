@@ -158,7 +158,7 @@ Exception
 | 特性 | 示例 |
 |------|------|
 | 类型注解 | `x: int = 42`、`def f(a: str) -> int:` |
-| 泛型 | `def identity<T>(value: T) -> T:` |
+| 泛型 | `def identity<T>(value: T) -> T:`；注解支持 `Frag[]` / `list[Frag]` / `list<Frag>`（等价，规范化为 `list<Frag>`）、`dict[K, V]`、`unknown[]`、`Frag[][]`，运行时按元素/键值/位置检查 |
 | 类型转换 | `s = n as string` |
 | 运行时检查 | `n satisfies int`、`obj instanceof Class` |
 | 类型查询 | `typeof n` → `"int"` / `"float"` / `"str"` / `"bool"` / `"NoneType"` / `"list"` / `"tuple"` / `"dict"` / `"set"` |

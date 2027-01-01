@@ -138,7 +138,7 @@ private:
     ast::AST* parseTypeConditional();
     ast::AST* parseTypeUnion();
     ast::AST* parseTypeIntersect();
-    ast::AST* parseTypePostfix();
+    ast::AST* parseTypePostfix(bool allowOptional = true);
     ast::AST* parseTypePrimary();
 
     // ---- match 模式 ----

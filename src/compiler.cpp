@@ -2157,7 +2157,19 @@ void Compiler::genStmt(AST* node, Gen& g) {
                 emitStoreName(g, s->name, s->line);
                 return;
             }
+            // 伪类型（any / unknown / void / never / number / string / boolean /
+            // function / array 等）没有对应运行时类对象，直接绑定类型描述串；
+            // 否则 `type A = unknown` 会在运行时抛 NameError: 名 'unknown' 未定义。
+            bool pseudoType = false;
             if (simple) {
+                static const char* kPseudo[] = {
+                    "any", "unknown", "void", "never", "undefined",
+                    "number", "string", "boolean", "function", "array",
+                };
+                for (auto* kn : kPseudo)
+                    if (bindName == kn) { pseudoType = true; break; }
+            }
+            if (simple && !pseudoType) {
                 emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName(bindName));
             } else {
                 emitConst(g, typeReprStr(ty, &typeAliases));
