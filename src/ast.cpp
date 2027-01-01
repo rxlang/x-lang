@@ -77,6 +77,18 @@ static void valueToJSON(const FieldValue& v, int indent, std::string& out) {
         out += "]";
         return;
     }
+    if (auto* p = std::get_if<std::shared_ptr<FieldDict>>(&v)) {
+        out += "{";
+        if (*p) {
+            for (size_t i = 0; i < (*p)->entries.size(); i++) {
+                if (i) out += ", ";
+                out += "\"" + jsonEscape((*p)->entries[i].first) + "\": ";
+                valueToJSON((*p)->entries[i].second, indent, out);
+            }
+        }
+        out += "}";
+        return;
+    }
     out += "null";
 }
 
@@ -181,6 +193,18 @@ static void valueToRepr(const FieldValue& v, std::string& out) {
         out += "]";
         return;
     }
+    if (auto* p = std::get_if<std::shared_ptr<FieldDict>>(&v)) {
+        out += "{";
+        if (*p) {
+            for (size_t i = 0; i < (*p)->entries.size(); i++) {
+                if (i) out += ", ";
+                out += "'" + (*p)->entries[i].first + "': ";
+                valueToRepr((*p)->entries[i].second, out);
+            }
+        }
+        out += "}";
+        return;
+    }
     out += "None";
 }
 
@@ -236,6 +260,7 @@ std::vector<std::string> GenericNode::fieldTypes() const {
         else if (std::holds_alternative<bool>(v)) out.push_back("bool");
         else if (std::holds_alternative<std::vector<std::string>>(v)) out.push_back("str*");
         else if (std::holds_alternative<std::shared_ptr<FieldList>>(v)) out.push_back("list");
+        else if (std::holds_alternative<std::shared_ptr<FieldDict>>(v)) out.push_back("dict");
         else out.push_back("any");
     }
     return out;
@@ -249,6 +274,8 @@ std::vector<AST*> GenericNode::children() const {
             for (auto* c : *p) if (c) out.push_back(c);
         } else if (auto* p = std::get_if<std::shared_ptr<FieldList>>(&v)) {
             if (*p) for (auto& item : (*p)->items) rec(item);
+        } else if (auto* p = std::get_if<std::shared_ptr<FieldDict>>(&v)) {
+            if (*p) for (auto& kv : (*p)->entries) rec(kv.second);
         }
     };
     for (auto& n : fieldNames) {

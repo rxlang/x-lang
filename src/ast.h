@@ -11,12 +11,18 @@ class Visitor;
 
 // 统一字段值（供反射与 dump 使用）
 struct FieldList;
+struct FieldDict;
 using FieldValue = std::variant<std::nullptr_t, AST*, std::vector<AST*>, std::string,
                                 int64_t, double, bool, std::vector<std::string>,
-                                std::vector<int64_t>, std::shared_ptr<FieldList>>;
+                                std::vector<int64_t>, std::shared_ptr<FieldList>,
+                                std::shared_ptr<FieldDict>>;
 // 嵌套列表（外部语法节点字段可能是列表的列表/混合列表）
 struct FieldList {
     std::vector<FieldValue> items;
+};
+// 嵌套字典（有序键值，外部语法节点的结构化字段）
+struct FieldDict {
+    std::vector<std::pair<std::string, FieldValue>> entries;
 };
 
 // 操作符枚举
@@ -1772,6 +1778,8 @@ public:
     std::string filename;                  // 产出该节点的源文件名（.filename / .source）
     int64_t startOffset = -1;              // 码点偏移（含）
     int64_t endOffset = -1;                // 码点偏移（不含）
+    int64_t byteStart = -1;                // UTF-8 字节偏移（含，来自统一位置账本）
+    int64_t byteEnd = -1;                  // UTF-8 字节偏移（不含）
 
     const char* clsName() const override { return tag.c_str(); }
     void accept(Visitor& v) override { v.visitGeneric(*this); }

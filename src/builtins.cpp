@@ -1453,9 +1453,14 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
                     throw RuntimeError(strfmt("ValueError: 未注册的语法 '", gname, "'"));
                 target = found;
             } else if (grammar.isObj() && grammar.u.obj->type == ObjType::Instance) {
-                // 带 .parse 方法的语法对象（例如 peg 规则）
+                // 带 .parse 方法的语法对象（例如 peg 规则 / Grammar）
                 Value method;
                 if (loadAttr(vm2, grammar, "parse", method)) target = method;
+            }
+            // 已注册的语法也可以是带 .parse() 的对象（peg.Grammar / 规则）
+            if (target.isObj() && target.u.obj->type == ObjType::Instance) {
+                Value method;
+                if (loadAttr(vm2, target, "parse", method)) target = method;
             }
             if (!target.isObj() ||
                 (target.u.obj->type != ObjType::Func &&
@@ -1484,17 +1489,11 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
         // offset 为 0-based 码点偏移（与 peg 节点的 start/end 一致）。
         auto lineColAt = [](const std::string& src, int64_t charOff, int& line, int& col) {
             if (charOff < 0) charOff = 0;
-            line = 1;
-            col = 1;
-            size_t i = 0;
-            int64_t ci = 0;
-            while (i < src.size() && ci < charOff) {
-                size_t nxt = utf8Next(src, i);
-                if (src[i] == '\n') { line++; col = 1; }
-                else col++;
-                ci++;
-                i = nxt;
-            }
+            SourceLedger led;
+            led.build(src);
+            SourcePos p = led.atChar(charOff);
+            line = p.line;
+            col = p.col;
         };
         auto diagText = [lineColAt](const std::string& src, int64_t charOff,
                                     const std::string& expected, const std::string& fn,

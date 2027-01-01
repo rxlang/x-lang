@@ -370,6 +370,84 @@ n.line, n.col, n.end_col, n.text, n.source   # 1, 1, 7, "foo 42", "a.x"
 ast.register_grammar("mini", call)          # ast.parse("foo 42", grammar="mini") 也可
 ```
 
+### 27.1 可组合语法（错误边界 / 语法一等值 / 符号 / 缩进 / 增量）
+
+**错误边界**：`cut`/`commit` 定回滚边界，`label` 给期望命名，`recover` 失败后继续收；一次给出最远失败点 + 完整期望集合，每条期望自带行列区间。
+
+| 组合子 | 说明 |
+|------|------|
+| `cut(rule)` / `commit(rule)` | 进入后置提交位（成功时清提交位，失败则标记 committed）；`choice` 命中 committed 立即失败不再试后续分支，`optional`/`many`/`many1` 在 committed 下向上传播失败；`not_`/`and_` 保存并恢复提交位 |
+| `label(name, rule)` / `label(rule, name)` | 给期望命名：失败时把该规则的期望项替换为 `name`（保留失败位置与跨度） |
+| `recover(rule, sync=None)` | 内部开头复位提交位；失败后跳到 `sync` 同步点（默认跳到下一个换行/文件尾），产出带 `message` `expected` `diagnostic` 字段的 `Error` 节点并记入 `errors` 列表；输入末尾无可恢复区间时返回普通失败（不产生幽灵错误） |
+| `parse_report(rule, text, filename="<string>")` | 不抛异常：返回 `{ok, value, errors}`（`errors` 为诊断字典列表，含主点与恢复点） |
+| 诊断字典 | `filename` `line` `col` `end_line` `end_col` `offset` `end_offset` `byte_start` `byte_end` `expected`（每条含 `text` + 同款行列/码点/字节区间）`expected_names` `message` |
+
+**grammar 一等值**：语法本身是值，可传递、继承、覆盖、按域挂载；产出的节点仍共用同一份 `line/col/span/byte_*` 位置模型。
+
+| 成员 | 说明 |
+|------|------|
+| `grammar(name, rules, start=None)` / `grammar(rules, name=..., start=...)` | 构造语法对象：`rules` 为 `{规则名: 规则}` 字典；`start` 未指定时优先 `start` 规则，否则首条规则 |
+| `Grammar` 实例 | `.parse(text, filename=...)` `.rule(name)`（返回可 `parse` 的规则实例，可再组合） `.names()` `name` `entry`；`isinstance(g, peg.Grammar)` 可用 |
+| `compose(*grammars)` | 合并多条语法/规则表，后者覆盖同名规则；入口取首份非空入口 |
+| `extend(base, overlay...)` | 浅拷贝基语法规则表后依次合并覆盖；未显式传语法的规则表不夺入口 |
+| `override(grammar, name, rule)` | 返回覆盖单条规则的新语法（不改原语法） |
+| `scoped(grammar, prefix, subGrammar)` | 按域挂子语法：克隆子规则并命名为 `prefix.规则名`，重写子语法内命名引用，子入口也绑定为 `prefix`；子规则未定义的名字回退基语法 |
+| `rule(name)` / `named(name)` | 命名规则引用，沿当前语法上下文自上而下查找 |
+
+**符号原语**：parse 期把名字绑成 symbol id，改写按 id 走而不是按字符串。
+
+| 组合子 | 说明 |
+|------|------|
+| `scope(rule, name="")` | 推入一个作用域帧，规则结束后弹出 |
+| `declare(nameRule)` | 以 `(scope, name, pos)` 去重登记符号并生成 symbol id；`nameRule` 可为字符串或产出名字的规则 |
+| `resolve(nameRule, required=False)` | 沿作用域链查找符号；未命中返回 `id=-1` `resolved=False`；`required=True` 时以 `声明的名字 'x'` 失败 |
+| `symbol(name, id=-1)` | 固定符号（不查找作用域） |
+| `Symbol` 实例 | `id` `name` `scope` `scope_name` `resolved` `line` `col` `end_line` `end_col` `offset` `end_offset` `refs`（引用位置列表）；放入节点字段时转为字典（`id/name/.../refs`） |
+
+**空白/缩进词法层**：宿主自己认缩进，不必上层另写收块逻辑。
+
+| 组合子 | 说明 |
+|------|------|
+| `indent(rule=None, tab=8)` | 要求当前行缩进宽度严格大于缩进栈顶，压栈后匹配 `rule`；失败回滚位置与栈 |
+| `dedent(rule=None, tab=8)` | 要求缩进宽度小于栈顶且命中已有层级，弹栈后匹配 `rule` |
+| `line(rule=None)` | 匹配直到行尾（可包裹子规则，形成行内/引号/首行通行证骨架）；受当前行边界限制 |
+
+**增量状态与两性质**：
+
+| 成员 | 说明 |
+|------|------|
+| `state(rule, text, filename="<string>")` | 生成不可变快照：`ok` `value` `node`（同 `value`）`errors` `source` `filename` `reused`（复用 memo 条数）`reused_until`（复用到的最远码点偏移） |
+| `state.update(newText, filename=None)` | 基于旧快照产出新快照：按字节公共前缀复用旧 memo，只重解析受影响区间；`peg.state(rule, dst, filename)` 也直接接受 `Grammar` |
+| packrat + 左递归 | 每条规则按 `(规则 id, 位置, 作用域/语法上下文)` 记忆成功与失败；左递归用种子增长式重算（直接/间接/优先级/括号）；回溯重放命中的 memo 不重复执行语义动作 |
+| 复用安全边界 | 仅复用公共前缀内 `maxProbe <= p` 的已完成 memo（零宽断言/词边界正则探测到输入末尾则不复用）；带符号副作用（`declare`/`resolve`/`scope`/`symbol`）的语法自动退化为全量重解析以保证 symbol id 与引用表准确 |
+| 位置账本 | 解析、诊断、`ast.line_col`、`sourcemap` 与节点 `line/col/span/byte_*` 共用同一份 `SourceLedger`（一次构建按码点/字节双索引），越界虚拟位置按列递增以给出 EOF 区间 |
+
+```python
+# 错误边界：最远失败点 + 完整期望集合
+stmt = peg.label("语句", peg.seq(peg.token("let"), ident, peg.token("="), expr))
+rep = peg.parse_report(stmt, "let = 1")
+rep["ok"]                        # False
+rep["errors"][0]["expected"][0]  # {text: "语句", line: 1, col: 4, ...}
+
+# grammar 继承与按域挂载
+base = peg.grammar("Lang", {"start": peg.named("stmt"), "stmt": stmt})
+ext = peg.extend(base, {"num": peg.map(num, lambda s: int(s))})
+ext.names()                      # ["start", "stmt", "num"]
+sub = peg.scoped(ext, "tpl", peg.grammar("Sub", {"start": peg.named("stmt")}))
+"tpl" in sub.names()             # True（子入口绑定为 tpl，子规则命名 tpl.start）
+
+# 符号绑定（parse 期把名字绑成 symbol id，节点字段里转为字典）
+decl = peg.scope(peg.node("Decl", {"name": peg.declare(ident), "use": peg.optional(peg.resolve(ident))}))
+n = peg.parse(decl, "x")
+n.name["id"], n.name["name"], n.name["resolved"]   # 0, "x", True
+
+# 增量重解析
+prog = peg.seq(peg.many(peg.seq(ident, peg.token("="), num, peg.optional(peg.literal(";")))), peg.eof())
+st  = peg.state(prog, "a=1;b=2;c=3;d=4")
+st2 = st.update("a=1;b=2;c=9;d=4")
+st2.reused, st2.reused_until   # 复用条数, 10（公共前缀码点偏移；结果与全量一致）
+```
+
 ## 28. `quote` — 代码准引用 / hygienic codegen
 
 | 成员 | 说明 |

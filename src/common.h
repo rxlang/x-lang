@@ -150,4 +150,73 @@ inline size_t utf8CharIndex(const std::string& s, size_t byteOffset) {
     return n;
 }
 
+// ---------------------------------------------------------------- 统一位置账本
+// 一份源码的「字节偏移 ↔ 码点偏移 ↔ 行列」映射只建一次，解析、诊断、sourcemap
+// 与运行时插入符都从同一份账本取数，避免各算出不同的行列。
+struct SourcePos {
+    int line = 1;             // 1-based 行
+    int col = 1;              // 1-based 列（按码点）
+    int64_t offset = 0;       // 0-based 码点偏移
+    int64_t byteOffset = 0;   // 0-based UTF-8 字节偏移
+};
+
+struct SourceLedger {
+    std::vector<size_t> lineStarts;    // 各行起始字节偏移
+    std::vector<uint32_t> charPrefix;  // 字节偏移 -> 其之前已开始的码点数
+    std::vector<size_t> charBytes;     // 码点下标 -> 字节偏移（末尾附总字节数）
+    size_t srcSize = 0;
+
+    void build(const std::string& src) {
+        lineStarts.clear();
+        charBytes.clear();
+        srcSize = src.size();
+        lineStarts.push_back(0);
+        charBytes.push_back(0);
+        charPrefix.assign(src.size() + 1, 0);
+        uint32_t cnt = 0;
+        for (size_t i = 0; i < src.size(); i++) {
+            unsigned char ch = (unsigned char)src[i];
+            if (ch == '\n') lineStarts.push_back(i + 1);
+            if ((ch & 0xC0) != 0x80) {
+                if (cnt > 0) charBytes.push_back(i);
+                cnt++;
+            }
+            charPrefix[i + 1] = cnt;
+        }
+        if (src.empty()) charBytes.clear();
+    }
+
+    size_t charCount() const { return charBytes.size(); }
+
+    SourcePos atByte(size_t bytePos) const {
+        if (bytePos > srcSize) bytePos = srcSize;
+        auto it = std::upper_bound(lineStarts.begin(), lineStarts.end(), bytePos);
+        size_t li = (size_t)(it - lineStarts.begin());
+        if (li == 0) li = 1;
+        SourcePos p;
+        p.line = (int)li;
+        size_t ls = lineStarts[li - 1];
+        p.offset = (int64_t)charPrefix[bytePos];
+        p.col = (int)(charPrefix[bytePos] - charPrefix[ls]) + 1;
+        p.byteOffset = (int64_t)bytePos;
+        return p;
+    }
+
+    SourcePos atChar(int64_t charIdx) const {
+        if (charIdx < 0) charIdx = 0;
+        size_t cidx = (size_t)charIdx;
+        size_t nChars = charCount();
+        if (cidx < nChars) {
+            SourcePos p = atByte(charBytes[cidx]);
+            p.offset = charIdx;
+            return p;
+        }
+        // 越过末尾（EOF 之后的虚拟位置）：按行列继续递增一列，保持区间可比
+        SourcePos p = atByte(srcSize);
+        p.col = p.col + (int)(cidx - nChars);
+        p.offset = charIdx;
+        return p;
+    }
+};
+
 } // namespace lax

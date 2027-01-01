@@ -3615,6 +3615,13 @@ static Value fieldValueToValue(const ast::FieldValue& v, std::shared_ptr<void> a
                 r->items.push_back(fieldValueToValue(item, arena));
         return Value(r);
     }
+    if (auto* p = std::get_if<std::shared_ptr<ast::FieldDict>>(&v)) {
+        auto* d = new DictObj();
+        if (*p)
+            for (auto& kv : (*p)->entries)
+                d->set(Value(new StrObj(kv.first)), fieldValueToValue(kv.second, arena));
+        return Value(d);
+    }
     if (auto* p = std::get_if<ast::AST*>(&v)) {
         if (!*p) return Value();
         auto* o = new AstNodeObj();
@@ -4224,7 +4231,11 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             if (name == "byte_start" || name == "byte_end") {
                 auto* g = dynamic_cast<ast::GenericNode*>(node);
                 bool startB = name == "byte_start";
-                if (!g || g->startOffset < 0 || !g->source) {
+                if (g && startB && g->byteStart >= 0) {
+                    out = Value(g->byteStart);
+                } else if (g && !startB && g->byteEnd >= 0) {
+                    out = Value(g->byteEnd);
+                } else if (!g || g->startOffset < 0 || !g->source) {
                     out = Value((int64_t)-1);
                 } else {
                     out = Value((int64_t)utf8ByteOffset(
