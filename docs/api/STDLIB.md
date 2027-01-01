@@ -507,12 +507,24 @@ v.visit(ast.parse("a = b + c\n"))
 print(v.names)                                 # ["a", "b", "c"]
 
 # 自定义 grammar 的统一诊断出口（与内置语法 / peg.parse 同格式）
-def parse_mini(src, filename="<string>"):
-    if not src.startswith("let"):
-        ast.fail(src, 0, "关键字 let", filename, 3)
-    return peg.node("LetStmt", {})
+import re
+import peg
 
-ast.register_grammar("mini", parse_mini)
+ident_rule = peg.regex("[A-Za-z_][A-Za-z0-9_]*")
+let_rule = peg.node("Let", {
+    "name": peg.map(peg.seq(peg.token("let"), peg.regex("[ \t]+"), ident_rule), lambda x: x[2])
+})
+
+def parse_let(src, filename="<string>"):
+    if not src.startswith("let "):
+        ast.fail(src, 0, "关键字 let", filename, 3)
+    rest = src[4:]
+    if rest == "" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", rest) == None:
+        ast.fail(src, 4, "ASCII 标识符", filename, max(1, len(rest)))
+    return peg.parse(let_rule, src, filename)
+
+ast.register_grammar("letlang", parse_let)
+print(ast.parse("let total", "m.dsl", grammar="letlang").name)   # total
 msg = ast.diagnostic("var x", 0, "关键字 let", "demo.dsl", 3)
 print(msg)   # SyntaxError: demo.dsl:1:1: 期望 关键字 let（行 1 列 1，偏移 0..3）
 print(ast.line_col("注: 42", 2))   # {"line": 1, "col": 3, "offset": 2}（码点计）
