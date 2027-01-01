@@ -99,6 +99,8 @@ enum Op : uint8_t {
     // UFCS 方法槽优先：u32 name_idx（栈: obj → func, self/obj）
     // 命中方法（类方法 / 扩展槽 / 内建方法）按方法调用；否则回退到全局同名函数，obj 作为首参
     OP_LOAD_METHOD_SOFT,
+    // 选择性 import：u32 name_idx, u8 kind（栈: module → 校验种类后的属性值）
+    OP_IMPORT_KIND,
     OP__COUNT
 };
 

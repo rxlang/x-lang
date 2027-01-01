@@ -1814,6 +1814,20 @@ void Compiler::genStmt(AST* node, Gen& g) {
                 emitU32(g, modIdx);
                 continue;
             }
+            // 选择性 import（import kind mod.Sym）：只取声明符号，不做子模块直绑
+            if (!s->kind.empty()) {
+                uint8_t ik = IK_NONE;
+                if (!importKindFromName(s->kind, ik))
+                    err(strfmt("未知 import 种类 '", s->kind, "'"), s->line);
+                emit(g, OP_IMPORT_MODULE);
+                emitU32(g, modIdx);
+                emit(g, OP_IMPORT_KIND);
+                emitU32(g, prog.addName(al->name));
+                emitU8(g, ik);
+                std::string bound = al->asname.empty() ? al->name : al->asname;
+                emitStoreName(g, bound, al->line);
+                continue;
+            }
             // from pkg import sub / from . import sub：子模块直绑（并挂到包命名空间）
             auto bindIt = directModuleBind.find(al);
             if (bindIt != directModuleBind.end()) {
@@ -4351,7 +4365,7 @@ uint32_t Compiler::compileModuleSource(const std::string& src, const std::string
                     if (al->name == "*") continue;
                     // from pkg import sub：若 pkg 下的 sub 是真实子模块，直接绑定模块对象
                     // （与 Python 一致地自动导入子模块并挂到包命名空间）
-                    if (dots == 0 && midx < prog.modules.size() &&
+                    if (imf->kind.empty() && dots == 0 && midx < prog.modules.size() &&
                         prog.modules[midx].kind == IRMOD_FILE) {
                         uint32_t subIdx = registerModule(imf->module + "." + al->name, name, imf->line);
                         if (isRealModule(subIdx)) {

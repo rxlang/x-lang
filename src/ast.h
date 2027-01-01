@@ -569,13 +569,15 @@ class ImportFrom : public AST {
 public:
     std::string module;
     std::vector<AST*> names;   // Alias*
+    // 非空表示 Swift 风格选择性导入 `import kind module.symbol`（空 = 普通 from-import）
+    std::string kind;
     const char* clsName() const override { return "ImportFrom"; }
     LAX_ACCEPT(ImportFrom)
-    std::vector<std::string> fields() const override { return {"module", "names"}; }
-    std::vector<std::string> fieldTypes() const override { return {"identifier", "alias*"}; }
+    std::vector<std::string> fields() const override { return {"module", "names", "kind"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "alias*", "identifier"}; }
     std::vector<AST*> children() const override { return names; }
-    LAX_GETFIELD_BEGIN LAX_GETFIELD("module", module) LAX_GETFIELD("names", names) LAX_GETFIELD_END
-    LAX_SETFIELD_BEGIN LAX_SETFIELD("module", module) LAX_SETFIELD("names", names) LAX_SETFIELD_END
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("module", module) LAX_GETFIELD("names", names) LAX_GETFIELD("kind", kind) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("module", module) LAX_SETFIELD("names", names) LAX_SETFIELD("kind", kind) LAX_SETFIELD_END
 };
 
 class Global : public AST {

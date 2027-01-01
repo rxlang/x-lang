@@ -642,6 +642,21 @@ import .sibling as s         # 相对 import 形式
 
 **目录包与命名空间包**：目录下存在 `__init__.x` 时为常规包（`import pkg` 执行 `__init__.x`，`pkg.a` 对应 `pkg/a.x` 或 `pkg/a/__init__.x`）；目录存在但无 `__init__.x` 时为命名空间包（`import ns.n1` 直接挂接子模块）。点路径 `import pkg.a` 会把顶层包名 `pkg` 绑进当前作用域，并通过属性访问子模块；`from pkg.sub import deep` 直接绑定子模块。
 
+**Swift 风格选择性 import**：`import [import-kind] 模块名.符号名` 只从指定模块引入一个声明符号（绑定到当前作用域，不绑定模块命名空间），并校验符号的实际声明种类与 `import-kind` 一致；支持 `as` 别名与多级模块路径（最后一段是符号，前面是模块名）：
+
+```python
+import class demo.Box        # 等价于只从 demo 取类 Box
+import func math.sqrt
+import var config.VERSION as V
+import enum modes.Color      # 只取 modes 模块的枚举 Color
+import func os.path.join     # 多级路径：模块 os.path，符号 join
+```
+
+`import-kind` 取值：`class` `struct` `enum` `protocol` `interface` `concept` `func` `var` `let` `typealias`。
+x-lang 的映射：`struct` 对应普通 `class`；`protocol` 接受 `interface` 与 `concept`（`interface`/`concept` 精确匹配各自的声明）；`typealias` 接受类型对象或类型名；`var`/`let` 接受非类/非函数的绑定值。种类不符或符号不存在时抛 `ImportError`。
+
+**歧义规则**：`import [import-kind]` 后面若没有 `模块名.符号名`（例如换行、分号、逗号结尾，或跟的是 `.`、`as`、`模块名` 而未形成双段点路径），则把它当作导入名为该 `import-kind` 的包——因此 `import struct` 导入内置 `struct` 模块，`import class` 导入名为 `class` 的包，`import class as c` 同样按包别名导入。分号分隔/结尾照常支持：`import struct; import class _mod.Widget; x = 1`。
+
 **循环导入**：模块首次导入时先登记占位模块再执行模块体，双方可在函数体内互相访问对方已完成的绑定。
 
 **模块自省**：`dir(mod)` / `getattr(mod, name)` 可枚举和读取模块中的常量、函数、类、interface、concept 与类型别名。

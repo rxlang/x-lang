@@ -1400,6 +1400,7 @@ static int insnStackEffect(const DecodedInsn& d, const uint8_t* code, size_t ip)
         case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
             return 0;
         case OP_LOAD_ATTR: return 0;
+        case OP_IMPORT_KIND: return 0;
         case OP_STORE_ATTR: return -2;
         case OP_LOAD_METHOD: return 1;         // obj → (func, self)
         case OP_LOAD_METHOD_SOFT: return 1;    // UFCS：方法优先，全局函数兜底

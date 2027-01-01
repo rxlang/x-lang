@@ -691,14 +691,49 @@ AST* Parser::parseImport() {
         if (paren) expectOp(")");
         return n;
     }
-    Import* n = make<Import>();
+    // Swift 风格选择性导入：import [import-kind] 模块名.符号名
+    // 仅当「种类词 + 非关键字模块名 + '.'」同时成立时按选择性导入解析；
+    // 否则（import struct / import class; / import struct as s / import class.foo）
+    // 仍走普通模块导入，把种类词当作名为该词的包（x-lang 有内置模块 struct 等）。
     pos++;   // import
+    if (cur().type == TokType::NAME && isImportKindWord(cur().text) &&
+        peek().type == TokType::NAME && !isKeyword(peek().text) &&
+        peek(2).type == TokType::OP && peek(2).text == ".") {
+        std::string kind = cur().text;
+        pos++;   // import-kind
+        std::vector<std::string> segs;
+        segs.push_back(expectName("模块名").text);
+        while (matchOp(".")) segs.push_back(expectName("符号名").text);
+        if (segs.size() < 2) err("选择性 import 需要 模块名.符号名 形式");
+        ImportFrom* sel = make<ImportFrom>();
+        sel->kind = kind;
+        for (size_t i = 0; i + 1 < segs.size(); i++) {
+            if (i) sel->module += ".";
+            sel->module += segs[i];
+        }
+        Alias* a = make<Alias>();
+        a->name = segs.back();
+        if (matchName("as")) a->asname = expectName().text;
+        sel->names.push_back(a);
+        return sel;
+    }
+    Import* n = make<Import>();
     while (true) {
         Alias* a = make<Alias>();
         // 支持前导点的相对形式：import .m / import ..pkg.m
         while (matchOp(".")) a->name += ".";
-        a->name += expectName("模块名").text;
-        while (matchOp(".")) a->name += "." + expectName().text;
+        // `import class` / `import enum` 等：种类词没有跟 模块名.符号名 时，
+        // 视为导入名为该种类词的包（关键字也可作模块名）
+        if (cur().type == TokType::NAME && isImportKindWord(cur().text))
+            a->name += toks[pos++].text;
+        else
+            a->name += expectName("模块名").text;
+        while (matchOp(".")) {
+            if (cur().type == TokType::NAME && isImportKindWord(cur().text))
+                a->name += "." + toks[pos++].text;
+            else
+                a->name += "." + expectName().text;
+        }
         if (matchName("as")) a->asname = expectName().text;
         n->names.push_back(a);
         if (!checkOp(",")) break;

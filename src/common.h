@@ -39,6 +39,59 @@ inline double laxFmod(double x, double y) {
 }
 
 
+// Swift 风格选择性 import 的声明种类：
+//   import [import-kind] 模块名.符号名
+// 既是语法标记（区别于 `import 模块.子模块`），也用于运行时校验导入符号的实际种类。
+// `interface` / `concept` 是 x-lang 对 Swift `protocol` 的本地对应（protocol 同时接受两者）。
+enum ImportKind : uint8_t {
+    IK_CLASS = 0,
+    IK_STRUCT,
+    IK_ENUM,
+    IK_PROTOCOL,
+    IK_FUNC,
+    IK_VAR,
+    IK_LET,
+    IK_TYPEALIAS,
+    IK_INTERFACE,
+    IK_CONCEPT,
+    IK_NONE = 255,
+};
+
+inline bool importKindFromName(const std::string& n, uint8_t& out) {
+    if (n == "class") { out = IK_CLASS; return true; }
+    if (n == "struct") { out = IK_STRUCT; return true; }
+    if (n == "enum") { out = IK_ENUM; return true; }
+    if (n == "protocol") { out = IK_PROTOCOL; return true; }
+    if (n == "func") { out = IK_FUNC; return true; }
+    if (n == "var") { out = IK_VAR; return true; }
+    if (n == "let") { out = IK_LET; return true; }
+    if (n == "typealias") { out = IK_TYPEALIAS; return true; }
+    if (n == "interface") { out = IK_INTERFACE; return true; }
+    if (n == "concept") { out = IK_CONCEPT; return true; }
+    return false;
+}
+
+inline bool isImportKindWord(const std::string& n) {
+    uint8_t k;
+    return importKindFromName(n, k);
+}
+
+inline const char* importKindName(uint8_t k) {
+    switch (k) {
+        case IK_CLASS: return "class";
+        case IK_STRUCT: return "struct";
+        case IK_ENUM: return "enum";
+        case IK_PROTOCOL: return "protocol";
+        case IK_FUNC: return "func";
+        case IK_VAR: return "var";
+        case IK_LET: return "let";
+        case IK_TYPEALIAS: return "typealias";
+        case IK_INTERFACE: return "interface";
+        case IK_CONCEPT: return "concept";
+        default: return "value";
+    }
+}
+
 // 语言级错误（带位置信息）
 struct XError : std::runtime_error {
     std::string filename;

@@ -25,6 +25,43 @@ struct ProgScope {
     ProgScope& operator=(const ProgScope&) = delete;
 };
 
+// 选择性 import（import [import-kind] mod.Sym）的运行时种类校验。
+// x-lang 没有独立 struct/let 声明：struct 对应普通 class，protocol 接受
+// interface/concept，typealias 接受类型对象或类型名（复杂类型别名退化为字符串），
+// var/let 接受非类/非函数的任意绑定值。
+static bool importKindMatches(const Value& v, uint8_t k, std::string& actual) {
+    bool isCls = v.isObj() && v.u.obj->type == ObjType::Class;
+    bool isFunc = v.isObj() && (v.u.obj->type == ObjType::Func ||
+                                v.u.obj->type == ObjType::NativeFunc ||
+                                v.u.obj->type == ObjType::BoundMethod);
+    ClassObj* c = isCls ? v.as<ClassObj>() : nullptr;
+    if (isCls) {
+        if (c->isEnum) actual = "enum";
+        else if (c->isInterface) actual = "interface";
+        else if (c->isConcept) actual = "concept";
+        else actual = "class";
+    } else if (isFunc) {
+        actual = "func";
+    } else {
+        actual = typeNameOf(v);
+    }
+    switch (k) {
+        case IK_CLASS:
+        case IK_STRUCT:
+            return isCls && !c->isEnum && !c->isInterface && !c->isConcept;
+        case IK_ENUM: return isCls && c->isEnum;
+        case IK_PROTOCOL: return isCls && (c->isInterface || c->isConcept);
+        case IK_INTERFACE: return isCls && c->isInterface;
+        case IK_CONCEPT: return isCls && c->isConcept;
+        case IK_FUNC: return isFunc;
+        case IK_TYPEALIAS:
+            return isCls || (v.isObj() && v.u.obj->type == ObjType::Str);
+        case IK_VAR:
+        case IK_LET: return !isCls && !isFunc;
+        default: return false;
+    }
+}
+
 // builtins.cpp 提供
 void registerBuiltins(VM& vm);
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name);
@@ -1396,6 +1433,26 @@ Value VM::execute(Frame& frame) {
                     Value out;
                     if (!loadAttr(*this, mod, names[ni], out))
                         throw RuntimeError(strfmt("ImportError: 模块没有属性 '", names[ni], "'"));
+                    push(out);
+                    break;
+                }
+                case OP_IMPORT_KIND: {
+                    uint32_t ni = frame.rdU32();
+                    uint8_t ik = frame.rdU8();
+                    Value mod = pop();
+                    Value out;
+                    if (!loadAttr(*this, mod, names[ni], out))
+                        throw RuntimeError(strfmt("ImportError: 模块没有属性 '", names[ni], "'"));
+                    std::string actual;
+                    if (!importKindMatches(out, ik, actual)) {
+                        std::string modName = "?";
+                        if (mod.isObj() && mod.u.obj->type == ObjType::Module)
+                            modName = mod.as<ModuleObj>()->name;
+                        throw RuntimeError(strfmt(
+                            "ImportError: import ", importKindName(ik), " 无法导入模块 '",
+                            modName, "' 的 '", names[ni], "'（它是 ", actual, "，不是 ",
+                            importKindName(ik), " 声明）"));
+                    }
                     push(out);
                     break;
                 }

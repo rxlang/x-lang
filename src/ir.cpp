@@ -48,6 +48,7 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"EXC_MATCH", "none"},
     {"SET_ATTRS", "u8,u16"},
     {"LOAD_METHOD_SOFT", "u32"},
+    {"IMPORT_KIND", "u32,u8"},
 };
 
 const OpInfo& opInfo(uint8_t op) {
@@ -160,7 +161,8 @@ const char* opName(uint8_t op) {
     "OP_IMPORT_STAR",
     "OP_EXC_MATCH",
     "OP_SET_ATTRS",
-    "OP_LOAD_METHOD_SOFT"
+    "OP_LOAD_METHOD_SOFT",
+    "OP_IMPORT_KIND"
     };
     return op < sizeof(names)/sizeof(names[0]) ? names[op] : "?";
 }
@@ -201,6 +203,14 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
                 off += 4;
             }
             d.length = 1 + off;
+            return d;
+        }
+        case OP_IMPORT_KIND: {
+            // u32 name_idx, u8 kind
+            if (!need(5)) break;
+            d.u32a = rdU32(p);
+            d.u8a = p[4];
+            d.length = 6;
             return d;
         }
         case OP_SET_ATTRS: {
@@ -805,6 +815,8 @@ std::string disassemble(const IRProgram& prog) {
                     os << " module=" << prog.modules[d.u32a].name; break;
                 case OP_IMPORT_ATTR:
                     os << " attr=" << nm(d.u32a); break;
+                case OP_IMPORT_KIND:
+                    os << " attr=" << nm(d.u32a) << " kind=" << importKindName(d.u8a); break;
                 case OP_TYPE_CHECK:
                     os << " type=" << constRepr(prog, d.u32a) << " mode=" << (int)d.u8a; break;
                 case OP_MAKE_CONCEPT:

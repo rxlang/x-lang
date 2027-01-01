@@ -191,6 +191,7 @@ Exception
 ## 7. 模块与 I/O
 
 - `import os`、`import os.path`、`from sys import argv`、`from m import (a, b)`（括号可跨行）、`import urllib.parse`
+- **Swift 风格选择性 import**：`import [import-kind] 模块名.符号名`（`kind` 为 `class`/`struct`/`enum`/`protocol`/`interface`/`concept`/`func`/`var`/`let`/`typealias`）：只绑定指定符号并校验符号种类（不符抛 `ImportError`），支持 `as` 与多级模块路径；若无 `模块名.符号名` 则按同名包导入（`import struct` 仍为内置 `struct` 模块，`import class` 为名为 `class` 的包），支持 `;` 分隔
 - **import 2**：`from m import a, b` 精确导入包/模块的导出面；`src/export.x` 可导出函数、
   类、接口、boxing 类（`class Box(Integer)`）与常量；`export.x` 内重名报「导出名冲突」，
   与当前作用域已有名字冲突报「导入名冲突」——都在编译期直接失败，不做静默覆盖
