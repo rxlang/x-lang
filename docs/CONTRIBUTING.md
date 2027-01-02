@@ -88,7 +88,8 @@ JIT 三模式一致性比对是硬性门禁。
 | `src/systemmod.cpp` | `system` 模块：`popen` / `system`（`os.popen` / `os.system` 同实现） |
 | `src/native_builtins.cpp`、`src/native/` | 内嵌原生库 `fiso` / `socket` / `openssl`：`registerNativeBuiltin` 直接注册，`src/native/` 含 bionic 条件编译 |
 | `src/native_usage_table.h` | 原生函数签名表（由 `x.skills/skills/10-native-libs/SKILL.md` 生成，供 `xen help` 展开） |
-| `src/cli_text.h` | `xen` 统一用法表：CLI 命令、语言语法、模块符号与原生函数签名集中定义 |
+| `src/builtin_usage_table.h` | 内置函数 / 类型 / 异常类 / 模块符号 / 内建类型方法签名表（由 `scripts/gen_usage_table.py` 从 `docs/api/{BUILTINS,TYPES,STDLIB}.md` 生成并经运行时枚举交叉校验，供 `xen help` 展开） |
+| `src/cli_text.h` | `xen` 统一用法表：CLI 命令、语言语法、内置函数与模块符号、原生函数签名集中定义 |
 | `src/cli_style.h` | CLI 颜色输出规则（`NO_COLOR` / 非 TTY 自动降级） |
 | `src/usage.{h,cpp}` | 运行时用法查询入口（参数错误提示复用同一张表） |
 | `src/sampler.cpp` | `LAX_SAMPLE=1` 的 PC 采样剖析器 |
@@ -188,7 +189,7 @@ JIT 三模式一致性比对是硬性门禁。
   [JIT 实现](Achieve/JIT.md) §5.1、[对象模型实现](Achieve/OBJECTS.md) §1 的哨兵说明。
 - 改动包机制/IR 版本时，同步更新 [包机制](api/PACKAGES.md)、[IR 实现](Achieve/IR.md) §4.4、
   [打包与扩展实现](Achieve/PACKAGING.md) §6。
-- 改 CLI 行为时，同步更新 [命令行接口](api/CLI.md) 与 `xen help` 文本（`src/cli_text.h` 统一用法表；新语法 / 新模块函数 / 新冲突诊断文案都要登记条目，可用 `xen help <key>` 与 `xen help -l` 验证）。
+- 改 CLI 行为时，同步更新 [命令行接口](api/CLI.md) 与 `xen help` 文本（`src/cli_text.h` 统一用法表；新语法 / 新冲突诊断文案都要登记条目，可用 `xen help <key>` 与 `xen help -l` 验证）。新增或变更内置函数 / 标准库模块符号时，改 `docs/api/{BUILTINS,TYPES,STDLIB}.md` 与 `scripts/gen_usage_table.py` 数据后重新生成 `src/builtin_usage_table.h`（`python3 scripts/gen_usage_table.py --check`，生成器会经运行时枚举交叉校验全覆盖）。
 - 改属性 / 宏 / `extend` / UFCS 时，同步检查 [特性总览](FEATURES.md) §12、[语言参考](api/LANGUAGE.md) §5.4/§5.6/§6.7 与 [编译器实现](Achieve/COMPILER.md) §5.10。
 
 ## 9. 提交规范

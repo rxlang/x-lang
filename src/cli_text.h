@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <string>
 #include "native_usage_table.h"
+#include "builtin_usage_table.h"
 
 namespace clitext {
 
@@ -50,12 +51,16 @@ inline const Item ITEMS[] = {
   xen help -p <n>                翻到第 n 页（1~5：运行与编译 / 项目与包管理 /
                                  Registry 仓库 / 系统与扩展 / 通用选项与环境变量）
   xen help <key>                 查看条目详情：CLI 命令、语言语法（如 if / macro /
-                                 extend / ufcs / attr / conflict）、模块函数
-                                 （system.popen）、原生函数（fiso.read）
+                                 extend / ufcs / attr / conflict）、内置函数与类型
+                                 （print / len / str.upper）、模块函数
+                                 （os.getcwd / system.popen）、原生函数（fiso.read）
   xen help -l [关键词]           按关键词列出用法表全部条目（缺省列出全部）
 
-说明: 全部 CLI 命令、语言语法、标准库符号与原生函数签名集中在同一张表
-（src/cli_text.h + src/native_usage_table.h），运行时参数错误的用法串也取自该表。
+说明: 全部 CLI 命令、语言语法、内置函数 / 类型 / 异常类、标准库与能力层模块符号、
+内建类型方法、原生函数签名集中在同一张表
+（src/cli_text.h + src/builtin_usage_table.h + src/native_usage_table.h），
+运行时参数错误的用法串也取自该表。builtin_usage_table.h 由 scripts/gen_usage_table.py
+从 docs/api/{BUILTINS,TYPES,STDLIB}.md 生成并经运行时枚举交叉校验。
 别名: xen --help / xen -h；不带参数运行 xen 输出第 1 页并以退出码 2 结束；
 未知 key 输出错误并以退出码 2 结束。)HELP"
     },
@@ -1138,10 +1143,243 @@ v-if、v-for="x in xs"、v-bind 对象展开、v-model（原生元素 / 组件 d
   app.mount("#")
   print(app.html))HELP"
     },
+    {
+        "when",
+        "when x: case v: ... [case _: ...]",
+        "块表达式选择（match 别名）：分支必须 case 前缀，取分支末表达式的值",
+        0,
+        R"HELP(when — 块表达式选择（match 的别名）
+
+用法:
+  when <表达式>:
+      case <模式>:
+          ...
+      case _:
+          ...
+
+说明: when 是 match 的别名，作为表达式时取所执行分支的最后一个表达式语句的值；
+分支必须用 case 前缀，case 模式支持字面量 / 序列 / 映射 / 类 / 或模式 / 捕获。
+作为表达式时起始行与分支（case / else）须同列——分支不能续写在上一行尾部。
+
+示例:
+  grade = when score:
+      case 90:
+          "A"
+      case 80:
+          "B"
+      case _:
+          "C"
+
+相关: match（语句式模式匹配）、switch（多路分支）。)HELP"
+    },
+    {
+        "while",
+        "while cond: ... [else: ...]",
+        "条件循环；循环体未被 break 中断时执行 else",
+        0,
+        R"HELP(while — 条件循环
+
+用法:
+  while <条件>:
+      ...
+  else:
+      ...            # 循环未被 break 中断时执行（与 Python 一致）
+
+示例:
+  while n > 0:
+      n -= 1
+
+相关: for（遍历循环，同样支持 else 与标签 break）。)HELP"
+    },
+    {
+        "switch",
+        "switch x: case a[, b]: ... [default: ...]",
+        "多路分支语句：case 可列多值，default 兜底",
+        0,
+        R"HELP(switch — 多路分支（语句式）
+
+用法:
+  switch <表达式>:
+      case <值>[, <值>...]:
+          ...
+      default:
+          ...
+
+说明: 语句式分支（不是表达式，不返回值）；case 可一次列多个值。
+要作为表达式取分支的值，用 when / match 的块表达式形式。
+
+示例:
+  switch x:
+      case 1:
+          print("one")
+      case 2, 3:
+          print("two or three")
+      default:
+          print("other"))
+
+相关: when / match（块表达式选择）。)HELP"
+    },
+    {
+        "go",
+        "go f(args) -> task",
+        "起线程执行调用，返回 task 句柄（join / done）",
+        0,
+        R"HELP(go — 并发执行
+
+用法:
+  task = go <调用>
+
+说明: 在新线程执行该调用（函数 / 方法 / lambda），返回 task 句柄：
+  task.join()   等待完成并返回结果；子线程抛出的异常在此重抛
+  task.done()   查询是否完成
+共享可变状态用 Lock() 保护（acquire / release，可重入）。
+
+示例:
+  def work(n):
+      print(n)
+  t = go work(1)
+  t.join()
+
+相关: chan（通道）、select（多路选择）、Lock（互斥锁）。)HELP"
+    },
+    {
+        "chan",
+        "make(chan T[, cap]) / ch <- v / <-ch",
+        "类型化通道：发送 <- 接收；方法 send/recv/try_send/try_recv/close",
+        0,
+        R"HELP(chan — 通道
+
+用法:
+  ch = make(chan T[, cap])   # cap 缓冲容量，默认 0（无缓冲）
+  ch <- v                    # 发送（阻塞）
+  v = <-ch                   # 接收（阻塞）
+
+方法（见 xen help chan.send 等）:
+  send(v) / recv()           阻塞收发
+  try_send(v) / try_recv()   非阻塞：try_recv 空通道返回 False
+  close()                    关闭通道；len(ch) 当前排队元素数；可 for 迭代接收
+
+示例:
+  ch = make(chan int, 4)
+  ch <- 10
+  v = <-ch
+
+相关: select（多路选择）、go（并发执行）。)HELP"
+    },
+    {
+        "select",
+        "select: case v := <-ch: ... [case ch <- v: ...] [default: ...]",
+        "多路通道选择：接收绑定 / 发送 / default 兜底",
+        0,
+        R"HELP(select — 多路通道选择
+
+用法:
+  select:
+      case v := <-ch:      # 接收并绑定
+          ...
+      case <-ch2:          # 接收不绑定
+          ...
+      case ch3 <- x:       # 发送
+          ...
+      default:             # 全部就绪通道为空时兜底
+          ...
+
+说明: 各分支就绪通道随机择一执行；没有 default 且无就绪时阻塞等待。
+
+相关: chan（通道）、go（并发执行）。)HELP"
+    },
+    {
+        "del",
+        "del name / del obj.attr / del d[k] / del lst[i] / del lst[i:j]",
+        "删除绑定 / 属性 / 下标 / 切片（可逗号分隔多目标）",
+        0,
+        R"HELP(del — 删除
+
+用法:
+  del name            # 删除全局 / 局部绑定，再读 → NameError / UnboundLocalError
+  del obj.field       # 删实例属性 / 模块属性 / 类属性或方法（删不到抛 AttributeError）
+  del d["k"]          # 删字典键（键不存在 → KeyError）
+  del lst[0]          # 删列表元素（越界 → IndexError）
+  del lst[1:3]        # 切片删除（支持步长 del lst[::2]）
+  del a, b[0]         # 一次删多个目标，从左到右
+
+说明: 属性删除走 delAttr、下标删除走 delIndex（自定义类型实现 __delitem__ 可支持）；
+名字删除作用于全局绑定，局部 del 后该槽位回到未绑定状态；
+闭包捕获的局部变量不支持 del（编译期拒绝）。
+内建 delattr(obj, "name") 与 del obj.name 完全等价。)HELP"
+    },
+    {
+        "raise",
+        "raise Exc(msg) / raise",
+        "抛出异常；裸 raise 在 except 内重新抛出当前异常",
+        0,
+        R"HELP(raise — 抛出异常
+
+用法:
+  raise ValueError("坏值")    # 抛出新异常
+  raise                       # 裸 raise：重新抛出当前异常（仅限 except 内）
+  raise MyError("自定义")     # 自定义异常类实例
+
+说明: 内建异常类（Exception / ValueError / TypeError / OSError 等，见 xen help Exception）
+均可 raise / except / isinstance，也可被用户类继承。
+运行时错误（除零、越界、缺键、未定义名等）与 raise 走同一条通路，同样可捕获。
+异常对象接口：str(e) → 消息、e.type / e.message / e.args、repr(e)。
+
+示例:
+  try:
+      raise ValueError("坏值")
+  except ValueError as e:
+      print(e.type, str(e))   # ValueError 坏值
+
+相关: try / except / else / finally（xen help try）。)HELP"
+    },
+    {
+        "assert",
+        "assert cond[, msg]",
+        "断言：条件为假抛 AssertionError（可捕获）",
+        0,
+        R"HELP(assert — 断言
+
+用法:
+  assert <条件>[, <消息>]
+
+说明: 条件为假时抛 AssertionError（可被 except 捕获），消息可选。
+管道表达式后接比较运算符时加括号：assert (x |> f) == y。
+
+示例:
+  assert x >= 0, "x must be non-negative"
+  assert isinstance(Box(7), Box)
+
+相关: raise（抛出异常）。)HELP"
+    },
+    {
+        "lambda",
+        "lambda a, b=2: expr",
+        "匿名函数：单表达式体，支持默认值与闭包捕获",
+        0,
+        R"HELP(lambda — 匿名函数
+
+用法:
+  lambda [参数列表]: <表达式>
+
+说明: 体是单个表达式（其值即返回值）；参数支持默认值、仅位置 / 仅关键字与注解，
+与 def 的参数规则一致。闭包捕获用 nonlocal（在 def 内）。
+
+示例:
+  f = lambda a, b=2: a + b
+  list(map(lambda v: v * 2, [1, 2, 3]))   # [2, 4, 6]
+
+相关: def（具名函数）、管道 _ 占位（xen help pipe）。)HELP"
+    },
 
 // 三内置原生库的全部函数签名：展开进同一张表，供 xen help <模块.函数> 与参数错误共同查询。
 #define X(k, u) { k, u, "内置原生函数（仅位置参数）", 0, nullptr },
     XEN_NATIVE_USAGE_ROWS(X)
+#undef X
+
+// 内置函数 / 类型 / 全部标准库与能力层模块符号（生成自 docs 与运行时枚举，见 gen_usage_table.py）。
+#define X(k, u, b, d) { k, u, b, 0, d },
+    XEN_BUILTIN_USAGE_ROWS(X)
 #undef X
 };
 
@@ -1193,13 +1431,14 @@ inline std::string usageOf(const std::string& cmd) {
     return it ? it->usage : "";
 }
 
-// 取详细用法：有 detail 用 detail，否则由单行用法 + 原生库约定拼出
+// 取详细用法：有 detail 用 detail，否则由单行用法 + 简介拼出（原生库条目附统一约定）
 inline std::string detailOf(const std::string& cmd) {
     const Item* it = find(cmd);
     if (!it) return "";
     if (it->detail) return it->detail;
     std::string s = std::string("用法:\n  ") + it->usage + "\n\n" + it->brief;
-    if (it->page == 0 && std::string(it->cmd).find('.') != std::string::npos) {
+    std::string k = it->cmd;
+    if (k.rfind("fiso.", 0) == 0 || k.rfind("socket.", 0) == 0 || k.rfind("openssl.", 0) == 0) {
         s += "\n\n仅位置参数；可选参数必须从前往后连续传入；超时返回 None"
              "（fiso.read 的 EOF 用空 bytes 区分）。\n可用 xen help native 查看完整约定。";
     }

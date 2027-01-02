@@ -277,10 +277,11 @@ x-lang/
 │   ├── buildgraphmod.cpp  # buildgraph / incremental 模块：增量构建 DAG 与账本
 │   ├── sourcemapmod.cpp   # sourcemap 模块：Source Map v3 生成与位置解码
 │   ├── sampler.cpp        # LAX_SAMPLE=1 的采样剖析器
-│   ├── cli_text.h         # xen 统一用法表（CLI 命令 / 语法 / 模块符号 / 原生函数签名）
+│   ├── cli_text.h         # xen 统一用法表（CLI 命令 / 语法 / 内置函数 / 模块符号 / 原生函数签名）
 │   ├── cli_style.h        # CLI 颜色输出规则（NO_COLOR / 非 TTY 自动降级）
 │   ├── usage.{h,cpp}      # 运行时用法查询入口（参数错误提示复用用法表，不硬编码）
 │   ├── native_builtins.cpp # 内嵌原生库注册（fiso / socket / openssl，仅位置参数）
+│   ├── builtin_usage_table.h # 内置函数/类型/模块符号签名表（gen_usage_table.py 生成，供 xen help 展开）
 │   ├── native_usage_table.h # 原生函数签名表（由 x.skills 生成，供 xen help 展开）
 │   ├── native/            # 内嵌原生库实现（fiso / socket / openssl，含 bionic 条件编译）
 │   ├── ext_api.cpp        # 扩展 ABI（C 接口 + dlopen + 全局指令注册）

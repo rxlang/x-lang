@@ -6,7 +6,7 @@
 xen <command> [options] [arguments]
 ```
 
-不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页；`xen help <命令|语法|模块.函数>` 查看详细用法（如 `xen help run`、`xen help match`、`xen help macro`、`xen help extend`、`xen help attr`、`xen help conflict`、`xen help system.popen`、`xen help openssl.hash`、`xen help native`）；`xen help -l [关键词]` 列出用法表全部条目（如 `xen help -l fiso`）。全部 CLI 命令、语言语法、标准库符号与 286 个原生函数签名集中在 `src/cli_text.h` + `src/native_usage_table.h` 的同一张表里，运行时参数错误的用法串也来自该表，逻辑代码不硬编码。颜色规则见 `src/cli_style.h`：错误/编译错误为红色、警告黄色、提示青色、进度暗色、成功绿勾，运行时错误的异常名/行号/插入符也着色；非 TTY 或设置 `NO_COLOR` / `TERM=dumb` 时自动关闭颜色（无颜色下输出与旧版逐字节一致，不影响脚本解析）。
+不带参数或输入 `xen help` / `xen -h` 会打印简要命令列表（分页，共 5 页）。`xen help -p <n>` 翻到第 n 页；`xen help <key>` 查看详细用法——key 覆盖 CLI 命令、语言语法（`match` / `macro` / `extend` / `attr` / `conflict`）、内置函数与类型（`print` / `len` / `str.upper` / `Exception`）、模块符号（`os.getcwd` / `system.popen` / `app.ref`）、原生函数（`fiso.read` / `openssl.hash`）；`xen help -l [关键词]` 列出用法表全部条目（如 `xen help -l fiso`、`xen help -l print`）。全部 1089 条签名集中在 `src/cli_text.h` + `src/builtin_usage_table.h` + `src/native_usage_table.h` 的同一张表里（内置函数/类型/内建类型方法/45 个模块符号由 `scripts/gen_usage_table.py` 从 docs 生成并经运行时枚举交叉校验），运行时参数错误的用法串也来自该表，逻辑代码不硬编码。颜色规则见 `src/cli_style.h`：错误/编译错误为红色、警告黄色、提示青色、进度暗色、成功绿勾，运行时错误的异常名/行号/插入符也着色；非 TTY 或设置 `NO_COLOR` / `TERM=dumb` 时自动关闭颜色（无颜色下输出与旧版逐字节一致，不影响脚本解析）。
 
 ## 命令总览
 
@@ -364,11 +364,12 @@ xen remove @scope/name [@ver] [--local] [--cache]   # 别名 uninstall / rm
 ```bash
 xen help                      # 第 1 页：运行与编译
 xen help -p <n>               # 翻页（1~5）
-xen help <key>                # 条目详情：命令 / 语法 / 模块.函数（如 macro、extend、attr、conflict、system.popen）
+xen help <key>                # 条目详情：命令 / 语法 / 内置函数 / 类型方法 / 模块.函数
+                              # （如 macro、extend、attr、conflict、print、str.upper、os.getcwd、system.popen）
 xen help -l [关键词]           # 列出用法表条目（缺省全部）
 ```
 
-全部条目集中在 `src/cli_text.h` + `src/native_usage_table.h`；未知 key 或 `-l` 无匹配时以退出码 2 结束。别名 `xen --help` / `xen -h`。
+全部条目集中在 `src/cli_text.h` + `src/builtin_usage_table.h` + `src/native_usage_table.h`（builtin 表由 `scripts/gen_usage_table.py` 生成）；未知 key 或 `-l` 无匹配时以退出码 2 结束。别名 `xen --help` / `xen -h`。
 
 ## 环境变量
 
