@@ -126,7 +126,9 @@ private:
     void genFunction(FnCtx* ctx);
     void genStmt(ast::AST* node, Gen& g);
     void markPos(Gen& g, ast::AST* node);
-    void genTry(ast::AST* node, Gen& g);
+    void genTry(ast::AST* node, Gen& g, int captureSlot = -1);
+    // 块表达式取值辅助：编译语句列表，最后一个表达式语句的值存入 slot（无表达式则存 None）
+    void genBodyCapture(std::vector<ast::AST*>& body, int slot, Gen& g);
     void genRaise(ast::AST* node, Gen& g);
     void genWith(ast::AST* node, Gen& g);
     void genDel(ast::AST* node, Gen& g);

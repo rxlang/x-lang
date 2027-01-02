@@ -1456,6 +1456,27 @@ Value VM::execute(Frame& frame) {
                     push(out);
                     break;
                 }
+                case OP_IMPORT_KIND_STAR: {
+                    uint8_t ik = frame.rdU8();
+                    Value modV = pop();
+                    if (!modV.isObj() || modV.u.obj->type != ObjType::Module)
+                        throw RuntimeError("ImportError: import kind mod.* 需要模块");
+                    ModuleObj* src = modV.as<ModuleObj>();
+                    if (!frame.module)
+                        throw RuntimeError("ImportError: 当前上下文没有模块命名空间");
+                    std::vector<std::string> want;
+                    src->globals.forEach([&](uint32_t k, const Value&) {
+                        want.push_back(uidName(k));
+                    });
+                    (void)ik;   // 通配导入：kind 只是标注，导入全部公开符号
+                    for (auto& nm : want) {
+                        if (!nm.empty() && nm[0] == '_') continue;
+                        Value v;
+                        if (!src->getGlobal(nm, v)) continue;
+                        frame.module->setGlobal(nm, v);
+                    }
+                    break;
+                }
                 case OP_LOAD_LOCALS: {
                     if (frame.module && (frame.fn->flags & FF_MODULE)) {
                         auto* d = new DictObj();

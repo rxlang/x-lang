@@ -78,6 +78,8 @@ public:
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
     X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
     X(ChanRecv) X(ChanSend) \
+    X(BlockIfArm) X(BlockIfExp) X(MatchExp) X(TryExp) \
+    X(AccessorDef) X(PropertyDef) X(SubscriptDef) \
     X(Try) X(ExceptHandler) X(Raise) X(With) X(WithItem) X(Del)
 
 #define LAX_FWD(T) class T;
@@ -126,6 +128,9 @@ public:
     LAX_VISIT_DEFAULT(TypeKeyof) LAX_VISIT_DEFAULT(TypeConditional) LAX_VISIT_DEFAULT(TypeMapped)
     LAX_VISIT_DEFAULT(TypeInfer) LAX_VISIT_DEFAULT(TypeTemplate)
     LAX_VISIT_DEFAULT(ChanRecv) LAX_VISIT_DEFAULT(ChanSend)
+    LAX_VISIT_DEFAULT(BlockIfArm) LAX_VISIT_DEFAULT(BlockIfExp)
+    LAX_VISIT_DEFAULT(MatchExp) LAX_VISIT_DEFAULT(TryExp)
+    LAX_VISIT_DEFAULT(AccessorDef) LAX_VISIT_DEFAULT(PropertyDef) LAX_VISIT_DEFAULT(SubscriptDef)
     LAX_VISIT_DEFAULT(Try) LAX_VISIT_DEFAULT(ExceptHandler) LAX_VISIT_DEFAULT(Raise)
     LAX_VISIT_DEFAULT(With) LAX_VISIT_DEFAULT(WithItem) LAX_VISIT_DEFAULT(Del)
     // 外部语法（PEG 等）产出的通用带位置节点
@@ -362,10 +367,16 @@ public:
     std::vector<AST*> decorator_list;    // expr*
     std::vector<std::string> type_params;
     std::vector<std::string> implements;   // implements I1, I2
+    AST* delegateBy = nullptr;             // Kotlin/Dart 委托：class C(B) by self.g
     const char* clsName() const override { return "ClassDef"; }
     LAX_ACCEPT(ClassDef)
     std::vector<std::string> fields() const override {
         return {"name", "bases", "body", "decorator_list", "type_params", "implements"};
+    }
+    std::vector<AST*> delegateChildren() const {
+        std::vector<AST*> c;
+        if (delegateBy) c.push_back(delegateBy);
+        return c;
     }
     std::vector<std::string> fieldTypes() const override {
         return {"identifier", "expr*", "stmt*", "expr*", "identifier*", "identifier*"};
@@ -374,6 +385,7 @@ public:
         std::vector<AST*> c = bases;
         c.insert(c.end(), body.begin(), body.end());
         c.insert(c.end(), decorator_list.begin(), decorator_list.end());
+        if (delegateBy) c.push_back(delegateBy);
         return c;
     }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("bases", bases)
@@ -846,6 +858,170 @@ public:
     std::vector<AST*> children() const override { return values; }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("op", op) LAX_GETFIELD("values", values) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("op", op) LAX_SETFIELD("values", values) LAX_SETFIELD_END
+};
+
+// 块表达式的分支：if <test> : <body>（elif 链的每一段）
+// Swift 风格属性访问器：get / set / willSet / didSet
+class AccessorDef : public AST {
+public:
+    std::string kind;    // "get" / "set" / "willSet" / "didSet"
+    std::string param;   // set/willSet/didSet 的参数名（空 = 默认名）
+    std::vector<AST*> body;
+    const char* clsName() const override { return "AccessorDef"; }
+    LAX_ACCEPT(AccessorDef)
+    std::vector<std::string> fields() const override { return {"kind", "param", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "identifier", "stmt*"}; }
+    std::vector<AST*> children() const override { return body; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("kind", kind) LAX_GETFIELD("param", param)
+    LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("kind", kind) LAX_SETFIELD("param", param)
+    LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+// Swift 风格属性（类体内，x-lang 特化为缩进块语法）：
+//   x = 0:            → 存储属性 + willSet/didSet 观察器
+//       willSet(v): ...
+//       didSet(old): ...
+//   x:                → 计算属性（get 必需，set 可选）
+//       get: ...
+//       set(v): ...
+// 配合字段装饰器（非元数据装饰器）即属性包装器：@Ctx() x = 0
+class PropertyDef : public AST {
+public:
+    std::string name;
+    AST* annotation = nullptr;   // 可空（x: T = 0: 形式）
+    AST* initValue = nullptr;    // 可空（计算属性无初值）
+    std::vector<AST*> accessors; // AccessorDef*
+    std::vector<AST*> decorator_list; // 属性包装器（非元数据装饰器）
+    const char* clsName() const override { return "PropertyDef"; }
+    LAX_ACCEPT(PropertyDef)
+    std::vector<std::string> fields() const override {
+        return {"name", "annotation", "initValue", "accessors", "decorator_list"};
+    }
+    std::vector<std::string> fieldTypes() const override {
+        return {"identifier", "expr?", "expr?", "accessor*", "expr*"};
+    }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (annotation) c.push_back(annotation);
+        if (initValue) c.push_back(initValue);
+        c.insert(c.end(), accessors.begin(), accessors.end());
+        c.insert(c.end(), decorator_list.begin(), decorator_list.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("annotation", annotation)
+    LAX_GETFIELD("initValue", initValue) LAX_GETFIELD("accessors", accessors)
+    LAX_GETFIELD("decorator_list", decorator_list) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("annotation", annotation)
+    LAX_SETFIELD("initValue", initValue) LAX_SETFIELD("accessors", accessors)
+    LAX_SETFIELD("decorator_list", decorator_list) LAX_SETFIELD_END
+};
+
+// Swift 风格下标：subscript(i): get: ... / set(v): ...（或直接块 = 只读 get）
+class SubscriptDef : public AST {
+public:
+    AST* params = nullptr;       // arguments*
+    std::vector<AST*> accessors; // AccessorDef*（空 = 直接块，即只读 get，存入 body0）
+    const char* clsName() const override { return "SubscriptDef"; }
+    LAX_ACCEPT(SubscriptDef)
+    std::vector<std::string> fields() const override { return {"params", "accessors"}; }
+    std::vector<std::string> fieldTypes() const override { return {"arguments", "accessor*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (params) c.push_back(params);
+        c.insert(c.end(), accessors.begin(), accessors.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("params", params) LAX_GETFIELD("accessors", accessors) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("params", params) LAX_SETFIELD("accessors", accessors) LAX_SETFIELD_END
+};
+
+class BlockIfArm : public AST {
+public:
+    AST* test = nullptr;
+    std::vector<AST*> body;
+    const char* clsName() const override { return "BlockIfArm"; }
+    LAX_ACCEPT(BlockIfArm)
+    std::vector<std::string> fields() const override { return {"test", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "stmt*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{test};
+        c.insert(c.end(), body.begin(), body.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("test", test) LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("test", test) LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+// 块 if 表达式（if/elif/else 以块形式作为表达式取值）：
+//   x = if a: <block> elif b: <block> else: <block>
+// 值 = 所选中分支最后一个表达式语句的值（其余语句照常执行；无 else 且全不匹配时为 None）
+class BlockIfExp : public AST {
+public:
+    std::vector<AST*> arms;   // BlockIfArm*
+    std::vector<AST*> orelse;
+    const char* clsName() const override { return "BlockIfExp"; }
+    LAX_ACCEPT(BlockIfExp)
+    std::vector<std::string> fields() const override { return {"arms", "orelse"}; }
+    std::vector<std::string> fieldTypes() const override { return {"block_if_arm*", "stmt*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c = arms;
+        c.insert(c.end(), orelse.begin(), orelse.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("arms", arms) LAX_GETFIELD("orelse", orelse) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("arms", arms) LAX_SETFIELD("orelse", orelse) LAX_SETFIELD_END
+};
+
+// 块 when/match 表达式：
+//   x = when subj: <INDENT case p: <block> DEDENT>
+// 值 = 匹配分支最后一个表达式语句的值（未匹配时为 None）
+class MatchExp : public AST {
+public:
+    AST* subject = nullptr;
+    std::vector<AST*> cases;   // MatchCase*
+    const char* clsName() const override { return "MatchExp"; }
+    LAX_ACCEPT(MatchExp)
+    std::vector<std::string> fields() const override { return {"subject", "cases"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "match_case*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{subject};
+        c.insert(c.end(), cases.begin(), cases.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("subject", subject) LAX_GETFIELD("cases", cases) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("subject", subject) LAX_SETFIELD("cases", cases) LAX_SETFIELD_END
+};
+
+// 块 try 表达式：
+//   x = try: <block> except E as e: <block> else: <block> finally: <block>
+// 值 = 正常路径（body 或 else）或命中的 except 分支最后一个表达式语句的值
+class TryExp : public AST {
+public:
+    std::vector<AST*> body;
+    std::vector<AST*> handlers;   // ExceptHandler*
+    std::vector<AST*> orelse;
+    std::vector<AST*> finalbody;
+    const char* clsName() const override { return "TryExp"; }
+    LAX_ACCEPT(TryExp)
+    std::vector<std::string> fields() const override {
+        return {"body", "handlers", "orelse", "finalbody"};
+    }
+    std::vector<std::string> fieldTypes() const override {
+        return {"stmt*", "excepthandler*", "stmt*", "stmt*"};
+    }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        c.insert(c.end(), body.begin(), body.end());
+        c.insert(c.end(), handlers.begin(), handlers.end());
+        c.insert(c.end(), orelse.begin(), orelse.end());
+        c.insert(c.end(), finalbody.begin(), finalbody.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("body", body) LAX_GETFIELD("handlers", handlers)
+    LAX_GETFIELD("orelse", orelse) LAX_GETFIELD("finalbody", finalbody) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("body", body) LAX_SETFIELD("handlers", handlers)
+    LAX_SETFIELD("orelse", orelse) LAX_SETFIELD("finalbody", finalbody) LAX_SETFIELD_END
 };
 
 class IfExp : public AST {
@@ -1828,6 +2004,9 @@ LAX_VISIT_IMPL(TypeUnion) LAX_VISIT_IMPL(TypeIntersect)
 LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMapped)
 LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate)
 LAX_VISIT_IMPL(ChanRecv) LAX_VISIT_IMPL(ChanSend)
+LAX_VISIT_IMPL(BlockIfArm) LAX_VISIT_IMPL(BlockIfExp)
+LAX_VISIT_IMPL(MatchExp) LAX_VISIT_IMPL(TryExp)
+LAX_VISIT_IMPL(AccessorDef) LAX_VISIT_IMPL(PropertyDef) LAX_VISIT_IMPL(SubscriptDef)
 LAX_VISIT_IMPL(Try) LAX_VISIT_IMPL(ExceptHandler) LAX_VISIT_IMPL(Raise)
 LAX_VISIT_IMPL(With) LAX_VISIT_IMPL(WithItem) LAX_VISIT_IMPL(Del)
 inline void Visitor::visitGeneric(GenericNode& n) { visit(n.children()); }

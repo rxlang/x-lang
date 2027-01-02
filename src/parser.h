@@ -20,6 +20,12 @@ private:
     std::vector<std::unique_ptr<ast::AST>> arena;
     bool noCmp = false;   // for target 等上下文跳过比较运算（避免吞掉 in）
     bool noCondExpr = false;   // 推导式上下文跳过条件表达式（避免吞掉过滤 if）
+    // 简单语句顶层上下文：允许「缺 else 的 a if cond」（后缀修饰符 if/unless/while/until）
+    bool openTernaryOK = false;
+    // 块表达式（if/when/try 表达式）已消费掉缩进块的 DEDENT，语句结尾不再有 NEWLINE
+    bool blockExprEnd = false;
+    // 类体上下文：允许属性（x = 0: willSet... / x: get...）与 subscript 定义
+    bool inClassBody = false;
 
     // ---- token 工具 ----
     const Token& cur() const { return toks[pos]; }
@@ -73,6 +79,8 @@ private:
     std::vector<ast::AST*> parseStatementInner();
     void finishNode(ast::AST* n);
     ast::AST* parseSimpleStmt();
+    ast::AST* parseSimpleStmtInner();
+    ast::AST* makePipe(ast::AST* val, ast::AST* rhs);
     std::vector<ast::AST*> parseBlock();
     ast::AST* parseIf();
     ast::AST* parseWhile();
@@ -84,6 +92,16 @@ private:
     ast::AST* parseInterfaceDef();
     ast::AST* parseEnumDef();
     ast::AST* parseMatch();
+    ast::AST* parseMatchCore(bool asExpr);
+    ast::AST* parseBlockIfExp();
+    ast::AST* parseTryExp();
+    ast::AST* parseClassProperty(const std::string& name, ast::AST* anno,
+                                 ast::AST* init, std::vector<ast::AST*> decorators);
+    ast::AST* parseSubscriptDef();
+    void desugarClassMembers(ast::ClassDef* cls);
+    ast::FunctionDef* makeMethod(const std::string& name, std::vector<std::string> params,
+                                 std::vector<ast::AST*> body);
+    ast::AST* attrSelf(const std::string& attr);
     ast::AST* parseImport();
     ast::AST* parseReturn();
     ast::AST* parseAssert();

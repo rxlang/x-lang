@@ -999,6 +999,83 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
 
 相关: xen help macro / xen help extend / xen help attr)HELP"
     },
+    {
+        "unless",
+        "unless cond: ... / stmt unless cond",
+        "条件否定语句：unless = if not；也可作后缀修饰符",
+        0,
+        R"HELP(unless / until — 否定条件（Ruby 风格）
+
+用法:
+  unless cond:          # = if not cond:
+      ...
+  else:
+      ...
+  stmt unless cond      # 后缀形式（Ruby 风格）
+
+  until cond:           # = while not cond:
+      ...
+  stmt until cond       # 后缀循环
+
+示例:
+  launch() unless done
+  wait() until ready)HELP"
+    },
+    {
+        "pipe",
+        "x |> f  /  x |> _.method()  /  x |> _ + 1",
+        "管道运算符：左侧值传给右侧（Call 追加为尾参，_ 占位左侧值）",
+        0,
+        R"HELP(|> — 管道运算符（F#/Elixir 风格）
+
+用法:
+  x |> f              # = f(x)（f 是函数名/lambda 等非调用目标时直接调用）
+  x |> f(a)           # = f(a, x)（Call 目标：x 追加为最后一个位置参数）
+  x |> _.upper()      # _ 占位左侧值（只求值一次）
+  x |> _ + 1          # 表达式中的 _ 替换为左侧值
+
+示例:
+  "  hi " |> strip |> upper        # "HI"
+  nums |> map(double) |> sum())HELP"
+    },
+    {
+        "app",
+        "import class app.*  —  ref / reactive / computed / watch / watch_effect / define_model / create_app / h",
+        "Vue 风格响应式原语（语言内核模块）：ref/computed/reactive 状态 + 组件模板渲染",
+        0,
+        R"HELP(app — Vue 风格响应式原语（语言内核，非标准库包）
+
+导入:
+  import class app.*    # 通配导入全部公开符号（Swift/Java static import 风格）
+
+响应式:
+  n = ref(1)                        # 读 n.value 追踪、写触发订阅
+  c = reactive({"count": 0})        # 键级追踪，c.count += 1 触发
+  d = computed(fn)                  # 惰性计算 + 脏检查级联
+  watch(n, lambda nv, ov: ...)      # 订阅变化
+  watch_effect(fn)                  # 立即执行并订阅依赖
+
+组件与模板:
+  app = create_app({"setup": fn, "template": "<div>{{ title }}</div>",
+                    "components": {"MyInput": {"setup": ..., "template": ...}}})
+  tree = app.mount("#")             # 渲染挂载，返回根 VNode
+  node.fire("input", "changed")     # 同步派发事件并刷新视图
+  app.html                          # 当前 HTML
+
+模板: {{ expr }} 插值、:attr 绑定、@evt 监听、v-if、v-for="x in xs"、
+v-bind 对象展开、v-model（原生元素 / 组件 define_model 双向）。
+
+示例（双向绑定）:
+  def make_child():
+      m = define_model("")
+      return {"m": m}
+  app = create_app({"setup": def(): return {"title": ref("start")},
+                    "components": {"MyInput": {"setup": make_child,
+                        "template": "<input v-model='m' />"}},
+                    "template": "<div><MyInput v-model='title' /></div>"})
+  app.mount("#")
+  print(app.html))HELP"
+    },
 
 // 三内置原生库的全部函数签名：展开进同一张表，供 xen help <模块.函数> 与参数错误共同查询。
 #define X(k, u) { k, u, "内置原生函数（仅位置参数）", 0, nullptr },

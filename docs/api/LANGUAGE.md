@@ -894,3 +894,189 @@ class Timer:
 
 内建 `open()` 返回的文件对象支持该协议（`__exit__` 关闭文件，不吞异常）；
 `Lock()` 等其它内建对象暂未实现协议，可用 `try/finally` 或手动 `acquire`/`release`。
+
+## 11. 表达式化语法与声明式特性
+
+本节是 Swift / Kotlin / Ruby / F# / Vue 风格特性在 x-lang 中的特化映射：
+尽量保留原始语法与语义，落地点都是语言内核（非标准库包）。
+
+### 11.1 块表达式：if / when / try 都能返回值
+
+`if`、`when`（`match` 的别名）、`try` 作为**表达式**时取分支最后一个表达式语句的值：
+
+```python
+x = if n > 0:
+        "positive"
+    else:
+        "non-positive"
+
+grade = when score:
+            90: "A"
+            80: "B"
+            else: "C"       # else 分支（也可用 _）
+
+safe = try:
+           int(s)
+       except ValueError:
+           0
+```
+
+注意：块表达式只在语句级可用（括号内的缩进块会被当作普通缩进处理）；
+单行三元 `a if c else b` 仍然可用，且 `a if c` 缺 `else` 的形式会被解析为
+后缀条件语句（见 11.2）。
+
+### 11.2 后缀修饰符：if / unless / while / until
+
+Ruby 风格的语句后缀条件与循环；`unless` 等价 `if not`，`until` 等价 `while not`：
+
+```python
+print("ok") if ready
+launch() unless done          # = if not done: launch()
+tick()   while running
+wait()   until ready          # = while not ready: wait()
+```
+
+`unless` / `until` 也可作普通语句关键字使用（`unless cond:` / `until cond:`）。
+
+### 11.3 管道运算符 `|>` 与 `_` 占位
+
+`x |> f` 把 `x` 作为参数传给 `f`；`Call` 目标追加为**最后一个位置参数**，
+其余目标直接调用。占位符 `_` 表示左侧值（只求值一次）：
+
+```python
+"  hello " |> strip |> upper          # "HELLO"
+x |> _.upper() |> (_ + "!")           # _ 占位左侧值
+nums |> map(double) |> sum()          # Call 目标：x 追加为尾参
+```
+
+### 11.4 Swift 属性：计算属性 / 观察器 / 下标 / 属性包装器
+
+类体内支持 Swift 风格属性声明（解析期脱糖为 `__get_<name>` / `__set_<name>` /
+`__will_<name>` / `__did_<name>` 方法，属性读写统一走属性分发）：
+
+```python
+class Rect:
+    w: float = 0
+    h: float = 0
+
+    area:                      # 计算属性（只读）
+        get:
+            return self.w * self.h
+
+    name = "":                 # 存储属性 + 观察器
+        willSet(new_value):
+            print("将设为", new_value)
+        didSet:
+            print("已从", oldValue, "改为", self.name)
+
+    subscript(i: int):         # 下标 → __getitem__ / __setitem__
+        get:
+            return i * 2
+        set(v):
+            pass
+
+class Service:
+    @Ctx(timeout=30)           # 属性包装器：@包装器() 属性 = 初值
+    conn = "db"                # 读写转发到 Ctx 实例的 wrappedValue
+```
+
+- 计算属性 `get` / `set(v)` 均可省略（只写 `set` 的属性读取抛 `AttributeError`）；
+- 观察器属性仍是存储属性（惰性初始化），`willSet` 收新值、`didSet` 里可用 `oldValue`；
+- 属性包装器把字段替换为包装器实例，`obj.field` 的读写转发到 `wrapper.wrappedValue`。
+
+### 11.5 类委托 `by`
+
+Kotlin / Dart 风格的接口委托：类体尾部的 `by 表达式` 把未实现的方法/属性
+转发给委托对象（委托对象按 `__delegate__` 成员列表解析）：
+
+```python
+class Greeter:
+    def speak(self):
+        return "hello"
+
+class Loud implements Speaker by Greeter():
+    # speak() 未实现 → 转发 self.greeter 之类的委托对象
+    greeter = Greeter()
+```
+
+`implements` 的编译期实现检查对 `by` 委托放行（委托对象上存在同名成员即视为已实现）；
+委托对象自身的属性 getter（如计算属性）同样生效。
+
+### 11.6 函数类型可带接收者（UFCS 调用）
+
+带接收者的调用 `receiver.fn(args)` 在 `receiver` 上找不到 `fn` 时回退为
+`fn(receiver, args)`（uniform function call syntax）：
+
+```python
+def shout(s):
+    return s.upper() + "!"
+
+"hi".shout()          # "HI!" —— str 上没有 shout，回退 shout("hi")
+```
+
+### 11.7 类型类：Functor / Applicative / Monad
+
+内建三个接口类与组合子（配合 `implements` + `isinstance` 使用）：
+
+| 名称 | 约定 | 组合子 |
+|------|------|--------|
+| `Functor` | 实现 `map(f)` | `fmap(f, box)` = `box.map(f)` |
+| `Applicative` | 实现 `ap(other)` | `ap(mf, mv)` = `mf.ap(mv)`；`pure(Cls, v)` = `Cls.pure(v)` 回退 `Cls(v)` |
+| `Monad` | 实现 `bind(f)` | `bind(m, f)` = `m.bind(f)`；`then_(m, f)` = `m.bind(f)`（链式别名） |
+
+```python
+class Box implements Functor, Applicative, Monad:
+    def __init__(self, v): self.v = v
+    def map(self, f):  return Box(f(self.v))
+    def ap(self, other): return Box(self.v(other.v))
+    def bind(self, f): return f(self.v)
+
+b = fmap(lambda x: x + 1, Box(1))      # Box(2)
+c = bind(Box(2), lambda x: Box(x * 10))  # Box(20)
+```
+
+### 11.8 Vue 响应式原语（语言内核 `app` 模块）
+
+`app` 是**语言内核自带的响应式原语模块**（原生类 + 实例属性分发实现），
+不是标准库包。`import class app.*` 可把全部公开符号导入当前作用域：
+
+```python
+import class app.*
+
+n = ref(1)
+d = ref(0)
+d.value = computed(lambda: n.value * 2).value   # 也可以直接 computed(...)
+
+counter = reactive({"count": 0})
+counter.count += 1                    # 点号读写都会追踪/触发
+
+watch(n, lambda nv, ov: print(nv, ov))
+watch_effect(lambda: print("n =", n.value))
+```
+
+组件与模板（`{{expr}}` 插值、`:attr` 绑定、`@event` 监听、`v-if` / `v-for` /
+`v-bind`（对象展开）/ `v-model`、子组件）：
+
+```python
+def make_child():
+    m = define_model("")               # 双向绑定模型（defineModel）
+    return {"m": m}
+
+app = create_app({
+    "setup": def(): return {"title": ref("start")},
+    "components": {"MyInput": {"setup": make_child,
+                               "template": "<input v-model='m' />"}},
+    "template": "<div><MyInput v-model='title' /></div>",
+})
+tree = app.mount("#")                  # 渲染并挂载，返回根 VNode
+tree.children[0].fire("input", "hi")   # 派发事件 → 响应式更新
+print(app.html)                        # 当前 HTML
+```
+
+- `ref(v)` / `reactive(dict)` / `computed(fn)`：读 `.value`（reactive 读键）时追踪，
+  写时触发订阅者；`computed` 惰性求值、脏检查级联；
+- `watch(src, cb)` / `watch_effect(fn)`：副作用订阅；
+- `v-model` 在原生元素上是 `value` + `on_input`；在组件标签上与 `define_model()` ref
+  双向 wire（初值取父目标当前值，写回前值相等短路，不会形成回环）；
+- `h(tag, props, children)` 渲染函数；`VNode.fire(event, ...)` 同步派发并刷新视图；
+  `app.force_update()` 强制重渲染；`next_tick()` 占位。

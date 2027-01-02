@@ -40,6 +40,43 @@ void Parser::expectNewline() {
 Parser::Parser(std::vector<Token> toks, const std::string& filename)
     : toks(std::move(toks)), filename(filename) {}
 
+// ---- 管道 |> ：检测右侧子表达式是否使用 F# 风格占位符 `_` ----
+static bool astContainsUnderscore(ast::AST* n) {
+    if (!n) return false;
+    if (auto* nm = dynamic_cast<ast::Name*>(n)) return nm->id == "_";
+    for (auto* c : n->children())
+        if (astContainsUnderscore(c)) return true;
+    return false;
+}
+
+// x |> rhs 的脱糖：
+//   rhs 含 `_`        → Call(lambda(_): rhs, [x])   （`_` 绑定为管道值，值只求值一次）
+//   rhs 是调用 f(a,b) → f(a, b, x)                  （x 追加为最后一个位置参数）
+//   其余（f / obj.m / _.m）→ Call(rhs, [x])
+ast::AST* Parser::makePipe(ast::AST* val, ast::AST* rhs) {
+    if (astContainsUnderscore(rhs)) {
+        Lambda* l = make<Lambda>();
+        arguments* as = make<arguments>();
+        arg* a = make<arg>();
+        a->name = "_";
+        as->args.push_back(a);
+        l->args = as;
+        l->body = rhs;
+        Call* c = make<Call>();
+        c->func = l;
+        c->args.push_back(val);
+        return c;
+    }
+    if (auto* call = dynamic_cast<Call*>(rhs)) {
+        call->args.push_back(val);
+        return call;
+    }
+    Call* c = make<Call>();
+    c->func = rhs;
+    c->args.push_back(val);
+    return c;
+}
+
 // ---------------------------------------------------------------- 模块
 Module* Parser::parseModule() {
     Module* m = make<Module>();
@@ -73,6 +110,12 @@ std::vector<AST*> Parser::parseBlock() {
                 continue;
             }
             break;
+        }
+        // 块表达式已消费掉结尾 NEWLINE
+        if (blockExprEnd) {
+            blockExprEnd = false;
+            if (checkType(TokType::NEWLINE)) pos++;
+            return body;
         }
         expectNewline();
         return body;
@@ -128,6 +171,7 @@ std::vector<AST*> Parser::parseStatementInner() {
             AST* stmt = parseSimpleStmt();
             if (auto* a = dynamic_cast<AnnAssign*>(stmt)) a->decorator_list = decorators;
             else if (auto* a = dynamic_cast<Assign*>(stmt)) a->decorator_list = decorators;
+            else if (auto* pd = dynamic_cast<PropertyDef*>(stmt)) pd->decorator_list = decorators;
             else err("装饰器后面必须是 def、class 或字段声明");
             expectNewline();
             return {stmt};
@@ -139,9 +183,32 @@ std::vector<AST*> Parser::parseStatementInner() {
     if (checkName("interface")) return {parseInterfaceDef()};
     if (checkName("enum")) return {parseEnumDef()};
     if (checkName("if")) return {parseIf()};
+    // unless（= if not）/ until（= while not）：语句形式（后缀修饰符在 parseSimpleStmt 里处理）
+    if (checkName("unless")) {
+        pos++;
+        UnaryOp* notn = make<UnaryOp>();
+        notn->op = Not;
+        notn->operand = parseExprList();
+        If* n = make<If>();
+        n->test = notn;
+        n->body = parseBlock();
+        if (checkName("else")) { pos++; n->orelse = parseBlock(); }
+        return {n};
+    }
+    if (checkName("until")) {
+        pos++;
+        UnaryOp* notn = make<UnaryOp>();
+        notn->op = Not;
+        notn->operand = parseExprList();
+        While* n = make<While>();
+        n->test = notn;
+        n->body = parseBlock();
+        return {n};
+    }
     if (checkName("while")) return {parseWhile()};
     if (checkName("for")) return {parseFor()};
     if (checkName("match")) return {parseMatch()};
+    if (checkName("when")) return {parseMatch()};   // when = match 别名（Kotlin 风格）
     if (checkName("try")) return {parseTry()};
     if (checkName("with")) return {parseWith()};
     if (checkName("go")) {
@@ -157,6 +224,10 @@ std::vector<AST*> Parser::parseStatementInner() {
     if (checkName("select")) return {parseSelect()};
     if (checkName("switch")) return {parseSwitch()};
     if (checkName("concept")) return {parseConceptDef()};
+    // 类体内 subscript：Swift 风格下标（subscript(i): get: ... / set(v): ...）
+    if (inClassBody && checkName("subscript") &&
+        peek().type == TokType::OP && peek().text == "(")
+        return {parseSubscriptDef()};
     if (checkName("constexpr")) return {parseConstexprDecl()};
     if (looksLikeMacroDef()) return {parseMacroDef()};
     if (looksLikeExtendDef()) return {parseExtendDef()};
@@ -166,8 +237,8 @@ std::vector<AST*> Parser::parseStatementInner() {
         peek(2).type == TokType::OP && peek(2).text == "=") {
         return {parseTypeAlias()};
     }
-    // 标签语句：name:（行尾）
-    if (cur().type == TokType::NAME && !isKeyword(cur().text) &&
+    // 标签语句：name:（行尾）。类体中 x: 是计算属性，标签让路
+    if (!inClassBody && cur().type == TokType::NAME && !isKeyword(cur().text) &&
         peek().type == TokType::OP && peek().text == ":" &&
         (peek(2).type == TokType::NEWLINE || peek(2).type == TokType::INDENT)) {
         Labeled* lab = make<Labeled>();
@@ -203,11 +274,48 @@ std::vector<AST*> Parser::parseStatementInner() {
         }
         break;
     }
+    // 块表达式（x = if c: ... 等）已消费掉结尾的 NEWLINE / 缩进块 DEDENT
+    if (blockExprEnd) {
+        blockExprEnd = false;
+        if (checkType(TokType::NEWLINE)) pos++;
+        return out;
+    }
     expectNewline();
     return out;
 }
 
 AST* Parser::parseSimpleStmt() {
+    openTernaryOK = true;
+    AST* stmt = parseSimpleStmtInner();
+    openTernaryOK = false;
+    // 后缀修饰符（Ruby 风格）：stmt if cond / stmt unless cond / stmt while cond / stmt until cond
+    // 条件表达式缺 else 时会回退到这里的 `if`，因此两种写法天然互补
+    while (checkName("if") || checkName("unless") ||
+           checkName("while") || checkName("until")) {
+        std::string kw = cur().text;
+        Token kwTok = cur();
+        pos++;
+        AST* cond = parseExprList();
+        if (kw == "if") {
+            If* n = make<If>(); n->line = kwTok.line; n->col = kwTok.col;
+            n->test = cond; n->body.push_back(stmt); stmt = n;
+        } else if (kw == "unless") {
+            UnaryOp* notn = make<UnaryOp>(); notn->op = Not; notn->operand = cond;
+            If* n = make<If>(); n->line = kwTok.line; n->col = kwTok.col;
+            n->test = notn; n->body.push_back(stmt); stmt = n;
+        } else if (kw == "while") {
+            While* n = make<While>(); n->line = kwTok.line; n->col = kwTok.col;
+            n->test = cond; n->body.push_back(stmt); stmt = n;
+        } else {
+            UnaryOp* notn = make<UnaryOp>(); notn->op = Not; notn->operand = cond;
+            While* n = make<While>(); n->line = kwTok.line; n->col = kwTok.col;
+            n->test = notn; n->body.push_back(stmt); stmt = n;
+        }
+    }
+    return stmt;
+}
+
+AST* Parser::parseSimpleStmtInner() {
     if (checkName("return")) return parseReturn();
     if (checkName("pass")) { AST* n = make<Pass>(); pos++; return n; }
     if (checkName("break")) {
@@ -272,11 +380,22 @@ AST* Parser::parseSimpleStmt() {
 
     // 注解赋值：x: T = v 或 x: T（T 为类型表达式）
     if (checkOp(":") && first->clsName() == std::string("Name")) {
+        // 类体计算属性：x:（裸冒号 + 换行）→ 访问器块
+        if (inClassBody && peek().type == TokType::NEWLINE) {
+            std::string nm = static_cast<Name*>(first)->id;
+            return parseClassProperty(nm, nullptr, nullptr, {});
+        }
         pos++;
         AnnAssign* n = make<AnnAssign>();
         n->target = first;
         n->annotation = parseType();
         if (matchOp("=")) n->value = parseExprList();
+        // 类体注解属性带尾随访问器块：x: T = v: willSet(...) / x: T: get(...)
+        if (inClassBody && checkOp(":") &&
+            peek().type == TokType::NEWLINE) {
+            std::string nm = static_cast<Name*>(first)->id;
+            return parseClassProperty(nm, n->annotation, n->value, n->decorator_list);
+        }
         return n;
     }
 
@@ -291,6 +410,12 @@ AST* Parser::parseSimpleStmt() {
             break;
         }
         n->value = value;
+        // 类体存储属性带尾随访问器块：x = v: willSet(...) / didSet(...)
+        if (inClassBody && checkOp(":") && peek().type == TokType::NEWLINE &&
+            first->clsName() == std::string("Name")) {
+            std::string nm = static_cast<Name*>(first)->id;
+            return parseClassProperty(nm, nullptr, n->value, n->decorator_list);
+        }
         return n;
     }
 
@@ -611,7 +736,15 @@ AST* Parser::parseClassDef(std::vector<AST*> decorators) {
             pos++;
         }
     }
+    // Kotlin/Ruby/Dart 风格委托：class C(Base) by self.g（未定义的成员转发到 self.g）
+    if (checkName("by")) {
+        pos++;
+        n->delegateBy = parseExprList();
+    }
+    inClassBody = true;
     n->body = parseBlock();
+    inClassBody = false;
+    desugarClassMembers(n);
     n->decorator_list = std::move(decorators);
     return n;
 }
@@ -703,7 +836,10 @@ AST* Parser::parseImport() {
         pos++;   // import-kind
         std::vector<std::string> segs;
         segs.push_back(expectName("模块名").text);
-        while (matchOp(".")) segs.push_back(expectName("符号名").text);
+        while (matchOp(".")) {
+            if (checkOp("*")) { pos++; segs.push_back("*"); break; }   // mod.* 通配
+            segs.push_back(expectName("符号名").text);
+        }
         if (segs.size() < 2) err("选择性 import 需要 模块名.符号名 形式");
         ImportFrom* sel = make<ImportFrom>();
         sel->kind = kind;
@@ -743,10 +879,13 @@ AST* Parser::parseImport() {
 }
 
 // ---------------------------------------------------------------- match
-AST* Parser::parseMatch() {
-    Match* n = make<Match>();
-    pos++;   // match
-    n->subject = parseExprList();
+AST* Parser::parseMatch() { return parseMatchCore(false); }
+
+// match/when 共用解析；asExpr=true 时产出 MatchExp（块 when/match 表达式）
+AST* Parser::parseMatchCore(bool asExpr) {
+    AST* n = asExpr ? static_cast<AST*>(make<MatchExp>()) : static_cast<AST*>(make<Match>());
+    pos++;   // match / when
+    AST* subject = parseExprList();
     expectOp(":");
     expectType(TokType::NEWLINE, "换行");
     expectType(TokType::INDENT, "缩进块");
@@ -756,10 +895,18 @@ AST* Parser::parseMatch() {
         c->pattern = parsePattern();
         if (matchName("if")) c->guard = parseTest();
         c->body = parseBlock();
-        n->cases.push_back(c);
+        if (asExpr) static_cast<MatchExp*>(n)->cases.push_back(c);
+        else static_cast<Match*>(n)->cases.push_back(c);
     }
     expectType(TokType::DEDENT, "块结束");
-    if (n->cases.empty()) err("match 语句至少需要一个 case");
+    if ((asExpr ? static_cast<MatchExp*>(n)->cases : static_cast<Match*>(n)->cases).empty())
+        err(asExpr ? "when 表达式至少需要一个 case" : "match 语句至少需要一个 case");
+    if (asExpr) {
+        static_cast<MatchExp*>(n)->subject = subject;
+        blockExprEnd = true;   // 缩进块的 DEDENT 已消费
+    } else {
+        static_cast<Match*>(n)->subject = subject;
+    }
     return n;
 }
 
@@ -939,6 +1086,12 @@ AST* Parser::parseTestInner() {
         return n;
     }
     if (checkName("lambda")) return parseLambda();
+    // 块表达式：表达式位置的 if / when / try（后跟缩进块，值为块内最后一个表达式语句）
+    if (!noCondExpr) {
+        if (checkName("if")) return parseBlockIfExp();
+        if (checkName("when")) return parseMatchCore(true);
+        if (checkName("try")) return parseTryExp();
+    }
     AST* e = parseOr();
     // 空值合并 ??（仅左值为 None 时取右值；优先级低于 or，高于 as/条件表达式）
     while (checkOp("??")) {
@@ -958,15 +1111,40 @@ AST* Parser::parseTestInner() {
         ta->satisfies = sat;
         e = ta;
     }
+    // 管道 |>（F#/Elixir 风格）：x |> f(a) → f(a, x)；x |> _.name → x.name
+    while (checkOp("|>")) {
+        Token pipeTok = cur();
+        pos++;
+        AST* rhs = parsePostfix();
+        AST* p = makePipe(e, rhs);
+        p->line = pipeTok.line; p->col = pipeTok.col;
+        e = p;
+    }
     // 条件表达式：a if cond else b（推导式等上下文禁用）
     if (!noCondExpr && checkName("if")) {
-        pos++;
-        IfExp* ie = make<IfExp>();
-        ie->body = e;
-        ie->test = parseTest();
-        if (!matchName("else")) err("条件表达式缺少 else");
-        ie->orelse = parseTest();
-        e = ie;
+        if (!openTernaryOK) {
+            pos++;
+            IfExp* ie = make<IfExp>();
+            ie->body = e;
+            ie->test = parseTest();
+            if (!matchName("else")) err("条件表达式缺少 else");
+            ie->orelse = parseTest();
+            e = ie;
+        } else {
+            // 语句顶层允许缺 else：剩下的 `if cond` 交给后缀修饰符处理（Ruby 风格）
+            size_t save = pos;
+            pos++;
+            AST* test = parseTest();
+            if (matchName("else")) {
+                IfExp* ie = make<IfExp>();
+                ie->body = e;
+                ie->test = test;
+                ie->orelse = parseTest();
+                e = ie;
+            } else {
+                pos = save;   // 回退：`if` 留给 parseSimpleStmt 的后缀修饰符
+            }
+        }
     }
     return e;
 }
@@ -1045,6 +1223,481 @@ AST* Parser::parseAnd() {
     n->op = And;
     n->values.push_back(first);
     while (matchName("and")) n->values.push_back(parseNot());
+    return n;
+}
+
+// 类体属性：进入时 cur 是尾随的 ':'（或裸 ':'），后跟 get/set/willSet/didSet 访问器块
+AST* Parser::parseClassProperty(const std::string& name, ast::AST* anno,
+                                ast::AST* init, std::vector<ast::AST*> decorators) {
+    PropertyDef* n = make<PropertyDef>();
+    n->name = name;
+    n->annotation = anno;
+    n->initValue = init;
+    n->decorator_list = std::move(decorators);
+    expectOp(":");
+    expectType(TokType::NEWLINE, "换行");
+    expectType(TokType::INDENT, "属性访问器块");
+    auto atAccessor = [&]() {
+        if (!(checkName("get") || checkName("set") ||
+              checkName("willSet") || checkName("didSet")))
+            return false;
+        if (peek().type == TokType::OP && peek().text == ":") return true;
+        // set(v) / willSet(nv) / didSet(old) 带参形式
+        return (checkName("set") || checkName("willSet") || checkName("didSet")) &&
+               peek().type == TokType::OP && peek().text == "(";
+    };
+    while (atAccessor()) {
+        std::string kind = cur().text;
+        pos++;
+        AccessorDef* a = make<AccessorDef>();
+        a->kind = kind;
+        if (kind == "get") {
+            matchOp("(");
+            if (checkOp(")")) { pos++; }
+        } else {
+            if (matchOp("(")) {
+                if (cur().type == TokType::NAME && !isKeyword(cur().text) &&
+                    peek().type == TokType::OP && peek().text == ")") {
+                    a->param = cur().text;
+                    pos++;
+                }
+                expectOp(")");
+            }
+            if (a->param.empty())
+                a->param = (kind == "set") ? "value"
+                         : (kind == "willSet" ? "newValue" : "oldValue");
+        }
+        a->body = parseBlock();
+        n->accessors.push_back(a);
+    }
+    expectType(TokType::DEDENT, "属性访问器块结束");
+    if (n->accessors.empty())
+        err(strfmt("属性 '", name, "' 的块至少需要一个 get/set/willSet/didSet"));
+    blockExprEnd = true;   // 属性块已消费语句结尾
+    return n;
+}
+
+// 类体下标：subscript(i): <直接块 = 只读 get> 或 get/set 访问器块
+AST* Parser::parseSubscriptDef() {
+    SubscriptDef* n = make<SubscriptDef>();
+    pos++;   // subscript
+    n->params = parseArguments(true, false);
+    size_t save = pos;   // 位于 ':'
+    expectOp(":");
+    bool accessorForm = checkType(TokType::NEWLINE) &&
+                        peek().type == TokType::INDENT &&
+                        ((peek(2).type == TokType::NAME &&
+                          (peek(2).text == "get" || peek(2).text == "set" ||
+                           peek(2).text == "willSet" || peek(2).text == "didSet")) ||
+                         peek(2).type == TokType::INDENT);
+    if (accessorForm) {
+        expectType(TokType::NEWLINE, "换行");
+        expectType(TokType::INDENT, "缩进块");
+        // 跳过空行/注释后 peek(2) 可能仍不精确，进入后再确认一次
+        bool innerAccessor = (checkName("get") || checkName("set") ||
+                              checkName("willSet") || checkName("didSet")) &&
+                             peek().type == TokType::OP && peek().text == ":";
+        if (!innerAccessor) {
+            // 直接块 = 只读 get
+            pos = save;
+            AccessorDef* a = make<AccessorDef>();
+            a->kind = "get";
+            a->body = parseBlock();
+            n->accessors.push_back(a);
+            return n;
+        }
+        auto atAccessor = [&]() {
+            if (!(checkName("get") || checkName("set") ||
+                  checkName("willSet") || checkName("didSet")))
+                return false;
+            if (peek().type == TokType::OP && peek().text == ":") return true;
+            return (checkName("set") || checkName("willSet") || checkName("didSet")) &&
+                   peek().type == TokType::OP && peek().text == "(";
+        };
+        while (atAccessor()) {
+            std::string kind = cur().text;
+            pos++;
+            AccessorDef* a = make<AccessorDef>();
+            a->kind = kind;
+            if (kind != "get") {
+                if (matchOp("(")) {
+                    if (cur().type == TokType::NAME && !isKeyword(cur().text) &&
+                        peek().type == TokType::OP && peek().text == ")") {
+                        a->param = cur().text;
+                        pos++;
+                    }
+                    expectOp(")");
+                }
+                if (a->param.empty())
+                    a->param = (kind == "set") ? "value"
+                             : (kind == "willSet" ? "newValue" : "oldValue");
+            } else {
+                matchOp("(");
+                if (checkOp(")")) { pos++; }
+            }
+            a->body = parseBlock();
+            n->accessors.push_back(a);
+        }
+        expectType(TokType::DEDENT, "下标访问器块结束");
+        if (n->accessors.empty())
+            err("subscript 块至少需要一个 get/set");
+        return n;
+    }
+    // 直接块：只读下标
+    pos = save;
+    AccessorDef* a = make<AccessorDef>();
+    a->kind = "get";
+    a->body = parseBlock();
+    n->accessors.push_back(a);
+    return n;
+}
+
+// ---- 类体成员脱糖：PropertyDef/SubscriptDef/包装器字段 → 普通方法与字段 ----
+ast::AST* Parser::attrSelf(const std::string& attr) {
+    Attribute* at = make<Attribute>();
+    Name* b = make<Name>();
+    b->id = "self";
+    at->value = b;
+    at->attr = attr;
+    return at;
+}
+
+ast::FunctionDef* Parser::makeMethod(const std::string& name, std::vector<std::string> params,
+                                     std::vector<ast::AST*> body) {
+    FunctionDef* fd = make<FunctionDef>();
+    fd->name = name;
+    arguments* as = make<arguments>();
+    for (auto& p : params) {
+        arg* a = make<arg>();
+        a->name = p;
+        as->args.push_back(a);
+    }
+    fd->args = as;
+    fd->body = std::move(body);
+    return fd;
+}
+
+void Parser::desugarClassMembers(ast::ClassDef* cls) {
+    // 元数据装饰器名单（与 compiler 的 isMetadataAttr 保持一致）；其余字段装饰器 = 属性包装器
+    auto isMetaName = [](const std::string& n) {
+        return n == "route" || n == "inject" || n == "serialize" ||
+               n == "meta" || n == "attr";
+    };
+    auto decoratorName = [](ast::AST* d) -> std::string {
+        if (auto* nm = dynamic_cast<Name*>(d)) return nm->id;
+        if (auto* cl = dynamic_cast<Call*>(d))
+            if (auto* fn = dynamic_cast<Name*>(cl->func)) return fn->id;
+        return "";
+    };
+    // 访问器隐式返回：块内最后一个表达式语句 → return <expr>（显式 return 不受影响）
+    auto returnify = [&](std::vector<ast::AST*>& body) {
+        if (!body.empty()) {
+            if (auto* es = dynamic_cast<ExprStmt*>(body.back())) {
+                Return* r = make<Return>();
+                r->line = es->line; r->col = es->col;
+                r->value = es->value;
+                body.back() = r;
+            }
+        }
+    };
+    auto mkName = [&](const std::string& id) -> ast::AST* {
+        Name* n = make<Name>(); n->id = id; return n;
+    };
+    auto mkAttr = [&](ast::AST* base, const std::string& attr) -> ast::AST* {
+        Attribute* a = make<Attribute>(); a->value = base; a->attr = attr; return a;
+    };
+    // not hasattr(self, "<attr>")
+    auto mkNotHasAttr = [&](const std::string& attr) -> ast::AST* {
+        Call* has = make<Call>();
+        Name* haf = make<Name>(); haf->id = "hasattr";
+        has->func = haf;
+        Constant* cs = make<Constant>();
+        cs->value = attr;
+        has->args.push_back(mkName("self"));
+        has->args.push_back(cs);
+        UnaryOp* notn = make<UnaryOp>();
+        notn->op = Not;
+        notn->operand = has;
+        return notn;
+    };
+    // if not hasattr(self, b): self.<b> = <init>
+    auto mkLazyInit = [&](const std::string& backing, ast::AST* init) -> ast::AST* {
+        If* iff = make<If>();
+        iff->test = mkNotHasAttr(backing);
+        Assign* asg = make<Assign>();
+        asg->targets.push_back(mkAttr(mkName("self"), backing));
+        asg->value = init;
+        iff->body.push_back(asg);
+        return iff;
+    };
+    auto mkRetSelf = [&](const std::string& attr) -> ast::AST* {
+        Return* r = make<Return>();
+        r->value = mkAttr(mkName("self"), attr);
+        return r;
+    };
+    auto mkCallSelf = [&](const std::string& meth, std::vector<ast::AST*> args) -> ast::AST* {
+        Call* c = make<Call>();
+        c->func = mkAttr(mkName("self"), meth);
+        for (auto* a : args) c->args.push_back(a);
+        ExprStmt* es = make<ExprStmt>();
+        es->value = c;
+        return es;
+    };
+
+    // 单个属性的脱糖（PropertyDef 语句与包装器字段共用）
+    auto desugarProp = [&](PropertyDef* pd, std::vector<ast::AST*>& out) {
+        const std::string nm = pd->name;
+        const std::string backing = "__" + nm + "_store";
+        AccessorDef* getA = nullptr; AccessorDef* setA = nullptr;
+        AccessorDef* willA = nullptr; AccessorDef* didA = nullptr;
+        for (auto* an : pd->accessors) {
+            auto* a = dynamic_cast<AccessorDef*>(an);
+            if (!a) continue;
+            if (a->kind == "get") getA = a;
+            else if (a->kind == "set") setA = a;
+            else if (a->kind == "willSet") willA = a;
+            else if (a->kind == "didSet") didA = a;
+        }
+        // 属性包装器：存在非元数据装饰器
+        ast::AST* ctorExpr = nullptr;
+        bool hasWrapper = false;
+        for (auto* d : pd->decorator_list) {
+            std::string dn = decoratorName(d);
+            if (!dn.empty() && isMetaName(dn)) continue;
+            hasWrapper = true;
+            if (!ctorExpr) ctorExpr = d;
+        }
+        if (hasWrapper && ctorExpr) {
+            const std::string wrapField = "__" + nm + "_w";
+            std::vector<ast::AST*> getBody;
+            // 惰性建包装实例（每实例一次）：@Ctx(args) x = v → self.__x_w = Ctx(args, wrappedValue=v)
+            {
+                If* iff = make<If>();
+                iff->test = mkNotHasAttr(wrapField);
+                Call* ctorCall;
+                if (auto* ct = dynamic_cast<Call*>(ctorExpr)) {
+                    ctorCall = ct;   // 复用装饰器调用节点
+                } else {
+                    ctorCall = make<Call>();
+                    ctorCall->func = ctorExpr;
+                }
+                if (pd->initValue) {
+                    ctorCall->kw_names.push_back("wrappedValue");
+                    ctorCall->kw_values.push_back(pd->initValue);
+                }
+                Assign* asg = make<Assign>();
+                asg->targets.push_back(mkAttr(mkName("self"), wrapField));
+                asg->value = ctorCall;
+                iff->body.push_back(asg);
+                getBody.push_back(iff);
+            }
+            if (getA) {
+                // 显式 get：插入惰性构造后再执行访问器体
+                returnify(getA->body);
+                getBody.insert(getBody.end(), getA->body.begin(), getA->body.end());
+            } else {
+                getBody.push_back(mkRetSelf(wrapField + ".wrappedValue"));
+                // mkRetSelf 只支持一层属性 → 用通用形式替换
+                getBody.pop_back();
+                Return* r = make<Return>();
+                r->value = mkAttr(mkAttr(mkName("self"), wrapField), "wrappedValue");
+                getBody.push_back(r);
+            }
+            out.push_back(makeMethod("__get_" + nm, {"self"}, getBody));
+            // setter：显式 set 优先；否则默认写 wrappedValue
+            std::vector<ast::AST*> setBody;
+            if (setA) {
+                returnify(setA->body);
+                setBody = setA->body;
+            } else {
+                Assign* asg = make<Assign>();
+                asg->targets.push_back(mkAttr(mkAttr(mkName("self"), wrapField), "wrappedValue"));
+                asg->value = mkName("value");
+                setBody.push_back(asg);
+            }
+            out.push_back(makeMethod("__set_" + nm, {"self", setA ? setA->param : "value"}, setBody));
+            return;
+        }
+        // 计算属性：get/set 访问器
+        if (getA) {
+            returnify(getA->body);
+            out.push_back(makeMethod("__get_" + nm, {"self"}, getA->body));
+        }
+        if (setA) {
+            returnify(setA->body);
+            out.push_back(makeMethod("__set_" + nm, {"self", setA->param}, setA->body));
+            return;
+        }
+        if (getA) return;   // 只读计算属性已完成
+        // 存储属性 + 观察器
+        if (willA || didA) {
+            if (!pd->initValue)
+                err(strfmt("属性 '", nm, "'：带 willSet/didSet 的存储属性需要初值"));
+            if (willA) {
+                returnify(willA->body);
+                out.push_back(makeMethod("__will_" + nm, {"self", willA->param}, willA->body));
+            }
+            if (didA) {
+                returnify(didA->body);
+                out.push_back(makeMethod("__did_" + nm, {"self", didA->param}, didA->body));
+            }
+            std::vector<ast::AST*> getBody;
+            getBody.push_back(mkLazyInit(backing, pd->initValue));
+            getBody.push_back(mkRetSelf(backing));
+            out.push_back(makeMethod("__get_" + nm, {"self"}, getBody));
+            // setter：willSet(new) → 惰性兜底 → 写入 → didSet(old)
+            std::vector<ast::AST*> setBody;
+            if (willA)
+                setBody.push_back(mkCallSelf("__will_" + nm, {mkName("value")}));
+            setBody.push_back(mkLazyInit(backing, pd->initValue));
+            {
+                Assign* oldAsg = make<Assign>();
+                Name* on = make<Name>(); on->id = "__old_" + nm;
+                oldAsg->targets.push_back(on);
+                oldAsg->value = mkAttr(mkName("self"), backing);
+                setBody.push_back(oldAsg);
+            }
+            {
+                Assign* store = make<Assign>();
+                store->targets.push_back(mkAttr(mkName("self"), backing));
+                store->value = mkName("value");
+                setBody.push_back(store);
+            }
+            if (didA)
+                setBody.push_back(mkCallSelf("__did_" + nm, {mkName("__old_" + nm)}));
+            out.push_back(makeMethod("__set_" + nm, {"self", "value"}, setBody));
+            return;
+        }
+        err(strfmt("属性 '", nm, "' 的块至少需要一个 get/set/willSet/didSet"));
+    };
+
+    std::vector<ast::AST*> out;
+    // by 委托：__delegate__ = ["g", ...]（self 字段路径）
+    if (cls->delegateBy) {
+        std::vector<ast::AST*> segs;
+        ast::AST* e = cls->delegateBy;
+        while (auto* at = dynamic_cast<Attribute*>(e)) {
+            Constant* cs = make<Constant>();
+            cs->value = at->attr;
+            segs.push_back(cs);
+            e = at->value;
+        }
+        auto* root = dynamic_cast<Name*>(e);
+        if (!root || root->id != "self" || segs.empty())
+            err("by 后只能是 self.字段 路径（如 class C(Base) by self.g）");
+        List* lst = make<List>();
+        for (size_t i = segs.size(); i-- > 0;) lst->elts.push_back(segs[i]);
+        Assign* asg = make<Assign>();
+        Name* dn = make<Name>();
+        dn->id = "__delegate__";
+        asg->targets.push_back(dn);
+        asg->value = lst;
+        out.push_back(asg);
+    }
+    for (auto* stmt : cls->body) {
+        if (auto* pd = dynamic_cast<PropertyDef*>(stmt)) {
+            desugarProp(pd, out);
+            continue;
+        }
+        // 下标：__getitem__ / __setitem__
+        if (auto* sd = dynamic_cast<SubscriptDef*>(stmt)) {
+            std::vector<std::string> idxParams = {"self"};
+            if (auto* ags = dynamic_cast<arguments*>(sd->params))
+                for (auto* an : ags->args)
+                    if (auto* a = dynamic_cast<arg*>(an)) idxParams.push_back(a->name);
+            for (auto* an : sd->accessors) {
+                auto* a = dynamic_cast<AccessorDef*>(an);
+                if (!a) continue;
+                if (a->kind == "get") {
+                    returnify(a->body);
+                    out.push_back(makeMethod("__getitem__", idxParams, a->body));
+                } else if (a->kind == "set") {
+                    returnify(a->body);
+                    std::vector<std::string> ps = idxParams;
+                    ps.push_back(a->param);
+                    out.push_back(makeMethod("__setitem__", ps, a->body));
+                } else {
+                    err("subscript 只支持 get/set 访问器");
+                }
+            }
+            continue;
+        }
+        // 字段装饰器（非元数据）→ 属性包装器：@Ctx() x = v
+        auto wrapperFromField = [&](ast::AST* nameNode, ast::AST* anno, ast::AST* init,
+                                    const std::vector<ast::AST*>& decos,
+                                    std::vector<ast::AST*>& outList) -> bool {
+            ast::AST* ctor = nullptr;
+            for (auto* d : decos) {
+                std::string dn = decoratorName(d);
+                if (!dn.empty() && isMetaName(dn)) continue;
+                if (!ctor) ctor = d;
+            }
+            if (!ctor) return false;
+            auto* pd = make<PropertyDef>();
+            if (auto* nm = dynamic_cast<Name*>(nameNode)) {
+                pd->name = nm->id;
+                pd->annotation = anno;
+                pd->initValue = init;
+                pd->decorator_list.push_back(ctor);
+                desugarProp(pd, outList);
+                return true;
+            }
+            return false;
+        };
+        if (auto* as = dynamic_cast<Assign*>(stmt);
+            as && !as->decorator_list.empty() && as->targets.size() == 1) {
+            if (wrapperFromField(as->targets[0], nullptr, as->value, as->decorator_list, out))
+                continue;
+        }
+        if (auto* aa = dynamic_cast<AnnAssign*>(stmt); aa && !aa->decorator_list.empty()) {
+            if (wrapperFromField(aa->target, aa->annotation, aa->value, aa->decorator_list, out))
+                continue;
+        }
+        out.push_back(stmt);
+    }
+    cls->body = std::move(out);
+}
+
+AST* Parser::parseBlockIfExp() {
+    BlockIfExp* n = make<BlockIfExp>();
+    pos++;   // if
+    while (true) {
+        BlockIfArm* arm = make<BlockIfArm>();
+        arm->test = parseExprList();
+        arm->body = parseBlock();
+        n->arms.push_back(arm);
+        if (!checkName("elif")) break;
+        pos++;
+    }
+    if (checkName("else")) { pos++; n->orelse = parseBlock(); }
+    blockExprEnd = true;
+    return n;
+}
+
+// 块 try 表达式：x = try: <block> except E as e: <block> else: <block> finally: <block>
+AST* Parser::parseTryExp() {
+    TryExp* n = make<TryExp>();
+    pos++;   // try
+    n->body = parseBlock();
+    while (checkName("except")) {
+        pos++;
+        ExceptHandler* h = make<ExceptHandler>();
+        if (!checkOp(":")) {
+            h->type = parseOr();
+            if (matchName("as")) {
+                if (cur().type != TokType::NAME) err("except ... as 后需要变量名");
+                h->name = cur().text;
+                pos++;
+            }
+        }
+        h->body = parseBlock();
+        n->handlers.push_back(h);
+    }
+    if (n->handlers.empty() && !checkName("finally") && !checkName("else"))
+        err("try 表达式必须至少有一个 except 或 finally");
+    if (checkName("else")) { pos++; n->orelse = parseBlock(); }
+    if (checkName("finally")) { pos++; n->finalbody = parseBlock(); }
+    blockExprEnd = true;
     return n;
 }
 

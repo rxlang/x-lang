@@ -676,3 +676,55 @@ import urllib.parse              # urllib.parse.quote()
 
 [nlohmann/json]: https://github.com/nlohmann/json
 [xhash.h]: ../../third_party/xhash/xhash.h
+
+## 38. `app` — Vue 风格响应式原语（语言内核）
+
+`app` 是语言内核自带的响应式模块（原生实现，非标准库包），提供 Vue 风格的
+响应式状态、副作用订阅与组件模板渲染。语法语义详见
+[语言参考 · 第 11.8 节](LANGUAGE.md#118-vue-响应式原语语言内核-app-模块)。
+
+```python
+import app            # 或 import class app.*（通配导入全部公开符号）
+```
+
+| 符号 | 签名 | 说明 |
+|------|------|------|
+| `ref` | `ref(v) -> Ref` | 响应式引用：读 `r.value` 追踪、写触发订阅者 |
+| `reactive` | `reactive(dict) -> Reactive` | 响应式代理：键级追踪/触发，点号与下标等价 |
+| `computed` | `computed(fn) -> Computed` | 惰性计算属性：脏检查 + 级联触发 |
+| `watch` | `watch(src, cb)` | 订阅 ref/computed/reactive 键变化，`cb(nv, ov)` |
+| `watch_effect` / `watchEffect` | `watch_effect(fn)` | 立即执行一次并订阅期间读到的所有依赖 |
+| `define_model` / `defineModel` | `define_model(init) -> Ref` | 组件双向绑定模型（带 `is_model` 标记，配合模板 `v-model`） |
+| `create_app` / `createApp` | `create_app(component) -> App` | `component = {"setup": fn, "template": str, "components": {...}, "data": {...}}` |
+| `h` | `h(tag, props=None, children=None) -> VNode` | 渲染函数 |
+| `next_tick` | `next_tick()` | 占位（当前实现为同步刷新模型） |
+
+### App 实例
+
+| 成员 | 说明 |
+|------|------|
+| `app.mount(target)` | 渲染组件树并挂载，返回根 VNode；`setup()` 只执行一次（结果缓存在 app 上） |
+| `app.html` | 当前渲染的 HTML 字符串（每次响应式更新后刷新） |
+| `app.tree` | 当前根 VNode |
+| `app.force_update()` | 强制重渲染 |
+
+### VNode 实例
+
+| 成员 | 说明 |
+|------|------|
+| `node.tag` / `node.children` | 标签名 / 子节点列表（文本节点为 `str`） |
+| `node.fire(event, ...)` | 同步派发事件（调用 `on_<event>` 处理器并刷新所属 app 视图） |
+| `node.html` | 序列化为 HTML |
+
+模板支持：`{{ expr }}` 插值、`:attr` / `v-bind:attr` 动态绑定、`@evt` / `v-on:evt`
+事件监听（表达式允许赋值）、`v-bind`（对象展开，动态绑定多个值）、`v-if`、
+`v-for="x in xs"`（含 `(k, v) in dict`）、`v-model`（原生元素 / 组件级双向）、
+组件标签（`components` 字典 + 子 `setup()`）。
+
+### 响应式约定
+
+- 依赖追踪在**读取**时进行：`ref.value` / `reactive.key` / `computed.value` / 模板插值；
+- 写入触发订阅者：`ref.value = v`、`reactive.key = v`、computed 脏级联；
+- 组件 `v-model` 与 `define_model()` 双向 wire：初值取父目标当前值，
+  写回前值相等短路（不会形成 fwd/back 回环）；
+- `setup()` 返回字典作为模板作用域（ref/computed/函数均可直接引用）。

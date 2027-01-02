@@ -101,6 +101,8 @@ enum Op : uint8_t {
     OP_LOAD_METHOD_SOFT,
     // 选择性 import：u32 name_idx, u8 kind（栈: module → 校验种类后的属性值）
     OP_IMPORT_KIND,
+    // 选择性通配 import（import kind mod.*）：栈: module → 按种类过滤拷入全部公开符号
+    OP_IMPORT_KIND_STAR,
     OP__COUNT
 };
 

@@ -1172,11 +1172,38 @@ void Compiler::genRaise(AST* node, Gen& g) {
 //   <finalbody>
 //   RERAISE
 // end:
-void Compiler::genTry(AST* node, Gen& g) {
+// 块表达式取值辅助：编译语句列表，最后一个表达式语句的值存入 slot
+// （最后一个语句不是表达式语句、或列表为空时存 None；其余语句照常执行）
+void Compiler::genBodyCapture(std::vector<ast::AST*>& body, int slot, Gen& g) {
+    auto storeNone = [&]() {
+        IRConst nc; nc.type = KC_NONE;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+    };
+    if (body.empty()) { storeNone(); return; }
+    for (size_t i = 0; i < body.size(); i++) {
+        AST* s = body[i];
+        if (i + 1 < body.size()) { genStmt(s, g); continue; }
+        if (auto* es = dynamic_cast<ExprStmt*>(s)) {
+            genExpr(es->value, g, true);
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+        } else {
+            genStmt(s, g);
+            storeNone();
+        }
+    }
+}
+
+void Compiler::genTry(AST* node, Gen& g, int captureSlot) {
     auto* t = dynamic_cast<Try*>(node);
-    if (!t) return;
-    bool hasFinally = !t->finalbody.empty();
-    bool hasElse = !t->orelse.empty();
+    auto* te = dynamic_cast<TryExp*>(node);   // 块 try 表达式与 Try 语句共用布局
+    if (!t && !te) return;
+    std::vector<AST*>& bodyV     = t ? t->body     : te->body;
+    std::vector<AST*>& handlersV = t ? t->handlers : te->handlers;
+    std::vector<AST*>& orelseV   = t ? t->orelse   : te->orelse;
+    std::vector<AST*>& finalbodyV= t ? t->finalbody: te->finalbody;
+    bool hasFinally = !finalbodyV.empty();
+    bool hasElse = !orelseV.empty();
 
     // 1) finally 保护条目
     size_t bodyStart = g.code.size();
@@ -1196,7 +1223,7 @@ void Compiler::genTry(AST* node, Gen& g) {
     //    （不再依赖 excTable 的编译期名字匹配）。
     struct Clause { ExceptHandler* h = nullptr; AST* typeExpr = nullptr; };
     std::vector<Clause> clauses;
-    for (auto* hn : t->handlers) {
+    for (auto* hn : handlersV) {
         auto* h = dynamic_cast<ExceptHandler*>(hn);
         if (!h) continue;
         clauses.push_back({h, h->type});
@@ -1212,8 +1239,9 @@ void Compiler::genTry(AST* node, Gen& g) {
     }
 
     // 3) try 体
-    g.finallys.push_back({&t->finalbody, g.loops.size()});
-    for (auto* s : t->body) genStmt(s, g);
+    g.finallys.push_back({&finalbodyV, g.loops.size()});
+    if (captureSlot >= 0) genBodyCapture(bodyV, captureSlot, g);
+    else for (auto* s : bodyV) genStmt(s, g);
     g.finallys.pop_back();
 
     uint32_t bodyEnd = (uint32_t)g.code.size();
@@ -1249,8 +1277,9 @@ void Compiler::genTry(AST* node, Gen& g) {
                 emitStoreName(g, clauses[ci].h->name, clauses[ci].h->line);
             else
                 emit(g, OP_POP);
-            g.finallys.push_back({&t->finalbody, g.loops.size()});
-            for (auto* s : clauses[ci].h->body) genStmt(s, g);
+            g.finallys.push_back({&finalbodyV, g.loops.size()});
+            if (captureSlot >= 0) genBodyCapture(clauses[ci].h->body, captureSlot, g);
+            else for (auto* s : clauses[ci].h->body) genStmt(s, g);
             g.finallys.pop_back();
             handlerJumps.push_back(emitJump(g, OP_JUMP));
             // 所有指向本子句"下一个"的失败跳转，落到下一条子句检查处
@@ -1265,8 +1294,9 @@ void Compiler::genTry(AST* node, Gen& g) {
     // 5) else：正常出口（此处 except 条目已弹出，异常不再被本 try 捕获）
     if (hasElse) {
         patchTo(g, jumpAfterBody, g.code.size());
-        g.finallys.push_back({&t->finalbody, g.loops.size()});
-        for (auto* s : t->orelse) genStmt(s, g);
+        g.finallys.push_back({&finalbodyV, g.loops.size()});
+        if (captureSlot >= 0) genBodyCapture(orelseV, captureSlot, g);
+        else for (auto* s : orelseV) genStmt(s, g);
         g.finallys.pop_back();
     }
 
@@ -1278,11 +1308,11 @@ void Compiler::genTry(AST* node, Gen& g) {
     if (hasFinally) {
         g.excTable[finIdx].end = (uint32_t)finallyNorm;
         emit(g, OP_POP_TRY);
-        for (auto* s : t->finalbody) genStmt(s, g);
+        for (auto* s : finalbodyV) genStmt(s, g);
         size_t jumpOver = emitJump(g, OP_JUMP);
         size_t finallyExc = g.code.size();
         g.excTable[finIdx].target = (uint32_t)finallyExc;
-        for (auto* s : t->finalbody) genStmt(s, g);
+        for (auto* s : finalbodyV) genStmt(s, g);
         emit(g, OP_RERAISE);
         patchTo(g, jumpOver, g.code.size());
     }
@@ -1808,6 +1838,17 @@ void Compiler::genStmt(AST* node, Gen& g) {
             } else {
                 modIdx = registerModule(s->module, curFile, s->line);
             }
+            if (al->name == "*" && !s->kind.empty()) {
+                // import kind mod.*：按种类过滤拷入全部公开符号
+                uint8_t ik = IK_NONE;
+                if (!importKindFromName(s->kind, ik))
+                    err(strfmt("未知 import 种类 '", s->kind, "'"), s->line);
+                emit(g, OP_IMPORT_MODULE);
+                emitU32(g, modIdx);
+                emit(g, OP_IMPORT_KIND_STAR);
+                emitU8(g, ik);
+                continue;
+            }
             if (al->name == "*") {
                 // from m import *：按模块 __all__ / 公开名拷入当前模块命名空间
                 emit(g, OP_IMPORT_STAR);
@@ -1896,8 +1937,11 @@ void Compiler::genStmt(AST* node, Gen& g) {
         // implements：编译期检查接口方法在类中存在（桥方法：同名即可）
         for (auto& iface : s->implements) {
             auto it = interfaceMethods.find(iface);
-            if (it == interfaceMethods.end())
+            if (it == interfaceMethods.end()) {
+                // 内置类型类协议（Functor/Applicative/Monad）：运行时按 isinstance 校验
+                if (iface == "Functor" || iface == "Applicative" || iface == "Monad") continue;
                 err(strfmt("未找到接口 '", iface, "'（需先定义 interface ", iface, "）"), s->line);
+            }
             for (auto& m : it->second) {
                 bool found = false;
                 for (auto* stmt : s->body) {
@@ -1905,6 +1949,8 @@ void Compiler::genStmt(AST* node, Gen& g) {
                         if (mfd->name == m) { found = true; break; }
                     }
                 }
+                // by 委托：缺失方法运行时转发到委托对象，视为已实现
+                if (!found && s->delegateBy) found = true;
                 if (!found)
                     err(strfmt("类 ", s->name, " 未实现接口 ", iface, " 的方法 '", m, "'"), s->line);
             }
@@ -2635,6 +2681,73 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
         if (!needValue) emit(g, OP_POP);
         size_t end = g.code.size();
         for (auto j : jumps) patchTo(g, j, end);
+        return;
+    }
+
+    if (auto* bie = dynamic_cast<BlockIfExp*>(node)) {
+        // 块 if 表达式：值为所选分支最后一个表达式语句
+        int slot = g.scope->allocSlot();
+        std::vector<size_t> endJumps;
+        for (auto* an : bie->arms) {
+            auto* arm = dynamic_cast<BlockIfArm*>(an);
+            if (!arm) err("无效的块 if 分支", bie->line);
+            genExpr(arm->test, g, true);
+            size_t jNext = emitJump(g, OP_JUMP_IF_FALSE);
+            genBodyCapture(arm->body, slot, g);
+            endJumps.push_back(emitJump(g, OP_JUMP));
+            patchTo(g, jNext, g.code.size());
+        }
+        genBodyCapture(bie->orelse, slot, g);
+        size_t end = g.code.size();
+        for (auto j : endJumps) patchTo(g, j, end);
+        if (needValue) { emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot); }
+        else emit(g, OP_POP);
+        return;
+    }
+
+    if (auto* me = dynamic_cast<MatchExp*>(node)) {
+        // 块 when/match 表达式：值为匹配分支最后一个表达式语句；未匹配为 None
+        int slot = g.scope->allocSlot();
+        int subjSlot = g.scope->allocSlot();
+        genExpr(me->subject, g, true);
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)subjSlot);
+        auto loader = [this, subjSlot](Gen& gg) {
+            emit(gg, OP_LOAD_LOCAL); emitU16(gg, (uint16_t)subjSlot);
+        };
+        std::vector<size_t> endJumps;
+        for (auto* cs : me->cases) {
+            auto* cse = dynamic_cast<MatchCase*>(cs);
+            if (!cse) continue;
+            std::vector<size_t> fails;
+            genPatternTest(cse->pattern, g, fails, loader);
+            genPatternBind(cse->pattern, g, loader);
+            if (cse->guard) {
+                genExpr(cse->guard, g, true);
+                fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+            }
+            genBodyCapture(cse->body, slot, g);
+            endJumps.push_back(emitJump(g, OP_JUMP));
+            size_t nextCase = g.code.size();
+            for (auto f : fails) patchTo(g, f, nextCase);
+        }
+        {
+            IRConst nc; nc.type = KC_NONE;
+            emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slot);
+        }
+        size_t end = g.code.size();
+        for (auto e : endJumps) patchTo(g, e, end);
+        if (needValue) { emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot); }
+        else emit(g, OP_POP);
+        return;
+    }
+
+    if (auto* te = dynamic_cast<TryExp*>(node)) {
+        // 块 try 表达式：值为正常路径或命中的 except 分支最后一个表达式语句
+        int slot = g.scope->allocSlot();
+        genTry(node, g, slot);
+        if (needValue) { emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slot); }
+        else emit(g, OP_POP);
         return;
     }
 

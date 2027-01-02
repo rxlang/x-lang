@@ -3665,6 +3665,33 @@ static Value fieldValueToValue(const ast::FieldValue& v, std::shared_ptr<void> a
 // 未命中槽位就构造一个 ≥32 字节的 std::function（闭包捕获 vm/out/methodSelf
 // 等，可能直接堆分配），再逐层 find。改成普通递归函数后这一层开销归零，
 // 语义（方法优先于类属性、bases 按声明顺序深度优先）保持不变。
+// 与 findClassMember 相同，但基类链跳过 interface（其方法是 stub，不算实现）。
+// by 委托要在接口 stub 之前命中。
+static bool findClassMemberNI(ClassObj* c, uint32_t uid, const Value& self,
+                              Value& out, Value* methodSelf) {
+    auto mit = c->methods.find(uid);
+    if (mit != c->methods.end()) {
+        if (methodSelf) {
+            out = mit->second;
+            *methodSelf = self;
+            return true;
+        }
+        auto* bm = new BoundMethodObj();
+        bm->self = self;
+        bm->func = mit->second;
+        out = Value(bm);
+        return true;
+    }
+    auto ait = c->attrs.find(uid);
+    if (ait != c->attrs.end()) {
+        out = ait->second;
+        return true;
+    }
+    for (auto* b : c->bases)
+        if (!b->isInterface && findClassMemberNI(b, uid, self, out, methodSelf)) return true;
+    return false;
+}
+
 static bool findClassMember(ClassObj* c, uint32_t uid, const Value& self,
                             Value& out, Value* methodSelf) {
     auto mit = c->methods.find(uid);
@@ -3971,6 +3998,59 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             out = inst->slots[(size_t)slot];
             return true;
         }
+        // 原生响应式代理（app.reactive）：动态属性 = 底层字典的键（track 订阅）
+        if (inst->cls && inst->cls->name == "VueReactive") {
+            Value* data = inst->attr(internUid("data"));
+            if (data && data->isObj() && data->u.obj->type == ObjType::Dict) {
+                Value out2;
+                if (data->as<DictObj>()->getStr(name, out2)) {
+                    // track 由键订阅表负责：读取即订阅
+                    extern void appTrackKey(uint64_t key);
+                    extern uint64_t appDepKey(const void* obj, const std::string& key);
+                    appTrackKey(appDepKey(inst, name));
+                    out = out2;
+                    return true;
+                }
+            }
+        }
+        // 先找「真实实现」（自身 + 非接口基类），接口 stub 不算
+        if (inst->cls && findClassMemberNI(inst->cls, uid, obj, out, methodSelf)) return true;
+        // Swift 风格属性 getter：类（含基类链）定义了 __get_<name> → 调用 getter(self)
+        // 方法调用上下文（obj.x(...)）时，getter 结果按 UFCS 调用（self 由调用点补上）
+        if (inst->cls) {
+            Value getter;
+            if (findClassMethod(inst->cls, internUid("__get_" + name), getter)) {
+                CallArgs a;
+                a.pos.push_back(obj);
+                out = vm.callValue(getter, a);
+                if (methodSelf) *methodSelf = obj;
+                return true;
+            }
+        }
+        // Kotlin/Dart 风格委托：类属性 __delegate__ = ["g", ...] →
+        // 成员（含属性 getter）在本类缺失时转发到 self.<path> 委托对象
+        if (inst->cls) {
+            Value del;
+            if (findClassMember(inst->cls, LAX_UID("__delegate__"), obj, del, nullptr) &&
+                del.isObj() && del.u.obj->type == ObjType::List) {
+                auto* lst = del.as<ListObj>();
+                if (!lst->items.empty()) {
+                    Value target = obj;
+                    bool ok = true;
+                    for (auto& seg : lst->items) {
+                        std::string segName = strValue(seg);
+                        Value next;
+                        if (!loadAttr(vm, target, segName, next)) { ok = false; break; }
+                        target = next;
+                    }
+                    if (ok) {
+                        if (name == "__delegate__") { out = del; return true; }
+                        if (loadAttr(vm, target, name, out, methodSelf)) return true;
+                    }
+                }
+            }
+        }
+        // 最后回退全链（含接口基类的默认实现）
         if (inst->cls && findClassMember(inst->cls, uid, obj, out, methodSelf)) return true;
         // 自描述属性转发到实例的类：x.__ops__ / x.__methods__ 与 X.__ops__ 一致
         if (name == "__ops__" && inst->cls) { out = classOpsValue(inst->cls); return true; }
@@ -4366,7 +4446,30 @@ void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v
                uint32_t uid) {
     if (uid == 0xFFFFFFFFu) uid = internUid(name);
     if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
-        obj.as<InstanceObj>()->setAttr(uid, v);
+        auto* inst = obj.as<InstanceObj>();
+        // 原生响应式代理（app.reactive）：写 = 底层字典 set + 触发订阅
+        if (inst->cls && inst->cls->name == "VueReactive") {
+            Value* data = inst->attr(internUid("data"));
+            if (data && data->isObj() && data->u.obj->type == ObjType::Dict) {
+                data->as<DictObj>()->setStr(name, v);
+                extern void appTriggerKey(VM& vm, uint64_t key);
+                extern uint64_t appDepKey(const void* obj, const std::string& key);
+                appTriggerKey(vm, appDepKey(inst, name));
+                return;
+            }
+        }
+        // Swift 风格属性 setter：类（含基类链）定义了 __set_<name> → 调用 setter(self, v)
+        if (inst->cls) {
+            Value setter;
+            if (findClassMethod(inst->cls, internUid("__set_" + name), setter)) {
+                CallArgs a;
+                a.pos.push_back(obj);
+                a.pos.push_back(v);
+                vm.callValue(setter, a);
+                return;
+            }
+        }
+        inst->setAttr(uid, v);
         return;
     }
     if (obj.isObj() && obj.u.obj->type == ObjType::Module) {

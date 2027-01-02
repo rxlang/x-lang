@@ -49,6 +49,7 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"SET_ATTRS", "u8,u16"},
     {"LOAD_METHOD_SOFT", "u32"},
     {"IMPORT_KIND", "u32,u8"},
+    {"IMPORT_KIND_STAR", "u32,u8"},
 };
 
 const OpInfo& opInfo(uint8_t op) {
@@ -162,7 +163,8 @@ const char* opName(uint8_t op) {
     "OP_EXC_MATCH",
     "OP_SET_ATTRS",
     "OP_LOAD_METHOD_SOFT",
-    "OP_IMPORT_KIND"
+    "OP_IMPORT_KIND",
+    "OP_IMPORT_KIND_STAR"
     };
     return op < sizeof(names)/sizeof(names[0]) ? names[op] : "?";
 }
@@ -207,6 +209,14 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
         }
         case OP_IMPORT_KIND: {
             // u32 name_idx, u8 kind
+            if (!need(5)) break;
+            d.u32a = rdU32(p);
+            d.u8a = p[4];
+            d.length = 6;
+            return d;
+        }
+        case OP_IMPORT_KIND_STAR: {
+            // u32 占位（模块已在栈上），u8 kind
             if (!need(5)) break;
             d.u32a = rdU32(p);
             d.u8a = p[4];
@@ -817,6 +827,8 @@ std::string disassemble(const IRProgram& prog) {
                     os << " attr=" << nm(d.u32a); break;
                 case OP_IMPORT_KIND:
                     os << " attr=" << nm(d.u32a) << " kind=" << importKindName(d.u8a); break;
+                case OP_IMPORT_KIND_STAR:
+                    os << " kind=" << importKindName(d.u8a); break;
                 case OP_TYPE_CHECK:
                     os << " type=" << constRepr(prog, d.u32a) << " mode=" << (int)d.u8a; break;
                 case OP_MAKE_CONCEPT:

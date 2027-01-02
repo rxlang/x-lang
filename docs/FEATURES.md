@@ -355,3 +355,22 @@ extend str:
 
   编译期把扩展方法按**类型 id** 注册进方法槽（内建类型用 `ObjType` 小整数，用户类用类指针 + 标记位），调用点仍走 `OP_LOAD_METHOD`，按整数 uid + 类型 id O(1) 命中，支持内建类型、用户类与子类继承，**零反射、零字符串扫描**；`x.m` 读取返回绑定方法。
 - **UFCS**（统一函数调用语法）：`x.f(a)` 且 `f` 是模块顶层函数时，编译期在调用点打标记，生成 `OP_LOAD_METHOD_SOFT`——**方法槽优先**（类方法 / `extend` 槽 / 内建方法，按整数 uid 与类型 id 查表），未命中才回退到全局同名函数并把 `x` 作为首参。全程不扫字符串，因此 `set.add`、`cordis.Context.plugin` 等同名方法与顶层函数互不遮蔽，也保住快反射性能。`*args` 展开路径保持普通方法派发。
+
+## 13. 表达式化语法与声明式特性（Swift / Kotlin / Ruby / F# / Vue 风格，已落地）
+
+| 特性 | 示例 | 出处 |
+|------|------|------|
+| 块表达式 | `x = if c: ... else: ...`、`when subj: 90: "A" else: "C"`、`try: ... except: ...`（值为分支末表达式） | Swift / Kotlin |
+| 后缀修饰符 | `stmt if cond`、`stmt unless cond`（= if not）、`stmt while cond`、`stmt until cond`（= while not）；unless/until 也有语句形式 | Ruby |
+| 管道 | `x \|\> f`（x 追加为尾参）、`x \|\> _.upper()`（`_` 占位，左侧只求值一次） | F# / Elixir |
+| 计算属性 | `area: get: return self.w * self.h`（`set(v)` 可选，脱糖为 `__get_x`/`__set_x` 方法） | Swift |
+| 属性观察器 | `name = "": willSet(nv): ... didSet: ...`（存储属性 + 惰性初始化 + `oldValue`） | Swift |
+| 下标 | `subscript(i): get: ... set(v): ...`（→ `__getitem__`/`__setitem__`） | Swift |
+| 属性包装器 | `@Ctx(timeout=30) conn = "db"`（读写转发 `wrapper.wrappedValue`） | Swift |
+| 类委托 | `class C(Base) by expr`（未实现成员转发委托对象；`implements` 检查放行） | Kotlin / Dart |
+| 函数类型带接收者 | `"hi".shout()` 接收者回退 `shout("hi")`（`OP_LOAD_METHOD_SOFT` UFCS） | Kotlin |
+| 类型类 | `class Box implements Functor, Applicative, Monad` + `fmap`/`ap`/`bind`/`pure`/`then_` 内建组合子 | Haskell / Swift 协议 |
+| Vue 响应式原语 | `ref` / `reactive` / `computed` / `watch` / `watch_effect` / `define_model` / `create_app().mount()` / `h()` —— 语言内核 `app` 模块（非标准库包），模板支持 `{{}}`、`:attr`、`@evt`、`v-if`/`v-for`/`v-bind` 展开/`v-model`（组件级与 `define_model` 双向 wire）/子组件/`VNode.fire` | Vue |
+| 通配导入 | `import class app.*` 导入模块全部公开符号（跳过 `_` 开头） | Swift / Java static import |
+
+详见 [语言参考 · 第 11 节](api/LANGUAGE.md#11-表达式化语法与声明式特性)；`app` 模块 API 见 [标准库参考 · app](api/STDLIB.md)。

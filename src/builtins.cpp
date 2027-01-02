@@ -297,6 +297,8 @@ void registerBuiltins(VM& vm) {
     });
 
     vm.registerBuiltin("hasattr", [](VM& vm2, CallArgs& a) -> Value {
+
+
         Value obj = argAt(a, 0, "obj");
         Value nameV = argAt(a, 1, "name");
         Value out;
@@ -307,6 +309,106 @@ void registerBuiltins(VM& vm) {
         }
         return Value(loadAttr(vm2, obj, strValue(nameV), out));
     });
+
+        // Functor / Applicative / Monad 类型类（协议层原语，配合 implements + isinstance）
+        //   class Box implements Functor, Applicative, Monad:  需实现 map/ap/bind
+        //   Functor.fmap(f, box) = box.map(f)   Applicative.ap(mf, mv) = mf.ap(mv)
+        //   Monad.bind(m, f) = m.bind(f)（f: a -> M<b>）  Monad.then(m, f) = m.then(f)（>>）
+        {
+            auto mkTypeclass = [&](const char* name) {
+                auto* c = new ClassObj();
+                c->name = name;
+                c->isInterface = true;
+                return c;
+            };
+            // 组合子：按 UFCS 约定分发到容器的 map/ap/bind/then 方法
+            auto* fmapFn = new FuncObj();
+            fmapFn->name = "fmap";
+            fmapFn->native = [](VM& v, CallArgs& a) -> Value {
+                if (a.pos.size() != 2)
+                    throw RuntimeError("fmap(f, box) 需要两个参数");
+                Value out;
+                if (!loadAttr(v, a.pos[1], "map", out))
+                    throw RuntimeError(strfmt("TypeError: ", typeNameOf(a.pos[1]),
+                                              " 未实现 map（不是 Functor）"));
+                CallArgs rest;
+                rest.pos.push_back(a.pos[0]);
+                return v.callValue(out, rest);
+            };
+            auto* apFn = new FuncObj();
+            apFn->name = "ap";
+            apFn->native = [](VM& v, CallArgs& a) -> Value {
+                if (a.pos.size() != 2)
+                    throw RuntimeError("ap(mf, mv) 需要两个参数");
+                Value out;
+                if (!loadAttr(v, a.pos[0], "ap", out))
+                    throw RuntimeError(strfmt("TypeError: ", typeNameOf(a.pos[0]),
+                                              " 未实现 ap（不是 Applicative）"));
+                CallArgs rest;
+                rest.pos.push_back(a.pos[1]);
+                return v.callValue(out, rest);
+            };
+            auto mkBindFn = [](const char* nm, const char* meth) {
+                auto* fn = new FuncObj();
+                fn->name = nm;
+                fn->native = [meth](VM& v, CallArgs& a) -> Value {
+                    if (a.pos.size() != 2)
+                        throw RuntimeError(strfmt(meth, "(m, f) 需要两个参数"));
+                    Value out;
+                    if (!loadAttr(v, a.pos[0], meth, out))
+                        throw RuntimeError(strfmt("TypeError: ", typeNameOf(a.pos[0]),
+                                                  " 未实现 ", meth, "（不是 Monad）"));
+                    CallArgs rest;
+                    rest.pos.push_back(a.pos[1]);
+                    return v.callValue(out, rest);
+                };
+                return fn;
+            };
+            auto* bindFn = mkBindFn("bind", "bind");
+            auto* thenFn = mkBindFn("then_", "then");
+            auto* pureFn = new FuncObj();
+            pureFn->name = "pure";
+            pureFn->native = [](VM& v, CallArgs& a) -> Value {
+                // pure(Cls, v)：Cls.pure(v) 或 Cls(v)（Applicative 单位元）
+                if (a.pos.size() != 2)
+                    throw RuntimeError("pure(Cls, v) 需要两个参数");
+                Value out;
+                if (loadAttr(v, a.pos[0], "pure", out)) {
+                    CallArgs rest;
+                    rest.pos.push_back(a.pos[1]);
+                    return v.callValue(out, rest);
+                }
+                // 回退：调用类构造（第一个参数是类型对象）
+                CallArgs rest;
+                rest.pos.push_back(a.pos[1]);
+                return v.callValue(a.pos[0], rest);
+            };
+
+            auto* functor = mkTypeclass("Functor");
+            auto* applicative = mkTypeclass("Applicative");
+            auto* monad = mkTypeclass("Monad");
+            // Value(Obj*) 是接管语义：每个 FuncObj 只能「接管」一次，
+            // 其余容器（attrs / builtins）一律用 Value 拷贝（incref）
+            Value fmapV(fmapFn);
+            Value apV(apFn);
+            Value bindV(bindFn);
+            Value thenV(thenFn);
+            Value pureV(pureFn);
+            functor->attrs[internUid("fmap")] = fmapV;
+            applicative->attrs[internUid("ap")] = apV;
+            applicative->attrs[internUid("pure")] = pureV;
+            monad->attrs[internUid("bind")] = bindV;
+            monad->attrs[internUid("then_")] = thenV;
+            monad->attrs[internUid("pure")] = pureV;
+
+            vm.builtins.set(internUid("Functor"), Value(functor));
+            vm.builtins.set(internUid("Applicative"), Value(applicative));
+            vm.builtins.set(internUid("Monad"), Value(monad));
+            vm.builtins.set(internUid("fmap"), fmapV);
+            vm.builtins.set(internUid("ap"), apV);
+            vm.builtins.set(internUid("bind"), bindV);
+            vm.builtins.set(internUid("pure"), pureV);
+        }
     vm.registerBuiltin("getattr", [](VM& vm2, CallArgs& a) -> Value {
         Value obj = argAt(a, 0, "obj");
         Value nameV = argAt(a, 1, "name");
@@ -900,6 +1002,8 @@ ModuleObj* createSqlRegistryModule(VM& vm, const std::string& name);
 ModuleObj* createFfiModule(VM& vm);
 // PEG / 解析组合子（pegmod.cpp，愿望清单 4.1）
 ModuleObj* createPegModule(VM& vm);
+ModuleObj* createAppModule(VM& vm);
+#include "reactive.h"
 // 代码准引用 / hygienic codegen（quotemod.cpp，愿望清单 4.2）
 ModuleObj* createQuoteModule(VM& vm);
 // Cordis 插件框架 / SPI / 动态代理（愿望清单 3 + 4.3）
@@ -917,6 +1021,7 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (ModuleObj* sq = createSqlRegistryModule(vm, name)) return sq;
     if (name == "system") return createSystemModule(vm);
     if (name == "peg") return createPegModule(vm);
+    if (name == "app") return createAppModule(vm);
     if (name == "quote") return createQuoteModule(vm);
     if (name == "cordis") return createCordisModule(vm);
     if (name == "util") return createUtilModule(vm);

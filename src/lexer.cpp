@@ -31,6 +31,7 @@ static const std::vector<std::string> KEYWORDS = {
     "if", "elif", "else", "for", "while", "with", "in", "is", "not",
     "and", "or", "pass", "break", "continue", "return", "yield",
     "lambda", "match", "case", "global", "nonlocal", "assert",
+    "when", "unless", "until",
     "True", "False", "None", "Object", "as",
     // 新特性关键字
     "async", "await", "go", "defer", "select", "chan", "implements",
@@ -323,6 +324,7 @@ Token Lexer::readOperator() {
     else if (startsWith("/=")) take("/=");
     else if (startsWith("%=")) take("%=");
     else if (startsWith("&=")) take("&=");
+    else if (startsWith("|>")) take("|>");
     else if (startsWith("|=")) take("|=");
     else if (startsWith("^=")) take("^=");
     else if (startsWith("->")) take("->");
