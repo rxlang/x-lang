@@ -938,6 +938,19 @@ safe = try:
 - `when` 表达式**每个分支必须以 `case` 开头**（可带 `if` guard、`as` 绑定、`|` 或模式、通配符 `_`），且至少需要一个 `case`；不写 `case` 会编译报错（`期望块结束，但得到 …`）。`when` 与 `match` 共用模式语义：**精确匹配**（`case 90:` 只匹配 90，不匹配 95）。语句形式的 `when subj:` / `match subj:` 同样要求 `case` 前缀。
 - `try` 表达式必须至少有一个 `except` 或 `finally`；`except E as e:` 绑定异常变量，`else:` 在无异常时执行，`finally:` 总执行；`finally` 不改变表达式结果（结果由 `try` / `except` / `else` 分支决定）。
 - 块表达式只在**语句级**可用（赋值右侧、函数体、return 等位置）；括号内的 INDENT 被抑制，不能写 `(if c: ... else: ...)` 子表达式。单行三元 `a if c else b` 不受影响，且 `a if c` 缺 `else` 会回退为后缀条件语句（见 11.2）。
+- **分支缩进必须同列**：`elif:` / `else:`、`case:`、`except:` / `else:` / `finally:` 必须与对应的 `if:` / `when:` / `try:` **起始行同列缩进**（顶层语句即顶格 0 空格，函数体内则与 `if` 对齐）。缩进多一格会报编译错误 `缩进不匹配：期望 0 空格，得到 2 空格`（数字随起始列变化）；分支体本身仍需相对该关键字再缩进一层。下面的**第一段为错误对照，不可直接运行**，第二段为正确写法：
+```python
+x = if n > 0:       # 起始行顶格
+    "pos"
+  else:             # 错：缩进 2 空格 → 缩进不匹配：期望 0 空格，得到 2 空格
+    "neg"
+```
+```python
+x = if n > 0:       # 起始行顶格
+    "pos"
+else:               # 对：与 if 同列（顶格）
+    "neg"
+```
 
 ### 11.2 后缀修饰符：if / unless / while / until
 
@@ -966,13 +979,18 @@ x += 1 if cond1 unless cond2  # 多个后缀可串联（先 cond1，再 cond2）
 | `x |> _.upper()` | `(lambda _: _.upper())(x)` | 右侧任何位置含 `_` 占位符时包一层 `lambda(_)`，左侧只求值一次 |
 
 ```python
-"  hello " |> strip |> upper        # "HELLO"（strip("  hello ") → upper(...)）
+def take(n, xs): return xs[:n]
+
+"  hello " |> _.strip() |> _.upper() # "HELLO"（_.strip() → _.upper()）
 "abc" |> _.upper() |> (_ + "!")     # "ABC!"
 nums |> sum                         # 正确：sum(nums)
-nums |> reduce(_, 0)                # reduce(_, 0, nums)：x 追加为尾参
+nums |> take(2)                     # = take(2, nums) → [1, 2]（x 追加为尾参）
 ```
 
-**易错点**：`nums |> sum()` 会脱糖成 `sum()(nums)` 而报错；`x |> add(10)` 是 `add(10, x)` 而非 `add(x, 10)`。需要把管道值放在前面时用 `_` 占位：`x |> (_ + 10)`、`nums |> reduce(_, 0)`。管道表达式后直接写比较运算符时加括号：`assert (x |> f) == y`。
+**易错点**：
+- `str` / `list` 等类型的方法（`strip`、`upper`、`lower`、`sort` 等）**不是全局函数**，写 `"  hi " |> strip |> upper` 会报 `NameError: 名 'upper' 未定义`；方法调用必须用 `_` 占位：`"  hi " |> _.strip() |> _.upper()`。同样，`reduce` 需 `import functools` 后以 `functools.reduce(...)` 调用，不是全局名。
+- `nums |> sum()` 会脱糖成 `sum()(nums)` 而报错；`x |> add(10)` 是 `add(10, x)` 而非 `add(x, 10)`。需要把管道值放在前面时用 `_` 占位：`x |> (_ + 10)`、`nums |> (lambda xs: functools.reduce(lambda a, b: a + b, xs, 0))`（需先 `import functools`）。
+- 管道表达式后直接写比较运算符时加括号：`assert (x |> f) == y`。
 
 ### 11.4 Swift 属性：计算属性 / 观察器 / 下标 / 属性包装器
 
@@ -1291,6 +1309,8 @@ m < 10 and m == 6.0                 # 比较运算直接作用于底层值，返
 | `when` 表达式分支 | `when x: 1: "a"` | `when x: case 1: "a"` | 表达式/语句的 `when` 分支都必须 `case` 前缀 |
 | 管道调用目标 | `nums |> sum()` | `nums |> sum` | Call 目标追加尾参，`sum()(nums)` 报错 |
 | 管道参数顺序 | `x |> add(10)` 期望 `add(x, 10)` | `x |> (_ + 10)` 或 `add(x, 10)` | `x` 追加为最后一个位置参数 |
+| 管道调用对象方法 | `" hi " |> strip |> upper` | `" hi " |> _.strip() |> _.upper()` | 对象方法不是全局函数，直接写名称报 `NameError` |
+| 块表达式分支缩进 | `else:` / `case:` / `except:` 缩进多一格 | 与起始 `if:` / `when:` / `try:` 同列（顶层顶格 0 空格） | 报 `缩进不匹配：期望 0 空格，得到 2 空格`（数字随起始列变化） |
 | 字典内 setup | `"setup": def(): return {...}` | `"setup": make`（具名函数或 lambda） | 字典值中不支持内联 `def():` 语法 |
 | 模板插值 ref | `<div>{{ title }}</div>` | `<div>{{ title.value }}</div>` | 模板不对 ref 自动拆箱，输出 `<VueRef object>` |
 | `v-if` + `v-for` | 用 `v-if` 引用循环变量 | 在 v-for 内部包一层元素写 `v-if` | 同节点 v-if 先于 v-for 求值 |

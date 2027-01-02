@@ -1017,6 +1017,9 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
       ...
   stmt until cond       # 后缀循环
 
+注意: else: 须与对应的 unless:/if: 同列缩进（顶层即顶格 0 空格），
+      缩进多一格报「缩进不匹配：期望 0 空格，得到 N 空格」。
+
 示例:
   launch() unless done
   wait() until ready)HELP"
@@ -1034,8 +1037,10 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
   x |> _.upper()      # _ 占位左侧值（只求值一次）
   x |> _ + 1          # 表达式中的 _ 替换为左侧值
 
+注意: strip/upper 等方法不是全局函数，须用 _ 占位：x |> _.strip() |> _.upper()
+
 示例:
-  "  hi " |> strip |> upper        # "HI"
+  "  hi " |> _.strip() |> _.upper() # "HI"；写 |> strip |> upper 会 NameError
   nums |> sum                      # = sum(nums)；写 nums |> sum() 会脱糖为 sum()(nums) 而报错
   x |> add(10)                     # = add(10, x)，需 add(x, 10) 时用 x |> (_ + 10))HELP"
     },
