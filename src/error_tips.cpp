@@ -3,6 +3,8 @@
 #include "cli_style.h"
 #include "common.h"
 #include "obj.h"
+#include <algorithm>
+#include <vector>
 
 namespace lax {
 
@@ -126,7 +128,7 @@ static std::string dynSyntax(const std::string&, const std::string&,
     auto it = ctx.find("tok");
     std::string t = it == ctx.end() ? "" : it->second;
     if (t == "elif" || t == "else" || t == "case")
-        return strfmt("分支要另起一行、与 if/when/try 起始行**同列**；`", t,
+        return strfmt("分支要另起一行、与 if/when/try 起始行同列；`", t,
                       "` 不能续写在上一行尾部");
     // 中缀运算符关键字：问题在运算符边界
     if (t == "satisfies" || t == "as" || t == "instanceof" || t == "in" || t == "is" ||
@@ -164,7 +166,11 @@ static std::string dynAttrError(const std::string&, const std::string&,
     auto t = ctx.find("type");
     auto n = ctx.find("name");
     if (t == ctx.end() || n == ctx.end()) return "";
-    if (t->second != "module") return "";
+    if (t->second != "module") {
+        // 非模块：建议 dir() 反射查看可用属性
+        return strfmt("'", t->second, "' 没有 '", n->second,
+                       "' 属性；可用 dir(变量) 查看全部属性/方法名");
+    }
     // 裸名 → 对外别名 的已知映射（打印出来的 __name__ 不可引用）
     static const std::pair<const char*, const char*> kAliasOf[] = {
         {"VueApp", "App"}, {"VueRef", "Ref"}, {"VueComputed", "Computed"},
@@ -175,6 +181,50 @@ static std::string dynAttrError(const std::string&, const std::string&,
                           " 或 import app 后 app.", p.second);
     return "确认导出名：__all__ 只管 from *；要类别名写 import class app.<别名>"
            "（App/Ref/Computed/Reactive/VNode）";
+}
+
+// ImportError: 未知模块 → 从已知模块名里找相近的动态建议
+static std::string dynUnknownModule(const std::string&, const std::string&,
+                                    const std::map<std::string, std::string>& ctx,
+                                    VM*, const std::string&) {
+    auto it = ctx.find("mod");
+    if (it == ctx.end()) return "检查拼写；模块名区分大小写";
+    const std::string& mod = it->second;
+    // 全部内置模块名（与 enum_module_names.x 口径一致）
+    static const char* kMods[] = {
+        "sys", "system", "os", "math", "json", "time", "random", "re", "hashlib",
+        "base64", "binascii", "uuid", "struct", "csv", "pathlib", "collections",
+        "itertools", "functools", "statistics", "heapq", "bisect", "string",
+        "textwrap", "datetime", "shutil", "sql", "registry", "peg", "quote",
+        "cordis", "util", "proxy", "buildgraph", "incremental", "sourcemap",
+        "ast", "tokenize", "cmd", "argparse", "ffi", "urllib", "app", "fiso",
+        "socket", "openssl"};
+    // 找编辑距离最近的候选（阈值：<= max(2, len/3)）
+    std::string best;
+    int bestD = 1 << 30;
+    auto editDist = [](const std::string& a, const std::string& b) {
+        std::vector<int> dp(b.size() + 1);
+        for (size_t j = 0; j <= b.size(); j++) dp[j] = (int)j;
+        for (size_t i = 1; i <= a.size(); i++) {
+            int prev = dp[0];
+            dp[0] = (int)i;
+            for (size_t j = 1; j <= b.size(); j++) {
+                int tmp = dp[j];
+                dp[j] = std::min({dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] == b[j - 1] ? 0 : 1)});
+                prev = tmp;
+            }
+        }
+        return dp[b.size()];
+    };
+    for (const char* m : kMods) {
+        int d = editDist(mod, m);
+        if (d < bestD) { bestD = d; best = m; }
+    }
+    int thresh = std::max(2, (int)mod.size() / 3);
+    if (!best.empty() && bestD <= thresh)
+        return strfmt("是不是想导入 `", best, "`？内置模块名区分大小写：", best, " / ",
+                      mod, " 不同");
+    return "检查拼写；模块名区分大小写；内置模块见 `xen help -l` 列表";
 }
 
 // ---------------------------------------------------------------- 提示表
@@ -252,6 +302,33 @@ static const TipRule kTips[] = {
      "扩展里用 get/set 计算属性派生字段；存储字段留在原类", nullptr},
     {"SyntaxError", "扩展方法冲突：{who}'{name}'",
      "换个方法名；或改用 extension 块（后定义覆盖先定义）", nullptr},
+    // —— 常见运行时错误 ——
+    {"ZeroDivisionError", nullptr,
+     "除数是 0：整除用 //（地板除）前先确认除数非 0，或用 if 保护", nullptr},
+    {"IndexError", "列表下标越界: {n}",
+     "下标 {n} 越界：列表下标从 0 开始，有效范围 [0, len(xs)-1]；不确定长度先 len(xs)",
+     nullptr},
+    {"IndexError", nullptr,
+     "下标越界：列表下标从 0 开始，有效范围 [0, len(xs)-1]；不确定长度先 len(xs)", nullptr},
+    {"KeyError", nullptr,
+     "字典没有这个键：先 `k in d` 判断，或用 `d.get(k, 默认值)` 兜底", nullptr},
+    {"TypeError", "'{type}' 不可调用",
+     "{type} 不是函数/类，不能加 () 调用；想取属性去掉括号，想调用检查变量指向", nullptr},
+    {nullptr, "类型 '{type}' 不可迭代",
+     "{type} 不是可迭代对象（list/tuple/dict/str/range 才能 for / 解包）；"
+     "包一层 list({type}) 或用 range()", nullptr},
+    {"TypeError", "对象没有长度: {type}",
+     "{type} 没有 len()：len 只吃 list/tuple/dict/str/set；数值本身没有长度概念", nullptr},
+    {"ValueError", "无效的字面量: '{s}'",
+     "'{s}' 不是合法数字字符串：int()/float() 只吃数字格式；去掉空格或非数字字符，"
+     "或用 try/except 兜底", nullptr},
+    {"ImportError", "未知模块 '{mod}'", nullptr, dynUnknownModule},
+    {"RecursionError", nullptr,
+     "递归没有终止条件或太深：检查递归出口（何时 return），或改用循环；默认上限 2000 层",
+     nullptr},
+    {nullptr, "解包错误：期望 {n} 个值，得到 {m}",
+     "左边 {n} 个变量、右边 {m} 个值：个数必须一致；用 *rest 收尾捕获剩余（a, b, *rest = xs）",
+     nullptr},
     // —— 局部变量 ——
     {"UnboundLocalError", nullptr,
      "这个名在本函数里被赋过值，就被当作局部名：读前须先赋值；想用外层的就别在函数里给它赋值",

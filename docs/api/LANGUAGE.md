@@ -859,7 +859,7 @@ Exception ├ ArithmeticError ── ZeroDivisionError / OverflowError
   File "app.x", line 10, in <module>
 ```
 
-命中提示表的报错会在错误行下多一行 `↳ 提示: ...`，直接给出对应写法——如上例按出错名字动态生成 `_.strip()`；import-kind 写错会给出正确语句（`kind 是导入筛选器：改成 import func app.ref`）；名义新类型被 `fmap` 会提示「不是容器，取底层值手写 `T(-x.value)`」；中缀运算符（`satisfies` / `as`）被换行拆开时按出错行首词点名并给出 `左 操作符 右` 的写回方式。编译错误同理（如块表达式分支写在一行会提示换行缩进规则）。提示文案与匹配规则集中在 `src/error_tips.cpp` 的 `kTips` 表里（表驱动，支持 `{占位}` 从消息提取参数、按出错行上下文动态生成），未命中的报错不加提示行。
+命中提示表的报错会在错误行下多一行 `↳ 提示: ...`，直接给出对应写法——如上例按出错名字动态生成 `_.strip()`；import-kind 写错会给出正确语句（`kind 是导入筛选器：改成 import func app.ref`）；名义新类型被 `fmap` 会提示「不是容器，取底层值手写 `T(-x.value)`」；中缀运算符（`satisfies` / `as`）被换行拆开时按出错行首词点名并给出 `左 操作符 右` 的写回方式。编译错误同理（如块表达式分支写在一行会提示换行缩进规则）。常见运行时错误也全覆盖：`ZeroDivisionError`（除数保护）、`IndexError`（下标范围）、`KeyError`（`.get()` 兜底）、`TypeError` 不可调用/不可迭代/没有长度（类型能力边界）、`ValueError` 无效字面量（数字格式）、`ImportError` 未知模块（动态建议相近模块名）、`RecursionError`（递归出口）、解包个数不匹配（`*rest`）、`AttributeError`（`dir()` 查属性）。提示文案与匹配规则集中在 `src/error_tips.cpp` 的 `kTips` 表里（表驱动，支持 `{占位}` 从消息提取参数、按出错行上下文动态生成），未命中的报错不加提示行。
 
 运行时错误会按位置表定位到具体列与表达式范围，并打印源码行与 `^~~~` 插入符（单字符错误仅显示 `^`），与 `xen ast --disasm` 的 `; L行:列-行:列` 源码范围、sourcemap 位置表同一口径。
 

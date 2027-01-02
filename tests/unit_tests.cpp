@@ -215,8 +215,9 @@ static void testErrorTips() {
     check("模块裸名提示",
           errorTipFor("AttributeError: 'module' 没有属性 'VueApp'")
               .find("import class app.App") != std::string::npos);
-    check("普通 AttributeError 不提示",
-          errorTipFor("AttributeError: 'int' 没有属性 'foo'").empty());
+    check("普通 AttributeError 提示 dir()",
+          errorTipFor("AttributeError: 'int' 没有属性 'foo'")
+              .find("dir(") != std::string::npos);
     // satisfies 被换行拆开：tok 是无辜的类型名，提示要归因到中缀运算符边界
     check("中缀拆行归因（用户打磨场景）",
           errorTipFor("x.x:2:11: 期望语句结束（换行），但得到 'int'", "SyntaxError")
@@ -279,6 +280,41 @@ static void testErrorTips() {
                           ctx["type"] == "Meters");
     check("模板填充", tipFill("改成 import {actual} {mod}.{sym}", {{"actual", "func"},
                           {"mod", "app"}, {"sym", "ref"}}) == "改成 import func app.ref");
+    // —— 常见运行时错误 ——
+    check("ZeroDivision 提示",
+          errorTipFor("ZeroDivisionError: 除零错误").find("除数是 0") != std::string::npos);
+    check("IndexError 带下标",
+          errorTipFor("IndexError: 列表下标越界: 5").find("下标 5 越界") != std::string::npos);
+    check("IndexError 通用",
+          errorTipFor("IndexError: tuple index out of range").find("下标越界") !=
+              std::string::npos);
+    check("KeyError 提示",
+          errorTipFor("KeyError: \"b\"").find(".get(") != std::string::npos);
+    check("不可调用提示",
+          errorTipFor("TypeError: 'int' 不可调用").find("不是函数") != std::string::npos);
+    {
+        std::string dbg = errorTipFor("类型 'int' 不可迭代");
+        check("不可迭代提示（无前缀消息）",
+              dbg.find("不是可迭代对象") != std::string::npos);
+    }
+    check("没有长度提示",
+          errorTipFor("TypeError: 对象没有长度: int").find("没有 len()") != std::string::npos);
+    check("ValueError 字面量提示",
+          errorTipFor("ValueError: 无效的字面量: 'abc'").find("数字格式") != std::string::npos);
+    {
+        VM vm;
+        // 未知模块 → 动态建议相近模块名
+        std::string t = errorTipFor("ImportError: 未知模块 'osw'", nullptr, &vm);
+        check("未知模块相近建议", t.find("os") != std::string::npos &&
+                                      t.find("是不是想导入") != std::string::npos);
+        std::string t2 = errorTipFor("ImportError: 未知模块 'zzzzz'", nullptr, &vm);
+        check("未知模块无相近", t2.find("检查拼写") != std::string::npos);
+    }
+    check("RecursionError 提示",
+          errorTipFor("RecursionError: 超过最大递归深度 2000")
+              .find("递归出口") != std::string::npos);
+    check("解包错误提示",
+          errorTipFor("解包错误：期望 2 个值，得到 3").find("rest") != std::string::npos);
 }
 
 int main() {

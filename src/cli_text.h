@@ -1371,6 +1371,509 @@ v-if、v-for="x in xs"、v-bind 对象展开、v-model（原生元素 / 组件 d
 
 相关: def（具名函数）、管道 _ 占位（xen help pipe）。)HELP"
     },
+    {
+        "from",
+        "from <模块> import <符号> [, <符号>...] [as <别名>]",
+        "从模块导入指定符号（不加载整个模块命名空间）",
+        0,
+        R"HELP(from ... import — 从模块导入指定符号
+
+用法:
+  from <模块> import <符号> [, <符号>...]
+  from <模块> import <符号> as <别名>
+  from <模块> import *          # __all__ 控制导出面
+
+说明: 只把列出的符号绑定到当前命名空间；`as` 可重命名避免冲突。
+`from *` 取模块 __all__（若无则取全部公开名）。
+kind 形式：from <模块> import func <名> / class <名>（可选筛选器）。
+
+示例:
+  from math import sin, cos
+  from json import dumps as to_json
+  from app import func ref, class App
+
+相关: import（整模块导入）、xen help import。)HELP"
+    },
+    {
+        "global",
+        "global <名> [, <名>...]",
+        "在函数内声明全局变量（写入才需要，纯读不需要）",
+        0,
+        R"HELP(global — 声明全局变量
+
+用法:
+  global <名> [, <名>...]
+
+说明: 在函数内想写模块级变量时，必须先用 global 声明；纯读模块级变量不需要。
+声明后函数内对该名的赋值/删除作用于全局。
+
+示例:
+  counter = 0
+  def bump():
+      global counter
+      counter += 1
+
+相关: nonlocal（嵌套作用域写外层局部变量）。)HELP"
+    },
+    {
+        "except",
+        "except [<异常类> [, <异常类>...]] [as <名>]:",
+        "try 块的异常捕获分支（可多类并捕、as 绑定异常对象）",
+        0,
+        R"HELP(except — 捕获异常
+
+用法:
+  try:
+      ...
+  except <异常类>:
+      ...
+  except (<异常类A>, <异常类B>) as e:
+      ...
+  except:          # 捕获一切（不推荐）
+      ...
+
+说明: 按继承链匹配（子类异常被父类 except 捕获）；`as e` 把异常对象绑到 e。
+多分支按顺序匹配，先命中先执行。配合 else（无异常时）/ finally（总是执行）。
+
+示例:
+  try:
+      n = int(s)
+  except ValueError:
+      n = 0
+  except Exception as e:
+      print("other:", e)
+
+相关: try / finally / raise。)HELP"
+    },
+    {
+        "finally",
+        "finally:",
+        "无论 try 是否异常都执行的清理块（可与 except 共存）",
+        0,
+        R"HELP(finally — 清理块
+
+用法:
+  try:
+      ...
+  except <异常类>:
+      ...
+  finally:
+      ...    # 总是执行
+
+说明: finally 在 try 结束后总是执行——无论正常返回、抛异常、还是 return/break/continue
+跳出。典型用途：关闭文件、释放锁、恢复状态。可只有 try/finally（不捕获只清理）。
+
+示例:
+  f = open("x.txt")
+  try:
+      data = f.read()
+  finally:
+      f.close()
+
+相关: try / except / with（上下文管理器自动清理）。)HELP"
+    },
+    {
+        "as",
+        "<表达式> as <类型>   |   import <模块> as <别名>   |   except ... as <名>",
+        "类型转换（as）/ 导入重命名 / 异常绑定——三处用法共享关键字",
+        0,
+        R"HELP(as — 类型转换 / 重命名 / 异常绑定
+
+用法（三种）:
+  x = 42 as str          # 类型转换：把值转为指定类型（失败抛 TypeError）
+  import math as m       # 导入重命名
+  except ValueError as e:  # 异常对象绑定
+
+说明:
+- 类型转换 `x as T`：改变值的类型；与 satisfies 不同（satisfies 只检查不转换）。
+- 转换失败抛 `TypeError: 值 ... 不能断言为类型 ...`。
+- `as` 是中缀运算符，必须连写 `左 as 右`，不能拆行。
+
+示例:
+  n = "42" as int       # 42
+  s = 42 as str         # "42"
+  import json as js
+
+相关: satisfies（只检查不转换）。)HELP"
+    },
+    {
+        "in",
+        "<值> in <容器>",
+        "成员测试：值是否在容器中（list/tuple/dict/str/set）",
+        0,
+        R"HELP(in — 成员测试
+
+用法:
+  <值> in <容器>       → True / False
+  <值> not in <容器>   → 取反
+
+说明: 对 list/tuple 按值比较；对 dict 按键测试；对 str 按子串测试。
+`in` 是中缀运算符，连写 `左 in 右`。也用于 for 循环遍历可迭代对象。
+
+示例:
+  3 in [1, 2, 3]        # True
+  "el" in "hello"       # True
+  "k" in {"k": 1}       # True
+  for x in [1, 2, 3]: print(x)
+
+相关: not in（取反）、is（同一性测试）。)HELP"
+    },
+    {
+        "is",
+        "<值> is <值>   |   <值> is not <值>",
+        "同一性测试：两个引用是否指向同一对象（非值相等）",
+        0,
+        R"HELP(is — 同一性测试
+
+用法:
+  a is b         → True / False（a 与 b 是同一对象）
+  a is not b     → 取反
+
+说明: `is` 比较对象身份（id），不是值。小整数/短字符串可能被缓存复用导致 is 为 True，
+但不要依赖——要比较值用 ==。常见于 None 判断：`x is None` / `x is not None`。
+
+示例:
+  a = [1, 2]; b = a
+  a is b        # True（同一列表）
+  a is [1, 2]   # False（不同对象，即使值相等）
+  x = None
+  x is None     # True
+
+相关: ==（值相等）、in（成员测试）。)HELP"
+    },
+    {
+        "not",
+        "not <表达式>   |   <值> not in <容器>",
+        "逻辑取反（一元）/ 成员测试取反（not in）",
+        0,
+        R"HELP(not — 逻辑取反
+
+用法:
+  not <表达式>        → bool（取反）
+  <值> not in <容器>  → 成员测试取反
+  <值> is not <值>    → 同一性测试取反
+
+说明: `not` 是一元前缀运算符，优先级低于比较运算符但高于 and/or。
+`not x` 等价于 `x == False`（对 bool）；对其他类型做真值判断后取反。
+
+示例:
+  not True      # False
+  not []        # True（空列表为假）
+  3 not in [1, 2]  # True
+
+相关: and / or（逻辑组合）、is not / not in。)HELP"
+    },
+    {
+        "and",
+        "<表达式> and <表达式>",
+        "逻辑与（短路：左为 False 则返回左，否则返回右）",
+        0,
+        R"HELP(and — 逻辑与
+
+用法:
+  <表达式> and <表达式>
+
+说明: 短路求值——左操作数为假时直接返回左（不求右），否则返回右的值。
+返回的是操作数本身（非强制 bool），可用于取值：`x = a and b`（a 为假时返回 a）。
+`and` 是中缀运算符，优先级低于比较、高于 or。
+
+示例:
+  True and False    # False
+  0 and 5           # 0（左为假，短路返回 0）
+  3 and 5           # 5（左为真，返回右）
+  x = a and b       # a 为假时 x = a，否则 x = b
+
+相关: or（逻辑或）、not（逻辑取反）。)HELP"
+    },
+    {
+        "or",
+        "<表达式> or <表达式>",
+        "逻辑或（短路：左为 True 则返回左，否则返回右）",
+        0,
+        R"HELP(or — 逻辑或
+
+用法:
+  <表达式> or <表达式>
+
+说明: 短路求值——左操作数为真时直接返回左（不求右），否则返回右的值。
+返回操作数本身，常用于默认值：`name = input_name or "匿名"`。
+`or` 是中缀运算符，优先级低于 and。
+
+示例:
+  True or False     # True
+  0 or 5            # 5（左为假，返回右）
+  3 or 5            # 3（左为真，短路返回 3）
+  name = given or "默认"  # given 为空/0 时用 "默认"
+
+相关: and（逻辑与）、not（逻辑取反）。)HELP"
+    },
+    {
+        "pass",
+        "pass",
+        "空语句：占位（空函数体/空分支/空类体）",
+        0,
+        R"HELP(pass — 空语句
+
+用法:
+  pass
+
+说明: 不做任何事。用于语法上需要语句但逻辑上不需要的场合：
+- 空函数/空类体（先占位后实现）
+- if/try 等分支暂不处理
+- 忽略异常：`except ValueError: pass`
+
+示例:
+  class TODO:
+      pass
+
+  def not_ready():
+      pass
+
+  try:
+      risky()
+  except KnownError:
+      pass
+
+相关: ...（省略号，语义同 pass）。)HELP"
+    },
+    {
+        "break",
+        "break",
+        "跳出最内层循环（for / while）",
+        0,
+        R"HELP(break — 跳出循环
+
+用法:
+  break
+
+说明: 立即终止最内层 for / while 循环，执行循环后的语句。
+不能跳出 select/try/函数——只作用于循环。配合 while True: 可写无限循环 + 条件跳出。
+
+示例:
+  for x in range(10):
+      if x > 5:
+          break
+      print(x)    # 0 1 2 3 4 5
+
+  while True:
+      line = input()
+      if line == "q":
+          break
+
+相关: continue（跳过本轮）、return（返回函数）。)HELP"
+    },
+    {
+        "continue",
+        "continue",
+        "跳过本轮循环剩余语句，进入下一轮（for / while）",
+        0,
+        R"HELP(continue — 跳过本轮循环
+
+用法:
+  continue
+
+说明: 跳过当前迭代的剩余语句，直接进入下一轮循环。
+for 循环取下一个元素；while 循环重新判断条件（注意避免死循环）。
+
+示例:
+  for x in range(10):
+      if x % 2 == 0:
+          continue    # 跳过偶数
+      print(x)        # 1 3 5 7 9
+
+相关: break（跳出循环）、return（返回函数）。)HELP"
+    },
+    {
+        "yield",
+        "yield <值>",
+        "生成器产出值（函数体含 yield 即为生成器函数）",
+        0,
+        R"HELP(yield — 生成器产出
+
+用法:
+  yield <值>
+
+说明: 函数体含 yield 就变成生成器函数——调用时返回生成器对象（不立即执行）。
+每次 next() 执行到 yield 暂停并返回值；再次 next() 从暂停处继续。
+for 循环自动迭代生成器。
+
+示例:
+  def countdown(n):
+      while n > 0:
+          yield n
+          n -= 1
+
+  for v in countdown(3):
+      print(v)    # 3 2 1
+
+相关: iter / next（手动迭代）、for（自动迭代）。)HELP"
+    },
+    {
+        "async",
+        "async def <名>(<参数>): ...",
+        "声明异步函数（协程体），调用返回协程对象",
+        0,
+        R"HELP(async — 异步函数
+
+用法:
+  async def <名>(<参数>):
+      ...
+
+说明: async def 声明异步函数（协程）。调用时不立即执行，返回协程对象；
+await 或事件循环驱动执行。x-lang 的异步模型轻量——配合 go / chan / select
+的并发原语使用。
+
+示例:
+  async def fetch(url):
+      return await http_get(url)
+
+相关: await（等待协程完成）、go / chan / select（并发原语）。)HELP"
+    },
+    {
+        "await",
+        "await <协程>",
+        "等待协程完成并取结果（只能在 async 函数内使用）",
+        0,
+        R"HELP(await — 等待协程
+
+用法:
+  await <协程>
+
+说明: 在 async 函数内等待另一个协程完成并获取其返回值。
+只能在 async def 函数体内使用。等待期间可切换执行其他协程。
+
+示例:
+  async def main():
+      data = await fetch(url)
+      return data
+
+相关: async（声明异步函数）、go / chan / select。)HELP"
+    },
+    {
+        "case",
+        "case <模式>: ...",
+        "match/when 的分支前缀（每个分支必须以 case 开头）",
+        0,
+        R"HELP(case — 模式匹配分支
+
+用法:
+  match <表达式>:
+      case <模式1>:
+          ...
+      case <模式2>:
+          ...
+      case _:
+          ...
+
+说明: match/when 的每个分支必须以 case 前缀。模式支持：
+- 字面量：case 1, case "a"
+- 序列：case [a, b, *rest]
+- 映射：case {"k": v}
+- 类：case Box(x)
+- 或模式：case 1 | 2
+- 捕获：case x（绑定任意值）
+- 通配：case _（兜底分支）
+
+示例:
+  match cmd:
+      case "add":
+          do_add()
+      case "del":
+          do_del()
+      case _:
+          print("unknown")
+
+相关: match（语句式）、when（表达式式）。)HELP"
+    },
+    {
+        "satisfies",
+        "<值> satisfies <类型>",
+        "类型检查（不转换）：值是否符合类型，返回原值",
+        0,
+        R"HELP(satisfies — 类型检查（只检查不转换）
+
+用法:
+  <值> satisfies <类型>     → 返回原值（不改变类型）
+
+说明: satisfies 是中缀运算符，连写 `左 satisfies 右`。
+检查值是否符合类型描述，通过则返回原值（不转换）；不通过抛 TypeError。
+与 as 的区别：as 转换类型，satisfies 只验证。类型可写联合：`x satisfies int | str`。
+
+示例:
+  ok = 42 satisfies int        # 42（仍是 int）
+  n = "42" satisfies str       # "42"（不转 int）
+  def f(x satisfies int) -> int: ...   # 参数注解式检查
+
+相关: as（类型转换）、类型注解。)HELP"
+    },
+    {
+        "until",
+        "<语句> until <条件>",
+        "后缀循环修饰符：重复执行语句直到条件为真（do-while 变体）",
+        0,
+        R"HELP(until — 后缀循环修饰符
+
+用法:
+  <语句> until <条件>
+
+说明: 后缀修饰符——先执行语句，再判断条件；条件为假则重复执行。
+等价于 while True: 语句; if 条件: break（do-while 语义，至少执行一次）。
+与 while 后缀（`语句 while 条件`，条件真则重复）互补。
+
+示例:
+  i = 0
+  i += 1 until i > 3     # 至少执行一次，i 变成 4
+  read() until eof       # 读到 eof 为止
+
+相关: while（前缀循环）、unless（后缀条件取反）。)HELP"
+    },
+    {
+        "bytearray",
+        "bytearray(长度或bytes或iterable) -> bytearray",
+        "可变字节序列：可原地修改的 bytes（下标赋值/append/extend）",
+        0,
+        R"HELP(bytearray — 可变字节序列
+
+用法:
+  bytearray(3)                # 3 个零字节
+  bytearray(b"abc")           # 从 bytes 复制
+  bytearray([97, 98, 99])     # 从可迭代整数创建
+
+说明: bytearray 是可变的字节序列（bytes 不可变）。支持下标读写、切片、
+append / extend / insert / remove / pop 等列表风格的原地修改方法。
+与 bytes 共享大部分查询方法（find / count / startswith 等）。
+
+示例:
+  buf = bytearray(b"abc")
+  buf[0] = 122          # bytearray(b'zbc')
+  buf.append(100)       # bytearray(b'zbcd')
+
+相关: bytes（不可变字节序列）。)HELP"
+    },
+    {
+        "file.close",
+        "f.close()",
+        "关闭文件对象（释放文件句柄；with 语句自动关闭）",
+        0,
+        R"HELP(file.close — 关闭文件
+
+用法:
+  f.close()
+
+说明: 关闭打开的文件，释放底层文件句柄。关闭后不能再读写。
+推荐用 with 语句自动关闭，无需手动调用。
+文件模式：r（读）/ w（写，清空）/ a（追加）/ rb/wb（二进制）。
+
+示例:
+  f = open("data.txt", "r")
+  content = f.read()
+  f.close()
+
+  with open("data.txt") as f:    # 自动关闭
+      content = f.read()
+
+相关: open（打开文件）、file.read / file.write / file.readline。)HELP"
+    },
 
 // 三内置原生库的全部函数签名：展开进同一张表，供 xen help <模块.函数> 与参数错误共同查询。
 #define X(k, u) { k, u, "内置原生函数（仅位置参数）", 0, nullptr },
