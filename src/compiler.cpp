@@ -2377,11 +2377,28 @@ static std::string typeReprStrImpl(AST* n,
     }
     if (auto* to = dynamic_cast<TypeOptional*>(n))
         return typeReprStrImpl(to->inner, aliases, seen) + "?";
+    if (auto* tf = dynamic_cast<TypeFunc*>(n)) {
+        std::string s = "(";
+        for (size_t i = 0; i < tf->params.size(); i++) {
+            if (i) s += ", ";
+            s += typeReprStrImpl(tf->params[i], aliases, seen);
+        }
+        s += ") -> ";
+        std::string rs = typeReprStrImpl(tf->ret, aliases, seen);
+        // 返回联合类型包括号，避免在 satisfies/instanceof 联合拆分时被外层 '|' 切走
+        if (dynamic_cast<TypeUnion*>(tf->ret)) s += "(" + rs + ")";
+        else s += rs;
+        if (tf->receiver)
+            s = typeReprStrImpl(tf->receiver, aliases, seen) + "." + s;
+        return s;
+    }
     if (auto* tu = dynamic_cast<TypeUnion*>(n)) {
         std::string s;
         for (size_t i = 0; i < tu->types.size(); i++) {
             if (i) s += " | ";
-            s += typeReprStrImpl(tu->types[i], aliases, seen);
+            std::string p = typeReprStrImpl(tu->types[i], aliases, seen);
+            if (dynamic_cast<TypeFunc*>(tu->types[i])) p = "(" + p + ")";
+            s += p;
         }
         return s;
     }
@@ -2389,7 +2406,9 @@ static std::string typeReprStrImpl(AST* n,
         std::string s;
         for (size_t i = 0; i < ti->types.size(); i++) {
             if (i) s += " & ";
-            s += typeReprStrImpl(ti->types[i], aliases, seen);
+            std::string p = typeReprStrImpl(ti->types[i], aliases, seen);
+            if (dynamic_cast<TypeFunc*>(ti->types[i])) p = "(" + p + ")";
+            s += p;
         }
         return s;
     }
@@ -3046,7 +3065,8 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
     if (dynamic_cast<TypeUnion*>(node) || dynamic_cast<TypeIntersect*>(node) ||
         dynamic_cast<TypeOptional*>(node) || dynamic_cast<TypeLiteral*>(node) ||
         dynamic_cast<TypeKeyof*>(node) || dynamic_cast<TypeTemplate*>(node) ||
-        dynamic_cast<ChanType*>(node) || dynamic_cast<TypeQuery*>(node)) {
+        dynamic_cast<ChanType*>(node) || dynamic_cast<TypeQuery*>(node) ||
+        dynamic_cast<TypeFunc*>(node)) {
         if (needValue) emitConst(g, typeReprStr(node, &typeAliases));
         return;
     }
@@ -3514,7 +3534,7 @@ void Compiler::genFunction(FnCtx* ctx) {
                 emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)tmpType);
                 emit(g, OP_PUSH_CONST); emitU32(g, addStrConst(fd->name));
                 emitLoadName(g, fd->name, fd->line);
-                emit(g, OP_SET_ATTRS); emitU8(g, 2); emitU16(g, 1);
+                emit(g, OP_SET_ATTRS); emitU8(g, xd->intoClass ? 3 : 2); emitU16(g, 1);
             }
         }
         IRConst nc; nc.type = KC_NONE;
@@ -4322,7 +4342,7 @@ void Compiler::checkExpansionConflicts(Module* mod) {
     std::unordered_map<std::string, std::unordered_map<std::string, int>> seenByType;
     for (auto* cn : mod->walk()) {
         auto* xd = dynamic_cast<ExtendDef*>(const_cast<AST*>(cn));
-        if (!xd) continue;
+        if (!xd || xd->intoClass) continue;   // extension type 允许重开类型补充成员
         std::string label = render(xd->target);
         if (label.empty()) label = xd->target ? xd->target->clsName() : "<expr>";
         std::string key = render(xd->target);

@@ -1757,6 +1757,26 @@ Value VM::execute(Frame& frame) {
                             for (auto& [an, av] : pairs) fld->setStr(an, av);
                             d->setStr(fieldName, Value(fld));
                         }
+                    } else if (kind == 3) {
+                        // extension type 块：写入扩展方法槽（方法调用兜底），
+                        // 同时写入用户类方法表 cls->methods，使 Swift 计算属性
+                        // 脱糖出的 __get_<name> / __set_<name> 与下标 __getitem__ 可被属性分发命中。
+                        auto& tbl = extMethods[typeKeyOf(target)];
+                        for (auto& [an, av] : pairs) {
+                            uint32_t uid = internUid(an);
+                            tbl[uid] = av;
+                            if (target.isObj() && target.u.obj->type == ObjType::Class) {
+                                auto* cls = static_cast<ClassObj*>(target.u.obj);
+                                if (!cls->isBuiltin) {
+                                    if (av.isObj() && av.u.obj->type == ObjType::Func)
+                                        cls->setMethod(an, av);
+                                    else {
+                                        cls->attrs[uid] = av;
+                                        cls->invalidateMemberCaches();
+                                    }
+                                }
+                            }
+                        }
                     } else if (kind == 2) {
                         // 扩展方法槽：按类型 id 登记，O(1) 查表。
                         // 编译期已拦截能静态判定的冲突；这里兜底动态目标（如

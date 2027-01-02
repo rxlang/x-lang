@@ -231,6 +231,12 @@ std::vector<AST*> Parser::parseStatementInner() {
     if (checkName("constexpr")) return {parseConstexprDecl()};
     if (looksLikeMacroDef()) return {parseMacroDef()};
     if (looksLikeExtendDef()) return {parseExtendDef()};
+    // extension type Name = Underlying：名义新类型（opaque newtype，区别于 type 别名）
+    if (checkName("extension") && peek().type == TokType::NAME &&
+        peek().text == "type" && peek(2).type == TokType::NAME &&
+        peek(3).type == TokType::OP && peek(3).text == "=")
+        return {parseExtensionNewtype()};
+    if (looksLikeExtensionDef()) return {parseExtensionDef()};
     if (checkName("xen_cmd")) return {parseXenCmd()};
     // type Name = ...（类型别名；type 后必须跟 NAME 且其后为 '='）
     if (checkName("type") && peek().type == TokType::NAME &&
@@ -680,6 +686,176 @@ AST* Parser::parseExtendDef() {
         if (!dynamic_cast<FunctionDef*>(s))
             err("extend 块内只能定义方法（def）");
     return n;
+}
+
+// Swift 风格类型扩展块：extension Foo: ... / extension type Foo: ...
+// 支持 def 方法、Swift 计算属性（name: get:/set(v):）与下标 subscript(i)。
+// 方法同时写入类方法表（cls->methods，使 __get_*/__set_* 属性分发可见）与扩展方法槽。
+bool Parser::looksLikeExtensionDef() const {
+    if (!checkName("extension")) return false;
+    size_t i = pos + 1;
+    if (i < toks.size() && toks[i].type == TokType::NAME && toks[i].text == "type") i++;
+    if (i >= toks.size() || toks[i].type != TokType::NAME || isKeyword(toks[i].text))
+        return false;
+    int depth = 0;
+    for (; i < toks.size(); i++) {
+        const Token& t = toks[i];
+        if (t.type == TokType::NEWLINE || t.type == TokType::EOF_ ||
+            t.type == TokType::INDENT || t.type == TokType::DEDENT)
+            return false;
+        if (t.type == TokType::OP) {
+            if (t.text == "(" || t.text == "[" || t.text == "{") depth++;
+            else if (t.text == ")" || t.text == "]" || t.text == "}") depth--;
+            else if (depth == 0 && t.text == ":") return true;
+            else if (depth == 0 && (t.text == "=" || t.text == "," || t.text == ";"))
+                return false;
+        }
+    }
+    return false;
+}
+
+AST* Parser::parseExtensionDef() {
+    pos++;   // extension
+    if (checkName("type") && peek().type == TokType::NAME)
+        pos++;   // 可选的 type 关键字：extension type Foo:
+    AST* target = parseTest();
+    ExtendDef* n = make<ExtendDef>();
+    n->target = target;
+    n->intoClass = true;
+    bool prevCB = inClassBody;
+    inClassBody = true;
+    std::vector<AST*> raw = parseBlock();
+    inClassBody = prevCB;
+    // 复用类体成员脱糖：PropertyDef/SubscriptDef → __get_* / __set_* / __getitem__ 方法
+    ClassDef* tmp = make<ClassDef>();
+    tmp->body = std::move(raw);
+    desugarClassMembers(tmp);
+    for (auto* st : tmp->body) {
+        auto* fd = dynamic_cast<FunctionDef*>(st);
+        if (!fd)
+            err("extension 块只支持方法 def、计算属性 get/set 与下标 subscript（不支持新增存储字段）");
+        n->body.push_back(fd);
+    }
+    return n;
+}
+
+// 名义新类型：extension type Meters = float
+// 脱糖为独立包装类 Name（持有 .value），isinstance 与普通类型隔离；
+// 算术运算透传底层值并重新包装结果，比较运算直接作用于底层值。
+AST* Parser::parseExtensionNewtype() {
+    pos++;   // extension
+    pos++;   // type
+    std::string typeName = expectName("新类型名").text;
+    expectOp("=");
+    AST* underlying = parseTest();   // 底层类型表达式（消费并校验语法）
+    (void)underlying;
+    expectNewline();
+
+    ClassDef* cd = make<ClassDef>();
+    cd->name = typeName;
+
+    auto mkN = [&](const std::string& id) -> AST* {
+        Name* n = make<Name>(); n->id = id; return n;
+    };
+    auto mkSelfField = [&](const std::string& f) -> AST* {
+        Attribute* a = make<Attribute>();
+        a->value = mkN("self"); a->attr = f; return a;
+    };
+    auto mkClassRef = [&]() -> AST* { return mkN(typeName); };
+    auto mkIsInstName = [&](AST* valExpr) -> AST* {
+        Call* c = make<Call>();
+        c->func = mkN("isinstance");
+        c->args.push_back(valExpr);
+        c->args.push_back(mkClassRef());
+        return c;
+    };
+    auto mkRet = [&](AST* expr) -> AST* {
+        Return* r = make<Return>(); r->value = expr; return r;
+    };
+    auto mkCall1 = [&](AST* fnExpr, AST* arg) -> AST* {
+        Call* c = make<Call>(); c->func = fnExpr; c->args.push_back(arg); return c;
+    };
+
+    // __unwrap(self, o)：o 若是本类型实例则取 .value，否则原样返回
+    {
+        If* iff = make<If>();
+        iff->test = mkIsInstName(mkN("o"));
+        Attribute* va = make<Attribute>();
+        va->value = mkN("o"); va->attr = "value";
+        iff->body.push_back(mkRet(va));
+        std::vector<AST*> body = {iff, mkRet(mkN("o"))};
+        cd->body.push_back(makeMethod("__unwrap", {"self", "o"}, body));
+    }
+
+    // __init__(self, value)：幂等解包后存入 self.value
+    {
+        If* iff = make<If>();
+        iff->test = mkIsInstName(mkN("value"));
+        Attribute* va = make<Attribute>();
+        va->value = mkN("value"); va->attr = "value";
+        Assign* asgV = make<Assign>();
+        asgV->targets.push_back(mkN("value"));
+        asgV->value = va;
+        iff->body.push_back(asgV);
+        Assign* asgS = make<Assign>();
+        asgS->targets.push_back(mkSelfField("value"));
+        asgS->value = mkN("value");
+        std::vector<AST*> body = {iff, asgS};
+        cd->body.push_back(makeMethod("__init__", {"self", "value"}, body));
+    }
+
+    // __unwrap_self 辅助：直接 self.value 的调用表达式 self.__unwrap(x)
+    auto uvOther = [&]() -> AST* {
+        Attribute* m = make<Attribute>();
+        m->value = mkN("self"); m->attr = "__unwrap";
+        return mkCall1(m, mkN("o"));
+    };
+    auto selfVal = [&]() -> AST* { return mkSelfField("value"); };
+
+    // unwrap(self) 公开取值方法
+    cd->body.push_back(makeMethod("unwrap", {"self"}, {mkRet(selfVal())}));
+
+    // __str__ / __repr__
+    for (const char* dn : {"__str__", "__repr__"}) {
+        cd->body.push_back(makeMethod(dn, {"self"},
+            {mkRet(mkCall1(mkN("str"), selfVal()))}));
+    }
+
+    // 算术运算（前向与反向）：结果重新包装为本类型
+    struct ArithSpec { const char* name; int64_t op; bool rev; };
+    const ArithSpec ariths[] = {
+        {"__add__", Add, false}, {"__radd__", Add, true},
+        {"__sub__", Sub, false}, {"__rsub__", Sub, true},
+        {"__mul__", Mult, false}, {"__rmul__", Mult, true},
+        {"__div__", Div, false}, {"__rdiv__", Div, true},
+        {"__mod__", Mod, false}, {"__rmod__", Mod, true},
+        {"__pow__", Pow, false}, {"__rpow__", Pow, true},
+        {"__floordiv__", FloorDiv, false}, {"__rfloordiv__", FloorDiv, true},
+    };
+    for (auto& sp : ariths) {
+        BinOp* b = make<BinOp>();
+        b->op = sp.op;
+        b->left = sp.rev ? uvOther() : selfVal();
+        b->right = sp.rev ? selfVal() : uvOther();
+        cd->body.push_back(makeMethod(sp.name, {"self", "o"},
+                                      {mkRet(mkCall1(mkClassRef(), b))}));
+    }
+
+    // 比较运算：直接比较底层值（不包装结果）
+    struct CmpSpec { const char* name; int64_t op; };
+    const CmpSpec cmps[] = {
+        {"__eq__", Eq}, {"__ne__", NotEq},
+        {"__lt__", Lt}, {"__le__", LtE}, {"__gt__", Gt}, {"__ge__", GtE},
+    };
+    for (auto& sp : cmps) {
+        Compare* c = make<Compare>();
+        c->left = selfVal();
+        c->ops.push_back(sp.op);
+        c->comparators.push_back(uvOther());
+        cd->body.push_back(makeMethod(sp.name, {"self", "o"}, {mkRet(c)}));
+    }
+
+    return cd;
 }
 
 AST* Parser::parseFunctionDef(std::vector<AST*> decorators) {
@@ -2659,6 +2835,38 @@ AST* Parser::parseTypePostfix(bool allowOptional) {
     return t;
 }
 
+// 函数类型参数列表：调用时 cur() 为 '('。
+// 支持 (A, B) -> R、fn(A, B) -> R、Recv.(A) -> R 与可选参数标签 `(name: T) -> R`。
+AST* Parser::parseTypeFuncList(AST* recv, bool forceArrow) {
+    expectOp("(");
+    std::vector<AST*> params;
+    if (!checkOp(")")) {
+        while (true) {
+            if (cur().type == TokType::NAME && !isKeyword(cur().text) &&
+                peek().type == TokType::OP && peek().text == ":") {
+                pos++;   // 参数标签名（仅文档/可读性用途）
+                expectOp(":");
+            }
+            params.push_back(parseType());
+            if (matchOp(",")) {
+                if (checkOp(")")) break;   // 允许尾逗号
+                continue;
+            }
+            break;
+        }
+    }
+    expectOp(")");
+    if (!matchOp("->")) {
+        if (!forceArrow && !recv && params.size() == 1) return params[0];
+        err("函数类型缺少 '->' 返回类型");
+    }
+    TypeFunc* tf = make<TypeFunc>();
+    tf->receiver = recv;
+    tf->params = std::move(params);
+    tf->ret = parseType();
+    return tf;
+}
+
 AST* Parser::parseTypePrimary() {
     // typeof expr
     if (checkName("typeof")) {
@@ -2688,12 +2896,14 @@ AST* Parser::parseTypePrimary() {
         ct->elem = parseTypePostfix();
         return ct;
     }
-    // ( type )
-    if (checkOp("(")) {
+    // fn(A, B) -> R（显式 fn 前缀函数类型）
+    if (checkName("fn") && peek().type == TokType::OP && peek().text == "(") {
         pos++;
-        AST* t = parseType();
-        expectOp(")");
-        return t;
+        return parseTypeFuncList(nullptr, true);
+    }
+    // (A, B) -> R 函数类型 或 ( type ) 括号类型
+    if (checkOp("(")) {
+        return parseTypeFuncList(nullptr, false);
     }
     // 模板字面量类型 `a${T}b`（仅反引号字符串；未闭合的 `${` 报在其所在行列）
     if (cur().type == TokType::STRING && cur().tmpl &&
@@ -2760,6 +2970,11 @@ AST* Parser::parseTypePrimary() {
                 break;
             }
             expectOp(">");
+        }
+        // Kotlin 接收者函数类型：Recv.(A, B) -> R（含 list<int>.(A) -> R）
+        if (checkOp(".") && peek(1).type == TokType::OP && peek(1).text == "(") {
+            pos++;   // '.'
+            return parseTypeFuncList(tn, true);
         }
         return tn;
     }

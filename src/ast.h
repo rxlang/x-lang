@@ -76,7 +76,7 @@ public:
     X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(GenExpr) X(Comprehension) \
     X(Instanceof) X(ConceptDef) X(ConstexprDecl) X(XenCmdStmt) X(MacroDef) X(ExtendDef) \
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
-    X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
+    X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) X(TypeFunc) \
     X(ChanRecv) X(ChanSend) \
     X(BlockIfArm) X(BlockIfExp) X(MatchExp) X(TryExp) \
     X(AccessorDef) X(PropertyDef) X(SubscriptDef) \
@@ -126,7 +126,7 @@ public:
     LAX_VISIT_DEFAULT(TypeName) LAX_VISIT_DEFAULT(TypeLiteral) LAX_VISIT_DEFAULT(TypeOptional)
     LAX_VISIT_DEFAULT(TypeUnion) LAX_VISIT_DEFAULT(TypeIntersect)
     LAX_VISIT_DEFAULT(TypeKeyof) LAX_VISIT_DEFAULT(TypeConditional) LAX_VISIT_DEFAULT(TypeMapped)
-    LAX_VISIT_DEFAULT(TypeInfer) LAX_VISIT_DEFAULT(TypeTemplate)
+    LAX_VISIT_DEFAULT(TypeInfer) LAX_VISIT_DEFAULT(TypeTemplate) LAX_VISIT_DEFAULT(TypeFunc)
     LAX_VISIT_DEFAULT(ChanRecv) LAX_VISIT_DEFAULT(ChanSend)
     LAX_VISIT_DEFAULT(BlockIfArm) LAX_VISIT_DEFAULT(BlockIfExp)
     LAX_VISIT_DEFAULT(MatchExp) LAX_VISIT_DEFAULT(TryExp)
@@ -1735,6 +1735,7 @@ class ExtendDef : public AST {
 public:
     AST* target = nullptr;               // 类型表达式（Name 等）
     std::vector<AST*> body;              // stmt*（方法定义）
+    bool intoClass = false;              // extension type：写入类方法表（支持计算属性 getter/setter）
     const char* clsName() const override { return "ExtendDef"; }
     LAX_ACCEPT(ExtendDef)
     std::vector<std::string> fields() const override { return {"target", "body"}; }
@@ -1902,6 +1903,27 @@ public:
     LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD_END
 };
 
+// 函数类型：(A, B) -> R、fn(A, B) -> R、接收者函数类型 Recv.(A) -> R
+class TypeFunc : public AST {
+public:
+    AST* receiver = nullptr;               // 可空：接收者类型（Kotlin Recv.(A) -> R）
+    std::vector<AST*> params;              // 参数类型列表
+    AST* ret = nullptr;                    // 返回类型
+    const char* clsName() const override { return "TypeFunc"; }
+    LAX_ACCEPT(TypeFunc)
+    std::vector<std::string> fields() const override { return {"receiver", "params", "ret"}; }
+    std::vector<std::string> fieldTypes() const override { return {"type", "type*", "type"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (receiver) c.push_back(receiver);
+        for (auto* p : params) c.push_back(p);
+        if (ret) c.push_back(ret);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("receiver", receiver) LAX_GETFIELD("params", params) LAX_GETFIELD("ret", ret) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("receiver", receiver) LAX_SETFIELD("params", params) LAX_SETFIELD("ret", ret) LAX_SETFIELD_END
+};
+
 class TypeTemplate : public AST {
 public:
     std::vector<std::string> literals;
@@ -2002,7 +2024,7 @@ LAX_VISIT_IMPL(XenCmdStmt) LAX_VISIT_IMPL(MacroDef) LAX_VISIT_IMPL(ExtendDef)
 LAX_VISIT_IMPL(TypeName) LAX_VISIT_IMPL(TypeLiteral) LAX_VISIT_IMPL(TypeOptional)
 LAX_VISIT_IMPL(TypeUnion) LAX_VISIT_IMPL(TypeIntersect)
 LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMapped)
-LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate)
+LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate) LAX_VISIT_IMPL(TypeFunc)
 LAX_VISIT_IMPL(ChanRecv) LAX_VISIT_IMPL(ChanSend)
 LAX_VISIT_IMPL(BlockIfArm) LAX_VISIT_IMPL(BlockIfExp)
 LAX_VISIT_IMPL(MatchExp) LAX_VISIT_IMPL(TryExp)

@@ -98,6 +98,10 @@ private:
     ast::AST* parseClassProperty(const std::string& name, ast::AST* anno,
                                  ast::AST* init, std::vector<ast::AST*> decorators);
     ast::AST* parseSubscriptDef();
+    bool looksLikeExtensionDef() const;
+    ast::AST* parseExtensionDef();
+    ast::AST* parseExtensionNewtype();
+    ast::AST* parseTypeFuncList(ast::AST* recv, bool forceArrow);
     void desugarClassMembers(ast::ClassDef* cls);
     ast::FunctionDef* makeMethod(const std::string& name, std::vector<std::string> params,
                                  std::vector<ast::AST*> body);

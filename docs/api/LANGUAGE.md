@@ -1014,6 +1014,23 @@ def shout(s):
 "hi".shout()          # "HI!" —— str 上没有 shout，回退 shout("hi")
 ```
 
+**函数类型注解（含接收者）**与 UFCS 配套，可写在参数、`->` 返回值与 `type` 别名中：
+
+```python
+type BinOp = (int, int) -> int          # 规范化为 "(int, int) -> int"
+type StrOp = str.(int) -> string        # Kotlin 接收者函数类型：str.(int) -> string
+type F = fn(int) -> int                 # 显式 fn(...) 前缀（参数标签 name: T 可选）
+
+def run(f: str.(int) -> string, s: str, n: int) -> string:
+    return f(s, n)                      # 接收者类型函数值就是普通函数，首参传接收者
+```
+
+- 接收者函数类型 `Recv.(A) -> R` 的可调用值 arity 校验为 `1 + len(params)`（即接收者占首参）。
+- 运行时 `satisfies` / `as` / `instanceof` 支持函数类型描述：检查可调用
+  （函数 / BoundMethod / 原生函数 / 带 `__call__` 的实例）并校验普通字节码函数的位置参数个数
+  （默认值、`*args`/`**kwargs` 宽松处理）；非函数值一律不满足。
+- 可与联合、可空组合：`((int) -> int) | None`、`(int) -> (int | str)`（返回联合类型自动加括号）。
+
 ### 11.7 类型类：Functor / Applicative / Monad
 
 内建三个接口类与组合子（配合 `implements` + `isinstance` 使用）：
@@ -1080,3 +1097,56 @@ print(app.html)                        # 当前 HTML
   双向 wire（初值取父目标当前值，写回前值相等短路，不会形成回环）；
 - `h(tag, props, children)` 渲染函数；`VNode.fire(event, ...)` 同步派发并刷新视图；
   `app.force_update()` 强制重渲染；`next_tick()` 占位。
+
+
+### 11.9 类型扩展与名义新类型（extension / extension type）
+
+两种互补形式（`extension` 不是保留关键字，不影响同名标识符）：
+
+**1. 类型扩展块：`extension Foo:` 或 `extension type Foo:`**
+
+Swift 风格重开已有类型，向类方法表 `cls->methods` 同时注册成员（区别于 `extend` 只写入
+扩展方法槽 `extMethods`）：
+
+```python
+extension Point:                      # 或 extension type Point:
+    def manhattan(self):
+        return self.x + self.y
+
+    dist2:                            # 计算属性：走 __get_dist2 / __set_dist2 分发
+        get:
+            return self.x * self.x + self.y * self.y
+        set(v):
+            self.x = v
+
+    subscript(i):                     # 下标：__getitem__ / __setitem__
+        get:
+            return self.x if i == 0 else self.y
+
+extension str:                        # 内建类型也可扩展方法（写入扩展方法槽）
+    def twice_len(self):
+        return len(self) * 2
+```
+
+- 块内支持 `def` 方法、计算属性 `get`/`set(v)`、下标 `subscript`；不支持新增存储字段。
+- 对同一类型可多次扩展；用户类的方法与计算属性走 `cls->methods`（`cls->isBuiltin` 的内建类只写扩展槽）。
+
+**2. 名义新类型：`extension type Name = Underlying`**（Scala 3 opaque type / 值类型包装风格）
+
+与 `type X = T`（纯类型别名，编译期展开、无新运行时类型）不同，它生成一个**独立运行时类** `Name`：
+
+```python
+extension type Meters = float
+
+m = Meters(6.0)
+m.value                             # 6.0（m.unwrap() 等价）
+Meters(m).value                     # 6.0（传入同类型自动解包，幂等构造）
+isinstance(m, Meters)               # True；isinstance(6.0, Meters) 为 False（类型隔离）
+s = m + Meters(2.0)                 # s 仍是 Meters，s.value == 8.0
+(m + 2).value == 8.0                # 与普通标量混合运算亦可（含反向 __radd__ 等）
+m < 10 and m == 6.0                 # 比较运算直接作用于底层值，返回 bool
+```
+
+- 算术运算（`+ - * / % ** //` 及对应反向重载）结果重新包装为 `Name`；比较运算不包装。
+- 新类型是真实类，可继续 `extension Meters:` 添加方法与计算属性。
+- 注：一元 `-` 不走运行时 dunder 分派（既有规则），请用 `Meters(-m.value)`。

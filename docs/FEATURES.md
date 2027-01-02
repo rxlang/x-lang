@@ -372,5 +372,8 @@ extend str:
 | 类型类 | `class Box implements Functor, Applicative, Monad` + `fmap`/`ap`/`bind`/`pure`/`then_` 内建组合子 | Haskell / Swift 协议 |
 | Vue 响应式原语 | `ref` / `reactive` / `computed` / `watch` / `watch_effect` / `define_model` / `create_app().mount()` / `h()` —— 语言内核 `app` 模块（非标准库包），模板支持 `{{}}`、`:attr`、`@evt`、`v-if`/`v-for`/`v-bind` 展开/`v-model`（组件级与 `define_model` 双向 wire）/子组件/`VNode.fire` | Vue |
 | 通配导入 | `import class app.*` 导入模块全部公开符号（跳过 `_` 开头） | Swift / Java static import |
+| 类型扩展块 | `extension [type] Foo:`（`def`、计算属性 `get`/`set`、`subscript` 写入类方法表） | Swift |
+| 名义新类型 | `extension type Name = T`（独立包装类 `.value`/`unwrap()`，isinstance 隔离，算术透传重包装） | Scala 3 opaque type |
+| 函数类型注解 | `(A, B) -> R`、`fn(A, B) -> R`、接收者形式 `Recv.(A) -> R`；`satisfies`/`as`/`instanceof` 运行时 arity 与可调用检查 | Kotlin |
 
 详见 [语言参考 · 第 11 节](api/LANGUAGE.md#11-表达式化语法与声明式特性)；`app` 模块 API 见 [标准库参考 · app](api/STDLIB.md)。

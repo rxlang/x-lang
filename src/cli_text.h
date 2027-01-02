@@ -1039,6 +1039,52 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
   nums |> map(double) |> sum())HELP"
     },
     {
+        "extension",
+        "extension [type] Foo: <方法/计算属性>  /  extension type Name = T",
+        "Swift 风格类型扩展块（方法/get/set/subscript）与名义新类型（opaque newtype）",
+        0,
+        R"HELP(extension / extension type — 类型扩展与新类型
+
+两种形式:
+  1. 类型扩展块（重开已有类型补充成员，区别于 extend 的纯方法槽注册）:
+       extension Foo:             # 或 extension type Foo:
+           def m(self): ...
+           area:                  # Swift 计算属性 → __get_area / __set_area
+               get: return self.w * self.h
+               set(v): self.w = v
+           subscript(i): get: return self.data[i]
+     方法写入类方法表 cls->methods，计算属性与下标经属性分发生效。
+     extension str: ... 也可为内建类型注册方法。不支持新增存储字段。
+
+  2. 名义新类型（Scala opaque type / 值类型包装）:
+       extension type Meters = float
+       m = Meters(6.0)            # m.value / m.unwrap() 取值；Meters(m) 幂等解包
+       isinstance(m, Meters)      # True，与普通 float 隔离
+       (m + 2).value              # 算术透传底层值并重新包装，比较直接作用于底层值
+     与 type X = T（纯类型别名，编译期展开）不同，extension type 生成独立运行时类。
+     新类型可继续用 extension 块扩展方法与计算属性。相关: xen help functype)HELP"
+    },
+    {
+        "functype",
+        "(A, B) -> R  /  fn(A, B) -> R  /  Recv.(A, B) -> R",
+        "函数类型注解（含 Kotlin 接收者形式）及 satisfies/as/instanceof 运行时检查",
+        0,
+        R"HELP(functype — 函数类型注解与接收者函数类型
+
+写法（__annotations__ 中规范化为 "(A, B) -> R" / "Recv.(A) -> R"）:
+  def f(cb: (int, int) -> int) -> int: ...
+  type StrOp = str.(int) -> string        # Kotlin 接收者函数类型：等价于 (str, int) -> string 的参数结构
+  type F = fn(int) -> int                  # 显式 fn(...) 前缀；参数标签 name: T 只作可读提示
+
+运行时检查（satisfies / as / instanceof）:
+  f satisfies (int, int) -> int   # 检查可调用（Func/BoundMethod/原生函数/__call__ 实例）
+                                  # 普通字节码函数按 接收者+参数个数 校验位置参数 arity；
+                                  # 默认值、*args/**kwargs 采用宽松检查
+  type F = ((int) -> int) | None  # 可与联合、可空 T? 组合；返回联合类型自动加括号避免歧义
+
+接收者类型的函数值仍是普通函数，调用时把接收者作为首参：f(s, n)。相关: xen help extension / xen help pipe)HELP"
+    },
+    {
         "app",
         "import class app.*  —  ref / reactive / computed / watch / watch_effect / define_model / create_app / h",
         "Vue 风格响应式原语（语言内核模块）：ref/computed/reactive 状态 + 组件模板渲染",

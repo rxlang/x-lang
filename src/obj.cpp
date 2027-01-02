@@ -5617,7 +5617,7 @@ static std::vector<std::string> splitTop(const std::string& s, char sep) {
     for (size_t i = 0; i < s.size(); i++) {
         char c = s[i];
         if (c == '<' || c == '(' || c == '[') depth++;
-        else if (c == '>' || c == ')' || c == ']') depth--;
+        else if (c == ')' || c == ']' || (c == '>' && (i == 0 || s[i - 1] != '-'))) depth--;
         if (c == sep && depth == 0) { parts.push_back(cur); cur.clear(); }
         else cur += c;
     }
@@ -5630,6 +5630,81 @@ static std::string trimStr(const std::string& s) {
     if (b == std::string::npos) return "";
     size_t e = s.find_last_not_of(" \t");
     return s.substr(b, e - b + 1);
+}
+
+// 解析函数类型描述串："(A, B) -> R" 或 "Recv.(A) -> R"（允许最外层冗余括号）。
+// 返回 false 表示不是函数类型描述。
+static bool parseFuncTypeDesc(const std::string& descIn,
+                              std::string& recv, std::vector<std::string>& params,
+                              std::string& ret) {
+    std::string desc = trimStr(descIn);
+    while (desc.size() >= 2 && desc.front() == '(') {
+        int depth = 0;
+        size_t closePos = std::string::npos;
+        for (size_t i = 0; i < desc.size(); i++) {
+            char c = desc[i];
+            if (c == '(' || c == '<' || c == '[') depth++;
+            else if (c == ')' || c == ']' || (c == '>' && (i == 0 || desc[i - 1] != '-'))) depth--;
+            if (c == ')' && depth == 0) { closePos = i; break; }
+        }
+        if (closePos == desc.size() - 1) desc = trimStr(desc.substr(1, desc.size() - 2));
+        else break;
+    }
+    int depth = 0;
+    size_t arrow = std::string::npos;
+    for (size_t i = 0; i < desc.size(); i++) {
+        char c = desc[i];
+        if (c == '(' || c == '<' || c == '[') depth++;
+        else if (c == ')' || c == ']' || (c == '>' && (i == 0 || desc[i - 1] != '-'))) depth--;
+        if (depth == 0 && c == '-' && i + 1 < desc.size() && desc[i + 1] == '>') {
+            arrow = i;
+            break;
+        }
+    }
+    if (arrow == std::string::npos) return false;
+    std::string lhs = trimStr(desc.substr(0, arrow));
+    ret = trimStr(desc.substr(arrow + 2));
+    if (lhs.empty() || ret.empty()) return false;
+    std::string paramsIn;
+    if (lhs.front() == '(') {
+        if (lhs.back() != ')') return false;
+        paramsIn = lhs.substr(1, lhs.size() - 2);
+    } else {
+        size_t lp = lhs.rfind('(');
+        if (lp == std::string::npos || lp == 0 || lhs.back() != ')') return false;
+        if (lhs[lp - 1] != '.') return false;
+        recv = trimStr(lhs.substr(0, lp - 1));
+        paramsIn = lhs.substr(lp + 1, lhs.size() - lp - 2);
+    }
+    params.clear();
+    if (!trimStr(paramsIn).empty())
+        for (auto& p : splitTop(paramsIn, ',')) params.push_back(trimStr(p));
+    return true;
+}
+
+// 函数类型值检查：须可调用；普通字节码函数按接收者+参数个数校验位置参数 arity
+// （默认值 / *args / **kwargs / 原生函数 / 已绑定方法采用宽松策略，避免误杀）。
+static bool checkFuncTypeValue(const Value& v,
+                               const std::vector<std::string>& params,
+                               const std::string& recv) {
+    if (!v.isObj()) return false;
+    ObjType ot = v.u.obj->type;
+    if (ot == ObjType::NativeFunc || ot == ObjType::BoundMethod) return true;
+    if (ot == ObjType::Instance) {
+        auto* inst = v.as<InstanceObj>();
+        Value callM;
+        return inst->cls && findClassMethod(inst->cls, internUid("__call__"), callM);
+    }
+    if (ot != ObjType::Func) return false;
+    auto* f = v.as<FuncObj>();
+    if (!f->fn) return true;
+    const IRFunc* fn = f->fn;
+    if (fn->flags & (FF_VARARG | FF_KWONLY | FF_KWARGS)) return true;
+    size_t expected = params.size() + (recv.empty() ? 0 : 1);
+    size_t n = fn->n_params;
+    size_t nDef = f->defaults.size();
+    size_t minArgs = (n >= nDef) ? (n - nDef) : 0;
+    return expected >= minArgs && expected <= n;
 }
 
 static bool typeCheckOne(VM& vm, const std::string& desc0, const Value& v);
@@ -5689,6 +5764,13 @@ static bool splitGenericDesc(const std::string& desc, std::string& base,
 static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
     std::string desc = trimStr(desc0In);
     if (desc.empty() || desc == "any" || desc == "object" || desc == "unknown") return true;
+    // 函数类型：(A, B) -> R / fn(...) / 接收者函数类型 Recv.(A) -> R
+    {
+        std::string frecv, fret;
+        std::vector<std::string> fparams;
+        if (parseFuncTypeDesc(desc, frecv, fparams, fret))
+            return checkFuncTypeValue(v, fparams, frecv);
+    }
     // 可空 T?
     if (!desc.empty() && desc.back() == '?') {
         if (v.isNone()) return true;

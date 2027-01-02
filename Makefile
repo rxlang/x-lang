@@ -207,7 +207,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x tests/jit_semantics.x tests/jit_builtins.x tests/stdlib.x \
 	          tests/smoke.x tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
-	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x tests/import_decl.x tests/expr_forms.x tests/properties.x tests/delegation.x tests/typeclasses.x tests/reactive_app.x \
+	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x tests/import_decl.x tests/expr_forms.x tests/properties.x tests/delegation.x tests/typeclasses.x tests/reactive_app.x tests/extension_newtype.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x \
 	          tests/limits_implemented.x tests/introspection.x tests/feature_matrix.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
@@ -385,7 +385,7 @@ test: $(BUILD)/xen $(BUILD)/unit_tests
 	          tests/new_features.x tests/advanced_features.x tests/smoke.x tests/stdlib.x \
 	          tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
-	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x tests/import_decl.x tests/expr_forms.x tests/properties.x tests/delegation.x tests/typeclasses.x tests/reactive_app.x \
+	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x tests/import_decl.x tests/expr_forms.x tests/properties.x tests/delegation.x tests/typeclasses.x tests/reactive_app.x tests/extension_newtype.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x \
 	          tests/type_alias_closure.x tests/oop_comp_cell.x tests/reflect_control.x tests/file_metaprogramming.x tests/strings_exceptions.x tests/regex_flags.x \
 	          tests/incdec_and_friends.x tests/attributes.x tests/hygienic_macros.x tests/methods_extend.x tests/context_keywords.x tests/expansion_conflicts.x \
