@@ -367,7 +367,7 @@ extend str:
 | 属性观察器 | `name = "": willSet(nv): ... didSet(old): ...`（存储属性 + 惰性初始化 + `old`） | Swift |
 | 下标 | `subscript(i): get: ... set(v): ...`（→ `__getitem__`/`__setitem__`） | Swift |
 | 属性包装器 | `@Ctx(timeout=30) conn = "db"`（惰性构造包装器，读写转发 `wrapper.wrappedValue`） | Swift |
-| 类委托 | `class C(Base) by self.g:`（只接受 `self.` 字段路径；`implements` 检查放行；setter 不转发） | Kotlin / Dart |
+| 类委托 | `class C(Base) by self.g:`（只接受 `self.` 字段路径；`implements` 必须是已定义的 interface；读取顺序为本类 → 基类链 → 委托对象，基类同名方法不转发委托；setter 不转发） | Kotlin / Dart |
 | 函数类型带接收者 | `"hi".shout()` 接收者回退 `shout("hi")`（`OP_LOAD_METHOD_SOFT` UFCS） | Kotlin |
 | 类型类 | `class Box implements Functor, Applicative, Monad` + 全局 `fmap`/`ap`/`bind`/`pure` 与 `Monad.then_`（走 `then` 方法） | Haskell / Swift 协议 |
 | Vue 响应式原语 | `ref` / `reactive` / `computed` / `watch` / `watch_effect` / `define_model` / `create_app().mount()` / `h()` —— 语言内核 `app` 模块（非标准库包），模板支持 `{{}}`、`:attr`、`@evt`、`v-if`/`v-for`/`v-bind` 展开/`v-model`（组件级与 `define_model` 双向 wire）/子组件/`VNode.fire` | Vue |

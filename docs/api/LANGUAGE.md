@@ -1105,6 +1105,8 @@ isinstance(m, Speakable)                 # True
 - 语法顺序：`class Name([基类...]) [implements I1, I2] [by self.<路径>]:`；`by` 后**只能是 `self.field` 或 `self.a.b` 路径**，其它表达式在编译期报错（`by 后只能是 self.字段 路径`）。路径被脱糖为类属性 `__delegate__ = ["field", ...]`。
 - 属性查找顺序（`loadAttr`）：① 真实成员（自身实例槽 + 非接口基类链，跳过 `interface` stub）→ ② `__get_<name>` 计算属性 → ③ `__delegate__` 逐段解析 `self.<path>` 并在委托对象上查找同名成员（含委托对象的计算属性 getter）→ ④ 全链回退（含接口默认实现）。
 - 本类显式定义的方法**优先于**委托对象（覆盖语义），如 `class Loud(Speakable) by self.sp:` 中自定义 `speak` 会覆盖委托。
+- 委托转发只发生在**本类与基类链都没有该成员**时：查找顺序是「本类 → 基类链 → 委托对象」，基类定义了同名方法就**不会**转发到委托对象（基类优先）。
+- `implements` 后的名字必须是**已定义的 interface**（写成 class 名会报「未找到接口 'X'（需先定义 interface X）」）。
 - 赋值（setter）只查找 `__set_<name>` 与实例属性，**不转发到委托对象**；委托仅作用于读取与方法调用。
 - 委托路径 `self.<path>` 的解析与转发禁止再次进入委托（防止委托字段未初始化时读取缺失属性触发自引用递归）；因此委托对象自身的链式 `by` 不会 cascading 展开。
 - 委托方法中的 `self` 是**委托对象本身**（不是原实例），需要原实例数据时应通过参数传入或在本类覆写。
@@ -1317,6 +1319,8 @@ m < 10 and m == 6.0                 # 比较运算直接作用于底层值，返
 | `watch` 源 | `watch(reactive({...}), cb)` | `watch(ref(...), cb)` / `watch_effect(fn)` | `watch` 只支持 ref / computed |
 | 类型类 `then_` | `then_(m, f)` | `Monad.then_(m, f)` | `then_` 未注册为全局内置 |
 | 委托赋值 | `class C() by g()` | `class C(Speakable) by self.g:` | `by` 只接受 `self.` 字段路径；setter 不转发 |
+| 委托未生效 | 基类定义了同名方法 | 让基类不定义该成员，或在本类覆写 | 读取顺序：本类 → 基类链 → 委托对象，基类同名方法**不转发**委托 |
+| `implements` 写 class 名 | `implements` 只接受已定义的 interface | 写成 `interface X:` 再 `implements X` | 报「未找到接口 'X'（需先定义 interface X）」 |
 | 模板三元 | `cond ? a : b` | `a if cond else b` | 模板表达式是 x-lang 语法，非 JS |
 | 模板普通字典 | `{{ d.key }}` | `{{ d["key"] }}` | 仅 reactive 代理支持点号读键 |
 | `v-bind` 目标 | `v-bind="attrs"`（attrs 是 ref） | `v-bind="attrs.value"` | `v-bind` 要求 dict，不自动解包 ref |
@@ -1357,6 +1361,7 @@ class Formatter:
         return "¥" + str(v)
 
 class Report(Cart) by self.fmt:       # 注意：Cart 是基类，self.fmt 为委托字段
+                                      #  Cart 未定义 money，才转发给 self.fmt.money
     def __init__(self):
         Cart.__init__(self)
         self.fmt = Formatter()
