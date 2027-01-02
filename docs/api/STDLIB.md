@@ -33,7 +33,10 @@ bionic 目标由 `BIONIC_OPENSSL_DIR` 提供用 Android NDK 交叉编译的静�
 
 | 成员 | 说明 |
 |------|------|
-| `sys.argv` | 程序参数列表，`argv[0]` 为脚本路径 |
+| `sys.argv` | 程序参数列表，`argv[0]` 为脚本路径（stdin 脚本为 `<stdin>`） |
+| `sys.stdin` | 标准输入的 file 对象（`read` / `readline` / `readlines` / `isatty` / `closed`） |
+| `sys.stdout` | 标准输出的 file 对象（`write` / `flush` / `isatty` / `closed`） |
+| `sys.stderr` | 标准错误的 file 对象（`write` / `flush` / `isatty` / `closed`） |
 | `sys.platform` | 平台字符串（`linux` / `macos` / `windows` / `unknown`） |
 | `sys.version` | 版本字符串 |
 | `sys.exit([code])` | 以指定退出码结束进程 |

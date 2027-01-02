@@ -424,6 +424,36 @@ static int cmdRun(int argc, char** argv) {
         if (file.empty()) file = a;
         else progArgs.push_back(a);
     }
+    // "-" 参数：从 stdin 读取脚本源码（管道 / 重定向）
+    //   echo 'print(42)' | xen run -
+    //   xen run - < script.x
+    //   cat script.x | xen run - -- arg1
+    if (file == "-") {
+        std::string src;
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) src.append(buf, n);
+        if (src.empty()) {
+            cli_style::err("stdin 为空：用管道或重定向传入脚本（如 echo 'print(42)' | xen run -）\n");
+            return 2;
+        }
+        IRProgram prog;
+        try {
+            CompileOptions opts;
+            opts.optimize = !noOpt;
+            opts.searchDirs.push_back(".");
+            Compiler comp(opts);
+            prog = comp.compileSource(src, "<stdin>");
+        } catch (XError& e) {
+            cli_style::cerr("%s\n", e.what());
+            printErrorTip(stderr, e.what(), "SyntaxError", nullptr, "");
+            exit(1);
+        }
+        std::vector<std::string> args;
+        args.push_back("<stdin>");
+        for (auto& a : progArgs) args.push_back(a);
+        return runIR(prog, args, extPaths, noJit, jitThreshold, trace);
+    }
     // 目录参数 → 读该目录的清单入口；无参数 → 当前目录清单入口
     std::string projDir = ".";
     {

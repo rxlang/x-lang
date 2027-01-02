@@ -16,7 +16,7 @@ print("no newline", end="")
 
 ### `input([prompt]) -> str`
 
-向 stdout 输出可选提示，从 stdin 读取一行并返回（去掉行尾换行）。
+向 stdout 输出可选提示，从 stdin 读取一行并返回（去掉行尾换行）。纯 EOF（没有读到任何字符）抛 `EOFError`；管道无尾换行时返回已读内容。
 
 ## 2. 类型对象
 

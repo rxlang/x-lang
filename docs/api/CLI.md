@@ -36,6 +36,7 @@ xen <command> [options] [arguments]
 
 ```bash
 xen run <file.x> [--ext <so>] [--no-opt] [--no-jit | --jit] [--jit-threshold N] [--trace] [--] [args...]
+xen run - [args...]             # 从 stdin 读取脚本源码（管道 / 重定向）
 xen run <目录>                  # 读该目录 x.json / x.mod.json 的 entry
 xen run                         # 等价于 xen run .（当前项目入口）
 xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
@@ -45,7 +46,7 @@ xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 
 | 参数 | 说明 |
 |------|------|
-| `<file.x>` / `<目录>` | 要运行的脚本路径；传目录时读该目录清单的 `entry`；省略时用当前目录清单的 `entry`（两者都没有则报错，退出码 2） |
+| `<file.x>` / `<目录>` / `-` | 要运行的脚本路径、项目目录或 stdin（`-`）；传目录时读该目录清单的 `entry`；省略时用当前目录清单的 `entry`（两者都没有则报错，退出码 2） |
 | `--ext <so>` | 加载 C/C++ 扩展动态库，可多次指定；等价于脚本中的 `import` 前置注册 |
 | `--no-opt` | 关闭编译优化 |
 | `--no-jit` | 禁用 JIT，纯解释执行 |
@@ -55,14 +56,16 @@ xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 | `--` | 之后的全部参数作为程序参数，不再解析为选项 |
 | `args...` | 传给程序的参数，脚本内可通过 `from sys import argv` 访问 |
 
+**标准输入（`-`）**：传 `-` 时从 stdin 读全部脚本源码并实时编译执行（不经缓存）。支持管道（`echo 'print(42)' | xen run -`）与重定向（`xen run - < script.x`）。脚本内 `sys.argv[0]` 为 `<stdin>`。stdin 为空时报错退出码 2。
+
 **行为**
 
-1. 编译目标文件（含其 `import` 的文件模块）为 `IRProgram`（当前 IR v6，序列化格式见 [IR 实现](../Achieve/IR.md)）；
+1. 编译目标文件（含其 `import` 的文件模块）为 `IRProgram`（当前 IR v6，序列化格式见 [IR 实现](../Achieve/IR.md)）；stdin 源码走 `compileSource`（不走缓存）；
 2. 读取当前项目 `x.json` 的 `registry` 段焊入 `registrySeed`（项目级注册表首开播种）；
 3. 加载 `--ext` 指定的扩展与脚本中内嵌的扩展；
 4. 由 VM 执行主模块；`import` 未命中内置模块时按「内嵌包 → 项目源码 → 项目 `.x/module/` → 全局 `$X_HOME/module/`」解析包。
 
-**缓存**：编译产物缓存在源码旁的 `_x_/<entry>.e`（格式 `XECCH` + 源码指纹 + IR 字节）。入口及其依赖的路径/mtime/size 全命中才复用，否则重编译。删除 `_x_` 目录即强制重编。
+**缓存**：编译产物缓存在源码旁的 `_x_/<entry>.e`（格式 `XECCH` + 源码指纹 + IR 字节）。入口及其依赖的路径/mtime/size 全命中才复用，否则重编译。删除 `_x_` 目录即强制重编。stdin 源码不走缓存。
 
 **示例**
 
@@ -71,6 +74,8 @@ xen run tests/full_test.x
 xen run app.x --port 8080          # --port 作为程序参数传入
 xen run app.x --ext ./mathx.so     # 加载扩展
 xen run hello                      # 项目 x.json scripts["hello"]
+echo 'print(42)' | xen run -       # 从管道执行
+xen run - < script.x               # 从重定向执行
 ```
 
 ## 2. `xen ast`

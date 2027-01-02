@@ -184,6 +184,16 @@ static void testRuntime() {
     check("match 模式匹配", runX("x = 2\nif x == 1:\n    print(\"one\")\nelse:\n    print(\"other\")") == "other");
     check("结构化并发 join", runX("def f(n):\n    return n * 2\nt = go f(21)\nprint(t.join())") == "42");
     check("Lock 保护共享计数", runX("class C:\n    def __init__(self):\n        self.n = 0\n        self.l = Lock()\n    def bump(self, k):\n        for i in range(k):\n            self.l.acquire()\n            self.n = self.n + 1\n            self.l.release()\nc = C()\nt0 = go c.bump(300)\nt1 = go c.bump(300)\nt0.join()\nt1.join()\nprint(c.n)") == "600");
+    // —— 标准流与 FileObj 属性 ——
+    check("sys.stdin/stdout/stderr 存在",
+          runX("import sys\nprint(hasattr(sys, 'stdin') and hasattr(sys, 'stdout') and hasattr(sys, 'stderr'))") == "True");
+    check("FileObj 属性 closed/name/mode",
+          runX("f = open('/dev/null', 'r')\nprint(f.name, f.mode, f.closed)\nf.close()\nprint(f.closed)") ==
+              "/dev/null r False\nTrue");
+    check("EOFError 异常类注册",
+          runX("try:\n    raise EOFError('x')\nexcept EOFError:\n    print('caught')") == "caught");
+    check("EOFError 是 Exception 子类",
+          runX("try:\n    raise EOFError('x')\nexcept Exception:\n    print('caught')") == "caught");
 }
 
 // ---------- 报错友好提示 ----------

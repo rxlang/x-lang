@@ -264,9 +264,12 @@ def add_method(rows: dict, ty: str, sig: str, desc: str):
 # (key, usage, brief) —— usage 带模块前缀；仅位置参数可选参数从前往后连续传
 MODULE_ROWS = [
     # ---- sys ----
-    ("sys.argv", "sys.argv", "程序参数列表，argv[0] 为脚本路径"),
+    ("sys.argv", "sys.argv", "程序参数列表，argv[0] 为脚本路径（stdin 脚本为 <stdin>）"),
     ("sys.platform", "sys.platform", "平台字符串（linux / macos / windows / unknown）"),
     ("sys.version", "sys.version", "版本字符串"),
+    ("sys.stdin", "sys.stdin", "标准输入的 file 对象（read/readline/readlines/isatty/closed）"),
+    ("sys.stdout", "sys.stdout", "标准输出的 file 对象（write/flush/isatty/closed）"),
+    ("sys.stderr", "sys.stderr", "标准错误的 file 对象（write/flush/isatty/closed）"),
     ("sys.exit", "sys.exit([code])", "以指定退出码结束进程"),
     # ---- os ----
     ("os.getcwd", "os.getcwd()", "当前工作目录"),

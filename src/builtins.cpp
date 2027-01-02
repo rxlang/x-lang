@@ -812,14 +812,23 @@ void registerBuiltins(VM& vm) {
         f->mode = mode;
         return Value(f);
     });
-    vm.registerBuiltin("input", [](VM&, CallArgs& a) -> Value {
+    vm.registerBuiltin("input", [](VM& vm2, CallArgs& a) -> Value {
         if (!a.pos.empty()) {
             fputs(strValue(a.pos[0]).c_str(), stdout);
             fflush(stdout);
         }
         std::string line;
         int c;
-        while ((c = fgetc(stdin)) != EOF && c != '\n') line += (char)c;
+        bool got = false;
+        while ((c = fgetc(stdin)) != EOF) {
+            got = true;
+            if (c == '\n') break;
+            line += (char)c;
+        }
+        // 纯 EOF（没有读到任何字符）→ EOFError（Python 风格）
+        // 读到部分内容但 EOF（管道无尾换行）→ 返回已读内容
+        if (!got && line.empty())
+            vm2.runtimeError("EOFError: EOF when reading a line");
         return Value(new StrObj(line));
     });
     // locals(): 当前帧的局部变量快照（按变量名）
@@ -1082,6 +1091,27 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
 #endif
             )));
         setMod(m, "version", Value(new StrObj("x-lang 1.0")));
+        // stdin / stdout / stderr：FileObj 包装标准流（owned=false 不 fclose）
+        {
+            auto* si = new FileObj();
+            si->fp = stdin;
+            si->path = "<stdin>";
+            si->mode = "r";
+            si->owned = false;
+            setMod(m, "stdin", Value(si));
+            auto* so = new FileObj();
+            so->fp = stdout;
+            so->path = "<stdout>";
+            so->mode = "w";
+            so->owned = false;
+            setMod(m, "stdout", Value(so));
+            auto* se = new FileObj();
+            se->fp = stderr;
+            se->path = "<stderr>";
+            se->mode = "w";
+            se->owned = false;
+            setMod(m, "stderr", Value(se));
+        }
         vm.registerBuiltinInModule(m, "exit", [](VM&, CallArgs& a) -> Value {
             int code = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
             exit(code);

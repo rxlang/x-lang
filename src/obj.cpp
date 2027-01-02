@@ -5,6 +5,7 @@
 #include <cmath>
 #include <regex>
 #include <algorithm>
+#include <unistd.h>   // isatty / fileno
 
 namespace lax {
 
@@ -2600,6 +2601,11 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
             fseek(f->fp, (long)off, whence);
             return Value((int64_t)ftell(f->fp));
         }},
+        {"isatty", [](VM&, Value self, CallArgs&) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->closed || !f->fp) return Value(false);
+            return Value(isatty(fileno(f->fp)) != 0);
+        }},
         {"__iter__", [](VM&, Value self, CallArgs&) -> Value {
             auto* it = new IteratorObj(IteratorObj::ListIt);
             it->src = self;
@@ -4395,6 +4401,13 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             if (it != ns->attrs.end()) { out = it->second; return true; }
             return false;
         }
+        case ObjType::File: {
+            auto* f = static_cast<FileObj*>(o);
+            if (name == "closed") { out = Value(f->closed); return true; }
+            if (name == "name") { out = Value(makeStr(f->path)); return true; }
+            if (name == "mode") { out = Value(makeStr(f->mode)); return true; }
+            break;   // 属性没命中 → 落到尾部方法表回退（read/write/isatty 等）
+        }
         case ObjType::Token: {
             auto* t = static_cast<TokenObj*>(o);
             if (name == "type") { out = Value(makeStr(t->type)); return true; }
@@ -6111,6 +6124,7 @@ static const ExcClsDef kExcClasses[] = {
     {"IOError", "OSError"},
     {"ImportError", "Exception"},
     {"StopIteration", "Exception"},
+    {"EOFError", "Exception"},
     {"KeyboardInterrupt", "Exception"},
     {"SystemExit", "Exception"},
 };

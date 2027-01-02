@@ -66,19 +66,20 @@ inline const Item ITEMS[] = {
     },
     {
         "run",
-        "xen run [file.x|脚本名] [--ext so] [--no-opt] [--no-jit|--jit] [--jit-threshold N] [--trace] [--] [args...]",
-        "编译并运行脚本（VM + JIT）",
+        "xen run [file.x|-|脚本名] [--ext so] [--no-opt] [--no-jit|--jit] [--jit-threshold N] [--trace] [--] [args...]",
+        "编译并运行脚本（VM + JIT）；- 从 stdin 读脚本",
         1,
         R"HELP(xen run — 编译并运行
 
 用法:
   xen run <file.x> [--ext so] [--no-opt] [--no-jit|--jit] [--jit-threshold N] [--trace] [--] [args...]
+  xen run - [args...]            从 stdin 读取脚本源码（管道 / 重定向）
   xen run <目录>                 读该目录 x.json / x.mod.json 的 entry
   xen run                        等价于 xen run .（当前项目入口）
   xen run <脚本名> [args...]     命中当前项目 x.json 的 scripts
 
 参数:
-  <file.x> / <目录>  脚本路径或项目目录；省略用当前目录清单 entry
+  <file.x> / <目录> / -  脚本路径、项目目录或 stdin；省略用当前目录清单 entry
   --ext <so>         加载 C/C++ 扩展动态库，可多次指定
   --no-opt           关闭编译优化
   --no-jit           禁用 JIT，纯解释执行（--jit 强制开启，默认开启）
@@ -86,18 +87,25 @@ inline const Item ITEMS[] = {
   --trace            执行跟踪，指令级信息打印到 stderr
   --                 之后的全部参数作为程序参数，不再当选项解析
 
+标准输入: 传 `-` 时从 stdin 读全部脚本源码（不经缓存，每次实时编译）。
+脚本内 `import sys` 后 `sys.stdin` / `sys.stdout` / `sys.stderr` 是
+标准流的 file 对象（read / readline / readlines / write / isatty / closed）。
+`input()` 从 stdin 读一行；纯 EOF 抛 EOFError，管道无尾换行返回已读内容。
+
 行为: 编译目标（含其 import 的模块）为 IR v4；读项目 x.json 的 registry 段
 焊入项目注册表种子；加载扩展；VM 执行。import 解析顺序：内置模块 → 内嵌包
 → 项目源码 → 项目 .x/module/ → 全局 $X_HOME/module/。
 
 缓存: 编译产物存源码旁 _x_/<entry>.e（格式 XECCH + 源码指纹 + IR），入口及
-依赖的路径/mtime/size 全命中才复用；删除 _x_/ 强制重编。
+依赖的路径/mtime/size 全命中才复用；删除 _x_/ 强制重编。stdin 源码不走缓存。
 
 示例:
   xen run tests/full_test.x
   xen run app.x --port 8080       # --port 作为程序参数传入
   xen run app.x --ext ./mathx.so
-  xen run hello                   # 项目 scripts["hello"])HELP"
+  xen run hello                   # 项目 scripts["hello"]
+  echo 'print(42)' | xen run -    # 从管道执行
+  xen run - < script.x            # 从重定向执行)HELP"
     },
     {
         "ast",
@@ -1873,6 +1881,30 @@ append / extend / insert / remove / pop 等列表风格的原地修改方法。
       content = f.read()
 
 相关: open（打开文件）、file.read / file.write / file.readline。)HELP"
+    },
+    {
+        "file.isatty",
+        "f.isatty() -> bool",
+        "判断文件是否连接到终端（TTY）；管道/重定向/文件返回 False",
+        0,
+        R"HELP(file.isatty — 判断是否终端
+
+用法:
+  f.isatty() -> bool
+
+说明: 返回文件对象是否连接到交互式终端（TTY）。
+文件、管道、重定向都返回 False；终端（键盘输入）返回 True。
+典型用途：判断 stdin 是否交互式，决定是否打印提示/进度条。
+sys.stdin / sys.stdout / sys.stderr 同样支持此方法。
+
+示例:
+  import sys
+  if sys.stdin.isatty():
+      name = input("Your name: ")
+  else:
+      name = sys.stdin.read().strip()
+
+相关: sys.stdin / sys.stdout / sys.stderr、file.close。)HELP"
     },
 
 // 三内置原生库的全部函数签名：展开进同一张表，供 xen help <模块.函数> 与参数错误共同查询。

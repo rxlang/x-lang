@@ -13,7 +13,7 @@
 inline const char kD_input[] = R"HELP(用法:
   input([prompt]) -> str
 
-向 stdout 输出可选提示，从 stdin 读取一行并返回（去掉行尾换行）。)HELP";
+向 stdout 输出可选提示，从 stdin 读取一行并返回（去掉行尾换行）。纯 EOF（没有读到任何字符）抛 `EOFError`；管道无尾换行时返回已读内容。)HELP";
 inline const char kD_open[] = R"HELP(用法:
   open(path, mode="r") -> file
 
@@ -423,7 +423,7 @@ inline const char kD_print[] = R"HELP(用法:
     X("incremental.plan", "incremental.plan(...)", "同 buildgraph.plan（别名模块）", nullptr) \
     X("incremental.prune", "incremental.prune(ledger=...)", "同 buildgraph.prune（别名模块）", nullptr) \
     X("incremental.xcache_build_id", "incremental.xcache_build_id()", "同 buildgraph.xcache_build_id（别名模块）", nullptr) \
-    X("input", "input([prompt]) -> str", "向 stdout 输出可选提示，从 stdin 读取一行并返回（去掉行尾换行）", kD_input) \
+    X("input", "input([prompt]) -> str", "向 stdout 输出可选提示，从 stdin 读取一行并返回（去掉行尾换行）。纯 EOF（没有读到任何字符）抛 EOFError；管道无尾换行时返回已读内容", kD_input) \
     X("int", "int(x)", "转整数；支持整数、浮点、布尔、数字字符串", nullptr) \
     X("int.bit_length", "int.bit_length()", "二进制位数", nullptr) \
     X("int.to_bytes", "int.to_bytes(length[, byteorder])", "转字节序列", nullptr) \
@@ -747,9 +747,12 @@ inline const char kD_print[] = R"HELP(用法:
     X("struct.pack", "struct.pack(fmt, ...)", "按格式串打包为 bytes", nullptr) \
     X("struct.unpack", "struct.unpack(fmt, buffer)", "按格式串解包为列表", nullptr) \
     X("sum", "sum(iterable[, start])", "求和", nullptr) \
-    X("sys.argv", "sys.argv", "程序参数列表，argv[0] 为脚本路径", nullptr) \
+    X("sys.argv", "sys.argv", "程序参数列表，argv[0] 为脚本路径（stdin 脚本为 <stdin>）", nullptr) \
     X("sys.exit", "sys.exit([code])", "以指定退出码结束进程", nullptr) \
     X("sys.platform", "sys.platform", "平台字符串（linux / macos / windows / unknown）", nullptr) \
+    X("sys.stderr", "sys.stderr", "标准错误的 file 对象（write/flush/isatty/closed）", nullptr) \
+    X("sys.stdin", "sys.stdin", "标准输入的 file 对象（read/readline/readlines/isatty/closed）", nullptr) \
+    X("sys.stdout", "sys.stdout", "标准输出的 file 对象（write/flush/isatty/closed）", nullptr) \
     X("sys.version", "sys.version", "版本字符串", nullptr) \
     X("task.done", "task.done()", "任务是否已完成", nullptr) \
     X("task.join", "task.join()", "等待任务完成并返回结果（子线程异常在此重抛）", nullptr) \
