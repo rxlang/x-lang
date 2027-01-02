@@ -288,11 +288,29 @@ static void printSourceContext(const lax::XError& e) {
     printSourceLine(e.filename, e.line, e.col, true);
 }
 
+// 读出错行原文（供报错提示按行首词精修归因）；读不到返回空串
+static std::string readSrcLine(const std::string& filename, int targetLine) {
+    if (filename.empty() || targetLine <= 0) return "";
+    std::ifstream f(filename);
+    if (!f) return "";
+    std::string line;
+    int ln = 0;
+    while (std::getline(f, line)) {
+        ++ln;
+        if (ln == targetLine) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return line;
+        }
+    }
+    return "";
+}
+
 static void printRuntimeError(VM& vm, const char* kind, const std::string& msg) {
     std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
     fprintf(stderr, "%s%s%s: %s\n",
             col(stderr, cli_style::RED), kind, col(stderr, cli_style::RESET), msg.c_str());
-    printErrorTip(stderr, msg, nullptr, &vm);
+    printErrorTip(stderr, msg, nullptr, &vm,
+                  readSrcLine(vm.lastErrorFile, vm.lastErrorLine));
     printSourceLine(vm.lastErrorFile, vm.lastErrorLine, vm.lastErrorCol,
                     vm.lastErrorCol > 0, vm.lastErrorSpan);
     if (!bt.empty()) fprintf(stderr, "%s回溯 (最近调用在上):%s\n%s",
@@ -373,7 +391,8 @@ static void compileOrDie(const std::string& file, bool noOpt, bool exportMode, I
         out = compileWithCache(file, noOpt, exportMode);
     } catch (XError& e) {
         cli_style::cerr("%s\n", e.what());
-        printErrorTip(stderr, e.what(), "SyntaxError");
+        printErrorTip(stderr, e.what(), "SyntaxError", nullptr,
+                      readSrcLine(e.filename, e.line));
         printSourceContext(e);
         if (!e.via.empty())
             fprintf(stderr, "  （该文件由 %s 导入）\n", e.via.c_str());

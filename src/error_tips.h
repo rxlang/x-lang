@@ -25,11 +25,12 @@ std::string tipFill(const std::string& tmpl,
 // 查 kTips 表生成提示文案；无命中返回空串。
 // kindHint: 消息自身没有「XXXError: 」前缀时的类别（编译错误传 "SyntaxError"）。
 // vm: 非空时启用动态检测（NameError 名是否为内置方法名等）。
+// errLine: 出错行原文（可空），供动态提示按行首词等上下文精修归因。
 std::string errorTipFor(const std::string& msg, const char* kindHint = nullptr,
-                        VM* vm = nullptr);
+                        VM* vm = nullptr, const std::string& errLine = "");
 
 // 打印提示行（"  ↳ 提示: ..."）；无提示时不输出任何内容。
 void printErrorTip(FILE* f, const std::string& msg, const char* kindHint = nullptr,
-                   VM* vm = nullptr);
+                   VM* vm = nullptr, const std::string& errLine = "");
 
 }  // namespace lax

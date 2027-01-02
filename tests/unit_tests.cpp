@@ -192,12 +192,12 @@ static void testErrorTips() {
     // 用户例 1：类型类边界（模板填充）
     check("Functor 提示（用户例 1）",
           errorTipFor("TypeError: Meters 未实现 map（不是 Functor）") ==
-              "名义新类型不是容器，单位安全靠 Meters(-x.value)，别 fmap 它");
+              "Meters 是名义新类型、不是容器，别 fmap；取底层值手写 Meters(-x.value)");
     // 用户例 2：import-kind（双同名占位提取 + 模板填充）
     check("import-kind 提示（用户例 2）",
           errorTipFor("ImportError: import class 无法导入模块 'app' 的 'ref'"
                       "（它是 func，不是 class 声明）") ==
-              "kind 写错了，改成 import func app.ref");
+              "kind 是导入筛选器：改成 import func app.ref");
     {
         VM vm;
         // 用户例 3：NameError + 内置方法名 → 动态管道提示
@@ -207,6 +207,9 @@ static void testErrorTips() {
         // NameError + 类别名 → 动态 from * 提示
         std::string t = errorTipFor("NameError: 名 'App' 未定义", nullptr, &vm);
         check("NameError 类别名提示", t.find("import class app.App") != std::string::npos);
+        check("NameError then_ 提示",
+              errorTipFor("NameError: 名 'then_' 未定义", nullptr, &vm)
+                  .find("Monad.then_") != std::string::npos);
     }
     // 模块裸名 → 别名动态映射
     check("模块裸名提示",
@@ -214,13 +217,59 @@ static void testErrorTips() {
               .find("import class app.App") != std::string::npos);
     check("普通 AttributeError 不提示",
           errorTipFor("AttributeError: 'int' 没有属性 'foo'").empty());
-    // 语法错误按 token 动态（消息自带 "file:line:col: " 前缀）
+    // satisfies 被换行拆开：tok 是无辜的类型名，提示要归因到中缀运算符边界
+    check("中缀拆行归因（用户打磨场景）",
+          errorTipFor("x.x:2:11: 期望语句结束（换行），但得到 'int'", "SyntaxError")
+              .find("中缀运算符") != std::string::npos);
+    // 行首词是中缀运算符 → 精准点名（出错行原文参与归因）
+    check("行首词精准归因",
+          errorTipFor("x.x:2:11: 期望语句结束（换行），但得到 'int'", "SyntaxError",
+                      nullptr, "satisfies int")
+              .find("这一行以 `satisfies` 开头") != std::string::npos);
+    // satisfies 出现在句首：直接点破运算符边界
+    check("中缀句首提示",
+          errorTipFor("x.x:1:1: 期望语句结束（换行），但得到 'satisfies'", "SyntaxError")
+              .find("中缀运算符") != std::string::npos);
+    // 表达式被符号截断
+    check("表达式截断提示",
+          errorTipFor("x.x:1:9: 期望语句结束（换行），但得到 '+'", "SyntaxError")
+              .find("表达式") != std::string::npos);
+    // 块分支 / 装饰器场景
     check("块表达式一行提示",
           errorTipFor("/tmp/t4.x:1:16: 期望语句结束（换行），但得到 'elif'", "SyntaxError")
-              .find("换行缩进") != std::string::npos);
+              .find("同列") != std::string::npos);
     check("装饰器同行提示",
           errorTipFor("x.x:4:17: 期望语句结束（换行），但得到 'v'", "SyntaxError")
               .find("独占一行") != std::string::npos);
+    // 行首 @ → 注解/装饰器精准归因
+    check("行首 @ 精准归因",
+          errorTipFor("x.x:4:17: 期望语句结束（换行），但得到 'v'", "SyntaxError",
+                      nullptr, "    @W(tag=\"n\") v = 7")
+              .find("分成两行") != std::string::npos);
+    // 表达式被换行截断（另一条词法消息）
+    check("换行截断提示",
+          errorTipFor("x.x:1:9: 意外的符号 '<换行>'", "SyntaxError").find("截断") !=
+              std::string::npos);
+    // as / satisfies 语义
+    check("satisfies 只检查提示",
+          errorTipFor("TypeError: 值 42 不满足类型 'str'").find("只检查") != std::string::npos);
+    check("as 转换失败提示",
+          errorTipFor("TypeError: 值 42 不能断言为类型 'dict'").find("satisfies") !=
+              std::string::npos);
+    check("类型起始符号提示",
+          errorTipFor("x.x:1:1: 意外的类型起始符号 ''", "SyntaxError").find("类型") !=
+              std::string::npos);
+    // 边界速查里的高频
+    check("缩进不匹配提示",
+          errorTipFor("x.x:2:1: 缩进不匹配：期望 0 空格，得到 2 空格", "SyntaxError")
+              .find("同列") != std::string::npos);
+    check("watch source 提示",
+          errorTipFor("watch 目前支持 ref/computed 作为 source").find("watch_effect") !=
+              std::string::npos);
+    check("by 路径提示",
+          errorTipFor("x.x:1:1: by 后只能是 self.字段 路径（如 class C(Base) by self.g）",
+                      "SyntaxError")
+              .find("self.g") != std::string::npos);
     // 表驱动：未命中不输出
     check("未命中返回空", errorTipFor("ValueError: 随便").empty());
     // 模板工具
