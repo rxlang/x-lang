@@ -26,7 +26,7 @@ x-lang 的对外接口分为四层：
 |------|------|------|
 | 命令行 | [CLI.md](CLI.md) | `xen run/ast/build/init/pack/install/update/cmd` 语法、选项、退出码 |
 | 包机制 | [PACKAGES.md](PACKAGES.md) | 清单格式、导出面与 import 2、`.xe` 容器、安装布局、解析顺序、`_x_` 缓存 |
-| 语言 | [LANGUAGE.md](LANGUAGE.md) | 词法、数据类型、运算符、表达式、语句、函数、类、类型系统、并发 |
+| 语言 | [LANGUAGE.md](LANGUAGE.md) | 词法、数据类型、运算符、表达式、语句、函数、类、类型系统、并发、表达式化语法与声明式特性（第 11 节） |
 | 内置 | [BUILTINS.md](BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
 | 标准库 | [STDLIB.md](STDLIB.md) | 45 个内置模块名的函数与常量（43 个顶层 + `os.path`/`urllib.parse` 2 个子模块名；含满血标准库、能力层与内嵌原生库 `fiso`/`socket`/`openssl`） |
 | 类型方法 | [TYPES.md](TYPES.md) | str / list / dict / set / 数值 / 文件 / 通道 / 正则等方法 |
@@ -80,6 +80,7 @@ xen version
 内嵌原生库：`fiso`、`socket`、`openssl`（与 `xen` 一体编译，无需 `xen add`）
 
 合计 45 个模块名 = 43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名。
+另：**`app`（Vue 风格响应式原语）属于语言内核模块**，不计入上述 45 个标准库模块名，详见 [STDLIB.md · 38](STDLIB.md#38-app--vue-风格响应式原语语言内核)。
 
 ## 约定
 

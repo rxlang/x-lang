@@ -44,6 +44,24 @@ class Loud(Speakable) by self.sp:
 l = Loud(Speaker("B"))
 assert l.speak("eve") == "LOUD eve"
 
+# 委托字段尚未初始化时读取缺失属性（观察器惰性初始化）不得自引用递归
+class Obs:
+    def __init__(self):
+        self.log = []
+    n = 0:
+        didSet(old):
+            self.log.append(str(old) + "->" + str(self.n))
+
+class ObsProxy(Obs) by self.helper:
+    def __init__(self):
+        Obs.__init__(self)
+        self.helper = Speaker("H")
+
+op = ObsProxy()
+op.n = 1
+assert op.n == 1 and op.log == ["0->1"], str(op.log)
+assert op.speak("x") == "H: hi x", op.speak("x")
+
 # 接收者调用（UFCS：顶层函数按 obj.f(x) 调用，obj 作首参）
 def shout(s, n):
     return s.upper() + "!" * n

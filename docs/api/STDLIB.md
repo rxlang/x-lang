@@ -679,31 +679,32 @@ import urllib.parse              # urllib.parse.quote()
 
 ## 38. `app` — Vue 风格响应式原语（语言内核）
 
-`app` 是语言内核自带的响应式模块（原生实现，非标准库包），提供 Vue 风格的
-响应式状态、副作用订阅与组件模板渲染。语法语义详见
-[语言参考 · 第 11.8 节](LANGUAGE.md#118-vue-响应式原语语言内核-app-模块)。
+`app` 是语言内核自带的响应式模块（原生类 + 实例属性分发实现，**非标准库包**，不计入 45 个内置模块名），提供 Vue 风格响应式状态、副作用订阅与组件模板渲染。语法语义与边界详见 [语言参考 · 第 11.8 节](LANGUAGE.md#118-vue-响应式原语语言内核-app-模块)。
 
 ```python
-import app            # 或 import class app.*（通配导入全部公开符号）
+import class app.*    # 通配导入全部公开符号（跳过 '_' 开头），含函数与类
 ```
 
 | 符号 | 签名 | 说明 |
 |------|------|------|
-| `ref` | `ref(v) -> Ref` | 响应式引用：读 `r.value` 追踪、写触发订阅者 |
-| `reactive` | `reactive(dict) -> Reactive` | 响应式代理：键级追踪/触发，点号与下标等价 |
-| `computed` | `computed(fn) -> Computed` | 惰性计算属性：脏检查 + 级联触发 |
-| `watch` | `watch(src, cb)` | 订阅 ref/computed/reactive 键变化，`cb(nv, ov)` |
-| `watch_effect` / `watchEffect` | `watch_effect(fn)` | 立即执行一次并订阅期间读到的所有依赖 |
-| `define_model` / `defineModel` | `define_model(init) -> Ref` | 组件双向绑定模型（带 `is_model` 标记，配合模板 `v-model`） |
-| `create_app` / `createApp` | `create_app(component) -> App` | `component = {"setup": fn, "template": str, "components": {...}, "data": {...}}` |
+| `ref` | `ref(v) -> Ref` | 响应式引用（类名 `VueRef`）：读 `r.value` 追踪、写触发订阅者 |
+| `reactive` | `reactive(dict) -> Reactive` | 响应式代理（类名 `VueReactive`）：键级追踪/触发，点号与下标等价 |
+| `computed` | `computed(fn) -> Computed` | 惰性计算属性（类名 `VueComputed`）：脏检查 + 级联触发 |
+| `watch` | `watch(src, cb) -> stop()` | 订阅 **ref/computed** 变化，`cb(nv, ov)`；返回取消订阅函数 |
+| `watch_effect` / `watchEffect` | `watch_effect(fn) -> stop()` | 立即执行一次并订阅期间读到的所有依赖；返回取消订阅函数 |
+| `define_model` / `defineModel` | `define_model(init) -> Ref` | 组件双向绑定模型（带 `is_model` 标记的 ref，配合模板 `v-model`） |
+| `create_app` / `createApp` | `create_app(component) -> App` | `component = {"setup": fn, "template": str, "components": {...}, "data": {...}}`；`setup` 须为具名函数或 lambda |
 | `h` | `h(tag, props=None, children=None) -> VNode` | 渲染函数 |
+| `is_ref` | `is_ref(v) -> bool` | 判断 ref/computed 类响应值 |
 | `next_tick` | `next_tick()` | 占位（当前实现为同步刷新模型） |
+
+模块还公开类 `Ref`、`Computed`、`Reactive`、`VNode`、`App`（实际类名 `VueRef` / `VueComputed` / `VueReactive` / `VNode` / `VueApp`），可直接用于 `isinstance`。`app.__all__` 列出 13 个公开函数名。
 
 ### App 实例
 
 | 成员 | 说明 |
 |------|------|
-| `app.mount(target)` | 渲染组件树并挂载，返回根 VNode；`setup()` 只执行一次（结果缓存在 app 上） |
+| `app.mount(target)` | 渲染组件树并挂载，返回根 VNode；`target` 仅作挂载点标注（如 `"#"`），`setup()` 只执行一次（结果按 tag 缓存在 app 上） |
 | `app.html` | 当前渲染的 HTML 字符串（每次响应式更新后刷新） |
 | `app.tree` | 当前根 VNode |
 | `app.force_update()` | 强制重渲染 |
@@ -716,15 +717,14 @@ import app            # 或 import class app.*（通配导入全部公开符号�
 | `node.fire(event, ...)` | 同步派发事件（调用 `on_<event>` 处理器并刷新所属 app 视图） |
 | `node.html` | 序列化为 HTML |
 
-模板支持：`{{ expr }}` 插值、`:attr` / `v-bind:attr` 动态绑定、`@evt` / `v-on:evt`
-事件监听（表达式允许赋值）、`v-bind`（对象展开，动态绑定多个值）、`v-if`、
-`v-for="x in xs"`（含 `(k, v) in dict`）、`v-model`（原生元素 / 组件级双向）、
-组件标签（`components` 字典 + 子 `setup()`）。
+模板支持：`{{ expr }}` 插值（表达式求值 + HTML 转义；ref 需写 `.value`）、`:attr` / `v-bind:attr` 动态绑定、`@evt` / `v-on:evt` 事件监听（表达式按 exec 模式编译，允许赋值）、`v-bind`（对象展开，动态绑定多个值）、`v-if`、`v-for="x in xs"`（含 `(k, v) in dict` 与 `(idx, item) in list`）、`v-model`（原生元素 / 组件级双向）、组件标签（`components` 字典 + 子 `setup()`）、`<!-- 注释 -->` 与自闭合标签。
 
-### 响应式约定
+### 响应式与模板约定
 
-- 依赖追踪在**读取**时进行：`ref.value` / `reactive.key` / `computed.value` / 模板插值；
-- 写入触发订阅者：`ref.value = v`、`reactive.key = v`、computed 脏级联；
-- 组件 `v-model` 与 `define_model()` 双向 wire：初值取父目标当前值，
-  写回前值相等短路（不会形成 fwd/back 回环）；
-- `setup()` 返回字典作为模板作用域（ref/computed/函数均可直接引用）。
+- 依赖追踪在**读取**时进行：`ref.value` / `reactive.key` / `computed.value` / 模板插值与属性绑定；写入触发订阅者并按依赖键同步刷新所属 app。
+- `watch` 的 source **只支持 ref/computed**，传 reactive 字典抛 `watch 目前支持 ref/computed 作为 source`；`watch` 与 `watch_effect` 均返回 `stop()` 用于取消订阅。
+- 组件 `v-model` 与 `define_model()` 双向 wire：初值取父目标当前值，写回前值相等短路（不会形成 fwd/back 回环），同一 `(modelRef, parentTarget)` 只 wire 一次；子 `setup()` 必须提供 `define_model()` ref、父目标必须是 ref/computed，否则抛错。
+- 组件暂无 props 机制（数据经 `setup` 闭包或共享 ref 传递）；同 tag 组件在同一 app 内共享 `setup` 绑定缓存。
+- 同节点 `v-if` 与 `v-for`：`v-if` 先求值（不能引用循环变量），为真后再展开 `v-for`；迭代目标必须是 `list` 或 `dict`。
+- `v-bind` 对象展开先于单个属性应用；`on_*` 属性为事件处理器，不出现在 HTML；`input` / `br` / `img` / `hr` 输出为 void 标签。
+- `setup()` 返回字典作为模板作用域（ref/computed/函数均可直接引用）；字典字面量中的多行模板串需要显式 `+` 拼接。

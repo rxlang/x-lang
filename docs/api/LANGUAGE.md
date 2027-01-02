@@ -898,32 +898,46 @@ class Timer:
 ## 11. 表达式化语法与声明式特性
 
 本节是 Swift / Kotlin / Ruby / F# / Vue 风格特性在 x-lang 中的特化映射：
-尽量保留原始语法与语义，落地点都是语言内核（非标准库包）。
+尽量保留原始语法与语义，落地点都是**语言内核**（词法器、解析器、编译器、VM、内建模块），
+而非标准库包。相关用法可查 `xen help unless` / `pipe` / `extension` / `functype` / `app`。
 
 ### 11.1 块表达式：if / when / try 都能返回值
 
-`if`、`when`（`match` 的别名）、`try` 作为**表达式**时取分支最后一个表达式语句的值：
+`if`、`when`（`match` 的别名）、`try` 作为**表达式**时，取所执行分支的**最后一个表达式语句**的值（访问器与块表达式通用该约定：`ExprStmt` 隐式变为 `return`；显式 `return` 保持不变）。
 
 ```python
 x = if n > 0:
-        "positive"
+        a = 10
+        a * 2              # 值 = 20（分支最后一个表达式语句）
+    elif n == 0:
+        0
     else:
-        "non-positive"
+        -1
 
-grade = when score:
-            90: "A"
-            80: "B"
-            else: "C"       # else 分支（也可用 _）
+grade = when score:        # when 表达式的分支必须用 case 前缀
+    case 90:
+        "A"
+    case 80:
+        "B"
+    case _:
+        "C"
 
 safe = try:
            int(s)
        except ValueError:
            0
+       else:
+           "ok"
+       finally:
+           cleanup()
 ```
 
-注意：块表达式只在语句级可用（括号内的缩进块会被当作普通缩进处理）；
-单行三元 `a if c else b` 仍然可用，且 `a if c` 缺 `else` 的形式会被解析为
-后缀条件语句（见 11.2）。
+规则与边界：
+
+- `if` 块表达式支持 `elif` 链与可选 `else`；所有分支都未命中且无 `else` 时值为 `None`。
+- `when` 表达式**每个分支必须以 `case` 开头**（可带 `if` guard、`as` 绑定、`|` 或模式、通配符 `_`），且至少需要一个 `case`；不写 `case` 会编译报错（`期望块结束，但得到 …`）。`when` 与 `match` 共用模式语义：**精确匹配**（`case 90:` 只匹配 90，不匹配 95）。语句形式的 `when subj:` / `match subj:` 同样要求 `case` 前缀。
+- `try` 表达式必须至少有一个 `except` 或 `finally`；`except E as e:` 绑定异常变量，`else:` 在无异常时执行，`finally:` 总执行；`finally` 不改变表达式结果（结果由 `try` / `except` / `else` 分支决定）。
+- 块表达式只在**语句级**可用（赋值右侧、函数体、return 等位置）；括号内的 INDENT 被抑制，不能写 `(if c: ... else: ...)` 子表达式。单行三元 `a if c else b` 不受影响，且 `a if c` 缺 `else` 会回退为后缀条件语句（见 11.2）。
 
 ### 11.2 后缀修饰符：if / unless / while / until
 
@@ -934,179 +948,295 @@ print("ok") if ready
 launch() unless done          # = if not done: launch()
 tick()   while running
 wait()   until ready          # = while not ready: wait()
+x += 1 if cond1 unless cond2  # 多个后缀可串联（先 cond1，再 cond2）
 ```
 
-`unless` / `until` 也可作普通语句关键字使用（`unless cond:` / `until cond:`）。
+- `unless` / `until` 也可作普通语句关键字：`unless cond:` / `until cond:` + 缩进块；`unless` 支持 `else:`，`until` 不支持 `else`。
+- 后缀修饰的对象是**单条简单语句**（可含分号序列），不支持直接修饰 `if:` / `for:` 等复合块。
+- 与三元表达式消歧：语句顶层 `a if c` 缺 `else` 时留给后缀修饰符；带 `else` 则按三元条件表达式 `a if c else b` 解析。推导式等上下文禁用三元与块表达式。
 
 ### 11.3 管道运算符 `|>` 与 `_` 占位
 
-`x |> f` 把 `x` 作为参数传给 `f`；`Call` 目标追加为**最后一个位置参数**，
-其余目标直接调用。占位符 `_` 表示左侧值（只求值一次）：
+`|>` 是左结合的语法糖，按右侧 AST 形态分三种脱糖（解析期完成，左侧只求值一次）：
+
+| 写法 | 脱糖结果 | 说明 |
+|------|----------|------|
+| `x |> f` | `f(x)` | 右侧是名称/lambda/属性等非调用目标时，左侧作唯一实参 |
+| `x |> f(a, b)` | `f(a, b, x)` | 右侧是调用时，**x 追加为最后一个位置参数**（不是首参） |
+| `x |> _.upper()` | `(lambda _: _.upper())(x)` | 右侧任何位置含 `_` 占位符时包一层 `lambda(_)`，左侧只求值一次 |
 
 ```python
-"  hello " |> strip |> upper          # "HELLO"
-x |> _.upper() |> (_ + "!")           # _ 占位左侧值
-nums |> map(double) |> sum()          # Call 目标：x 追加为尾参
+"  hello " |> strip |> upper        # "HELLO"（strip("  hello ") → upper(...)）
+"abc" |> _.upper() |> (_ + "!")     # "ABC!"
+nums |> sum                         # 正确：sum(nums)
+nums |> reduce(_, 0)                # reduce(_, 0, nums)：x 追加为尾参
 ```
+
+**易错点**：`nums |> sum()` 会脱糖成 `sum()(nums)` 而报错；`x |> add(10)` 是 `add(10, x)` 而非 `add(x, 10)`。需要把管道值放在前面时用 `_` 占位：`x |> (_ + 10)`、`nums |> reduce(_, 0)`。管道表达式后直接写比较运算符时加括号：`assert (x |> f) == y`。
 
 ### 11.4 Swift 属性：计算属性 / 观察器 / 下标 / 属性包装器
 
-类体内支持 Swift 风格属性声明（解析期脱糖为 `__get_<name>` / `__set_<name>` /
-`__will_<name>` / `__did_<name>` 方法，属性读写统一走属性分发）：
+类体内支持 Swift 风格属性声明，解析期经 `desugarClassMembers` 脱糖为普通方法（属性读写统一走属性分发，见 11.6 与 `docs/Achieve/OBJECTS.md`）：
 
 ```python
 class Rect:
-    w: float = 0
-    h: float = 0
+    def __init__(self, w, h):
+        self.w = w
+        self.h = h
 
-    area:                      # 计算属性（只读）
+    area:                      # 只读计算属性 → __get_area
         get:
-            return self.w * self.h
+            self.w * self.h    # 末表达式隐式返回
 
-    name = "":                 # 存储属性 + 观察器
-        willSet(new_value):
-            print("将设为", new_value)
-        didSet:
-            print("已从", oldValue, "改为", self.name)
-
-    subscript(i: int):         # 下标 → __getitem__ / __setitem__
+    name:                      # 读写计算属性 → __get_name / __set_name
         get:
-            return i * 2
+            return "Rect"
         set(v):
-            pass
+            self.label = v
 
-class Service:
-    @Ctx(timeout=30)           # 属性包装器：@包装器() 属性 = 初值
-    conn = "db"                # 读写转发到 Ctx 实例的 wrappedValue
+class Account:
+    def __init__(self):
+        self.log = []
+
+    balance = 0:               # 存储属性 + 观察器（必须有初值）
+        willSet(nv):
+            self.log.append("will:" + str(nv))
+        didSet(old):
+            self.log.append("did:" + str(old))
+
+class Vec:
+    def __init__(self):
+        self.items = [10, 20, 30]
+
+    subscript(i):              # 直接块 = 只读 get → __getitem__
+        self.items[i]
+
+class Bag:
+    def __init__(self):
+        self.data = {}
+    subscript(k):              # get/set 访问器 → __getitem__ / __setitem__
+        get:
+            return self.data.get(k, None)
+        set(v):
+            self.data[k] = v
 ```
 
-- 计算属性 `get` / `set(v)` 均可省略（只写 `set` 的属性读取抛 `AttributeError`）；
-- 观察器属性仍是存储属性（惰性初始化），`willSet` 收新值、`didSet` 里可用 `oldValue`；
-- 属性包装器把字段替换为包装器实例，`obj.field` 的读写转发到 `wrapper.wrappedValue`。
+精确约定：
+
+- 访问器名与脱糖方法：`get` → `__get_<name>`、`set(v)` → `__set_<name>`、`willSet(nv)` → `__will_<name>`、`didSet(old)` → `__did_<name>`；`subscript` → `__getitem__` / `__setitem__`（`set` 方法参数为下标参数 + 访问器参数）。
+- 访问器参数名可自定义，省略时默认值依次为 `set → value`、`willSet → newValue`、`didSet → oldValue`。
+- 访问器体内最后一个 `ExprStmt` 隐式转为 `return`；显式 `return` 不受影响。
+- 只写 `set` 而不写 `get` 的计算属性，读取时抛 `AttributeError`；只读计算属性（只有 `get`）赋值同样会失败。
+- 观察器属性**仍是存储属性**：后端字段为 `self.__<name>_store`，首次读/写时按初值惰性初始化（`if not hasattr(self, "__<name>_store")`）；赋值顺序为 `willSet(new)` → 写后端 → `didSet(old)`；`willSet` / `didSet` 必须提供初值，否则编译报错。
+- 下标两种写法：`subscript(i): get: ... set(v): ...` 访问器块，或 `subscript(i): <直接块>`（等价于只读 `get`），下标只支持 `get` / `set`。
+
+**属性包装器**：字段上的非元数据装饰器（即不属于 `@route` / `@inject` / `@serialize` / `@meta` / `@attr` 的装饰器）被识别为包装器；字段替换为惰性构造的包装器实例，读写转发 `wrapper.wrappedValue`：
+
+```python
+class Upper:
+    def __init__(self, wrappedValue="", tag=""):
+        self.stored = wrappedValue
+        self.tag = tag
+    wrappedValue:
+        get:
+            return self.stored
+        set(v):
+            self.stored = v.upper()
+
+class Config:
+    @Upper(tag="title")        # 脱糖：self.__title_w = Upper(tag="title", wrappedValue="hello")
+    title = "hello"
+
+c = Config()
+c.title                        # "hello"
+c.title = "world"
+c.title                        # "WORLD"（经过包装器 setter）
+c.__title_w.tag                # "title"
+```
+
+- 包装器实例缓存在 `self.__<name>_w`，每个实例只构造一次；初值以关键字参数 `wrappedValue=初值` 传给包装器构造器，因此包装器类需接受 `wrappedValue` 参数（初值由包装器构造器自行裁剪/校验，不经过 `wrappedValue` setter）。
+- **惰性构造发生在首次读**（`__get_<name>`）；若 `__init__` 中首次操作就是写且未先读一次，会因 `self.__<name>_w` 尚未创建而抛 `AttributeError`。处理办法：先读一次触发构造，或不在构造中给包装器字段赋值。
+- 包装器属性可再写显式 `get` / `set(v)` 访问器覆盖默认转发；元数据装饰器不会触发包装器逻辑。
 
 ### 11.5 类委托 `by`
 
-Kotlin / Dart 风格的接口委托：类体尾部的 `by 表达式` 把未实现的方法/属性
-转发给委托对象（委托对象按 `__delegate__` 成员列表解析）：
+Kotlin / Dart 风格的接口委托：类头尾部的 `by <self.字段路径>` 把本类与真实基类链中缺失的成员转发给委托对象。
 
 ```python
-class Greeter:
-    def speak(self):
-        return "hello"
+interface Speakable:
+    def speak(self, name):
+        pass
 
-class Loud implements Speaker by Greeter():
-    # speak() 未实现 → 转发 self.greeter 之类的委托对象
-    greeter = Greeter()
+class Speaker implements Speakable:
+    def __init__(self, tag):
+        self.tag = tag
+    def speak(self, name):
+        return self.tag + ": hi " + name
+
+class Manager(Speakable) by self.sp:     # 括号放基类/接口，尾部 by self.<path>
+    def __init__(self, sp):
+        self.sp = sp
+
+m = Manager(Speaker("A"))
+m.speak("bob")                           # "A: hi bob"
+isinstance(m, Speakable)                 # True
 ```
 
-`implements` 的编译期实现检查对 `by` 委托放行（委托对象上存在同名成员即视为已实现）；
-委托对象自身的属性 getter（如计算属性）同样生效。
+精确约定：
+
+- 语法顺序：`class Name([基类...]) [implements I1, I2] [by self.<路径>]:`；`by` 后**只能是 `self.field` 或 `self.a.b` 路径**，其它表达式在编译期报错（`by 后只能是 self.字段 路径`）。路径被脱糖为类属性 `__delegate__ = ["field", ...]`。
+- 属性查找顺序（`loadAttr`）：① 真实成员（自身实例槽 + 非接口基类链，跳过 `interface` stub）→ ② `__get_<name>` 计算属性 → ③ `__delegate__` 逐段解析 `self.<path>` 并在委托对象上查找同名成员（含委托对象的计算属性 getter）→ ④ 全链回退（含接口默认实现）。
+- 本类显式定义的方法**优先于**委托对象（覆盖语义），如 `class Loud(Speakable) by self.sp:` 中自定义 `speak` 会覆盖委托。
+- 赋值（setter）只查找 `__set_<name>` 与实例属性，**不转发到委托对象**；委托仅作用于读取与方法调用。
+- 委托路径 `self.<path>` 的解析与转发禁止再次进入委托（防止委托字段未初始化时读取缺失属性触发自引用递归）；因此委托对象自身的链式 `by` 不会 cascading 展开。
+- 委托方法中的 `self` 是**委托对象本身**（不是原实例），需要原实例数据时应通过参数传入或在本类覆写。
+- `implements` 的编译期"方法齐全"检查对 `by` 委托放行；`isinstance(m, Speakable)` 取决于类声明的继承/接口关系。
 
 ### 11.6 函数类型可带接收者（UFCS 调用）
 
-带接收者的调用 `receiver.fn(args)` 在 `receiver` 上找不到 `fn` 时回退为
-`fn(receiver, args)`（uniform function call syntax）：
+**UFCS（统一函数调用语法）**：`receiver.fn(args)` 在方法槽（`OP_LOAD_METHOD_SOFT`：类方法 / `extend` 扩展槽 / 内建方法，按整数 uid + 类型 id O(1) 命中）未命中时，回退为顶层函数 `fn(receiver, args)`。方法槽始终优先，因此同名方法与顶层函数互不遮蔽；`*args` 展开路径保持普通方法派发。
 
 ```python
-def shout(s):
-    return s.upper() + "!"
+def shout(s, n):
+    return s.upper() + "!" * n
 
-"hi".shout()          # "HI!" —— str 上没有 shout，回退 shout("hi")
+"hi".shout(3)          # "HI!!!" —— 回退 shout("hi", 3)
 ```
 
-**函数类型注解（含接收者）**与 UFCS 配套，可写在参数、`->` 返回值与 `type` 别名中：
+**函数类型注解**（含 Kotlin 接收者形式）与 UFCS 配套，可写在参数、`->` 返回值与 `type` 别名中：
 
 ```python
-type BinOp = (int, int) -> int          # 规范化为 "(int, int) -> int"
-type StrOp = str.(int) -> string        # Kotlin 接收者函数类型：str.(int) -> string
-type F = fn(int) -> int                 # 显式 fn(...) 前缀（参数标签 name: T 可选）
+type BinOp = (int, int) -> int          # 规范化 "(int, int) -> int"
+type StrOp = str.(int) -> string        # 接收者函数类型，规范化 "str.(int) -> string"
+type F = fn(x: int, y: int) -> int      # 显式 fn(...) 前缀，参数标签 name: T 仅作可读提示
 
 def run(f: str.(int) -> string, s: str, n: int) -> string:
-    return f(s, n)                      # 接收者类型函数值就是普通函数，首参传接收者
+    return f(s, n)                       # 接收者函数值仍是普通函数，首参传接收者
 ```
 
-- 接收者函数类型 `Recv.(A) -> R` 的可调用值 arity 校验为 `1 + len(params)`（即接收者占首参）。
-- 运行时 `satisfies` / `as` / `instanceof` 支持函数类型描述：检查可调用
-  （函数 / BoundMethod / 原生函数 / 带 `__call__` 的实例）并校验普通字节码函数的位置参数个数
-  （默认值、`*args`/`**kwargs` 宽松处理）；非函数值一律不满足。
-- 可与联合、可空组合：`((int) -> int) | None`、`(int) -> (int | str)`（返回联合类型自动加括号）。
+- `__annotations__` 中统一规范化为 `"(A, B) -> R"` / `"Recv.(A) -> R"`，参数标签会被丢弃，`None` 规范为 `null`。参数列表支持尾逗号。
+- `satisfies` / `as` / `instanceof` 对函数类型的检查是**结构化 + arity 检查**：
+  - 可调用值包括普通函数、BoundMethod、原生函数、带 `__call__` 的实例；非可调用值一律不满足。
+  - 普通字节码函数按**位置参数个数**校验：`expected = len(params) + (接收者 ? 1 : 0)`，要求 `minArgs <= expected <= n_params`（`minArgs = n_params - len(defaults)`）。
+  - 默认值、`*args` / `**kwargs` / `FF_KWONLY`、原生函数、BoundMethod、`__call__` 实例采用宽松策略。
+  - **不检查参数与返回值的具体类型标注**（`(int) -> str` 只校验「单参可调用」，传入 `(str) -> int` 也会通过）。
+- 与联合/可空组合时给函数类型加括号避免歧义：`((int) -> int) | None`；返回联合写作 `(int) -> (int | str)`（返回联合自动加括号）。
 
 ### 11.7 类型类：Functor / Applicative / Monad
 
-内建三个接口类与组合子（配合 `implements` + `isinstance` 使用）：
+内建三个**接口类**（`isInterface = true`）与五个组合子，配合 `implements` + `isinstance` 使用：
 
-| 名称 | 约定 | 组合子 |
-|------|------|--------|
-| `Functor` | 实现 `map(f)` | `fmap(f, box)` = `box.map(f)` |
-| `Applicative` | 实现 `ap(other)` | `ap(mf, mv)` = `mf.ap(mv)`；`pure(Cls, v)` = `Cls.pure(v)` 回退 `Cls(v)` |
-| `Monad` | 实现 `bind(f)` | `bind(m, f)` = `m.bind(f)`；`then_(m, f)` = `m.bind(f)`（链式别名） |
+| 接口 | 约定方法 | 组合子 | 实际分发 |
+|------|----------|--------|----------|
+| `Functor` | `map(f)` | `fmap(f, box)` | `box.map(f)` |
+| `Applicative` | `ap(other)` | `ap(mf, mv)` | `mf.ap(mv)` |
+| `Applicative` / `Monad` | 可选 `pure(v)` | `pure(Cls, v)` | `Cls.pure(v)`，否则回退 `Cls(v)` |
+| `Monad` | `bind(f)`、`then(f)` | `bind(m, f)` | `m.bind(f)` |
+| `Monad` | `then(f)` | `Monad.then_(m, f)` | `m.then(f)` |
 
 ```python
 class Box implements Functor, Applicative, Monad:
-    def __init__(self, v): self.v = v
-    def map(self, f):  return Box(f(self.v))
-    def ap(self, other): return Box(self.v(other.v))
-    def bind(self, f): return f(self.v)
+    def __init__(self, v):
+        self.v = v
+    def map(self, f):
+        return Box(f(self.v))
+    def ap(self, other):
+        return Box(self.v(other.v))
+    def bind(self, f):
+        return f(self.v)
+    def then(self, f):
+        return f(self.v)
 
-b = fmap(lambda x: x + 1, Box(1))      # Box(2)
-c = bind(Box(2), lambda x: Box(x * 10))  # Box(20)
+b = fmap(lambda x: x + 1, Box(1))          # Box(2)
+r = bind(Box(5), lambda x: Box(x * 3))     # Box(15)
+r = pure(Box, 7)                           # Box(7)
+r = Monad.then_(Box(1), lambda x: Box(x + 1))
 ```
+
+边界：
+
+- `fmap` / `ap` / `bind` / `pure` 是全局内建函数，`then_` **不是全局名**，要写 `Monad.then_(m, f)`（或自定义类的 `.then`）。
+- 组合子是**结构化方法分发**（`loadAttr` 查方法），只要对象提供对应方法即可工作，不强制 `implements`；但 `isinstance(x, Monad)` 等接口判断依赖 `implements` 声明。
+- `fmap` / `ap` / `bind` / `Monad.then_` / `pure` 均严格要求 2 个位置参数，且 `then_` 走 `then` 方法而非 `bind`。
 
 ### 11.8 Vue 响应式原语（语言内核 `app` 模块）
 
-`app` 是**语言内核自带的响应式原语模块**（原生类 + 实例属性分发实现），
-不是标准库包。`import class app.*` 可把全部公开符号导入当前作用域：
+`app` 是**语言内核自带的响应式原语模块**（原生类 + 实例属性分发实现），不是标准库包，不计入 45 个内置模块名。`import class app.*` 是 Swift / Java static import 风格通配导入：把模块内所有不以 `_` 开头的公开符号导入当前作用域，包括函数与类（`Ref` / `Computed` / `Reactive` / `VNode` / `App` 的实际类名分别为 `VueRef` / `VueComputed` / `VueReactive` / `VNode` / `VueApp`）。
 
 ```python
 import class app.*
 
 n = ref(1)
-d = ref(0)
-d.value = computed(lambda: n.value * 2).value   # 也可以直接 computed(...)
+c = computed(lambda: n.value * 2)
+d = reactive({"count": 0})
+d.count += 1                           # 点号与下标等价：d["count"] += 1
 
-counter = reactive({"count": 0})
-counter.count += 1                    # 点号读写都会追踪/触发
-
-watch(n, lambda nv, ov: print(nv, ov))
-watch_effect(lambda: print("n =", n.value))
+stop = watch(n, lambda nv, ov: print("changed", nv, ov))
+stop2 = watch_effect(lambda: print("n =", n.value))
+stop()                                 # 取消订阅
 ```
 
-组件与模板（`{{expr}}` 插值、`:attr` 绑定、`@event` 监听、`v-if` / `v-for` /
-`v-bind`（对象展开）/ `v-model`、子组件）：
+公开符号（`app.__all__` 共 13 个）：`ref`、`reactive`、`computed`、`watch`、`watch_effect`、`watchEffect`、`create_app`、`createApp`、`define_model`、`defineModel`、`h`、`is_ref`、`next_tick`，以及类 `Ref`、`Computed`、`Reactive`、`VNode`、`App`。
+
+响应式约定：
+
+- **读时追踪、写时触发**：`ref.value`、`reactive.key`、`computed.value`、模板插值与属性绑定在依赖栈内记录依赖；写入时按依赖键同步触发订阅者与所属 app 重渲染。
+- `computed(fn)` 惰性求值 + 脏标记级联；`watch(src, cb)` 的 `src` **只支持 ref / computed**（传 reactive 字典抛 `watch 目前支持 ref/computed 作为 source`），回调收到 `(new, old)`；`watch_effect(fn)` 立即执行一次并收集期间读到的所有依赖。二者都返回 `stop()` 取消函数。
+- `is_ref(v)` 判断 ref/computed 类响应值；`define_model(init)` / `defineModel(init)` 是带 `is_model` 标记的 ref，专供组件级 `v-model`。
+
+**组件与模板**：
 
 ```python
 def make_child():
-    m = define_model("")               # 双向绑定模型（defineModel）
+    m = define_model("")               # 双向绑定模型
     return {"m": m}
 
-app = create_app({
-    "setup": def(): return {"title": ref("start")},
+parent_state = ref("start")
+def make_parent():
+    return {"title": parent_state}
+
+a = create_app({
+    "setup": make_parent,
     "components": {"MyInput": {"setup": make_child,
-                               "template": "<input v-model='m' />"}},
+                               "template": "<input v-model='m' /><span>{{ m.value }}</span>"}},
     "template": "<div><MyInput v-model='title' /></div>",
 })
-tree = app.mount("#")                  # 渲染并挂载，返回根 VNode
-tree.children[0].fire("input", "hi")   # 派发事件 → 响应式更新
-print(app.html)                        # 当前 HTML
+tree = a.mount("#")                     # 渲染挂载，返回根 VNode
+print(a.html)
 ```
 
-- `ref(v)` / `reactive(dict)` / `computed(fn)`：读 `.value`（reactive 读键）时追踪，
-  写时触发订阅者；`computed` 惰性求值、脏检查级联；
-- `watch(src, cb)` / `watch_effect(fn)`：副作用订阅；
-- `v-model` 在原生元素上是 `value` + `on_input`；在组件标签上与 `define_model()` ref
-  双向 wire（初值取父目标当前值，写回前值相等短路，不会形成回环）；
-- `h(tag, props, children)` 渲染函数；`VNode.fire(event, ...)` 同步派发并刷新视图；
-  `app.force_update()` 强制重渲染；`next_tick()` 占位。
+- `create_app(component)` 的 `component` 必须是字典，支持 `setup`、`template`、`components`、`data`；`template` 必填。`setup` 须是**具名函数或 lambda**（字典值里不支持 `def(): ...` 内联语法），返回一个字典作为模板作用域；`setup()` 只执行一次，结果按组件 tag 缓存在 app 上。
+- `app.mount(target)` 的 `target` 参数仅作挂载点标注（如 `"#"`），渲染在内存完成；`app.html` 为当前 HTML，`app.tree` 为根 VNode，`app.force_update()` 强制重渲染，`app.__repr__` 为 `<App>...`。
+- 模板解析（`parseTpl`）：标签名允许字母/数字/`_`/`-`，支持自闭合 `<input ... />` 与 `<!-- 注释 -->`；属性值支持双引号/单引号/无引号；纯空白文本节点被丢弃；文本中的 `{{ expr }}` 按**表达式模式**（`eval`）求值并 HTML 转义后拼接。模板中的 ref 要写 `.value`，否则 `{{ title }}` 会输出 `<VueRef object>`。
+- 指令与绑定：
 
+| 指令/属性 | 语义 |
+|-----------|------|
+| `{{ expr }}` | 文本插值，表达式求值 + HTML 转义 |
+| `:attr` / `v-bind:attr` | 动态绑定单个属性，表达式求值 |
+| `v-bind="obj"` | 对象展开，动态绑定多个属性；先于静态/单个动态属性应用 |
+| `@evt` / `v-on:evt` | 事件监听，写入 VNode 的 `on_<evt>`（不出现在 HTML）；表达式按**exec 模式**编译，允许赋值 |
+| `v-if="expr"` | 为假时节点不渲染；与 `v-for` 同节点时 **v-if 先求值**，不能引用循环变量 |
+| `v-for="x in xs"` | 列表迭代，单变量为元素；`(k, v) in xs` 为 `(索引, 元素)`；字典单变量为 value，`(k, v)` 为 `(键, 值)`；迭代目标必须是 list 或 dict |
+| `v-model="expr"` | 原生元素绑定 `value` + `on_input`；组件标签与子 `define_model()` ref 双向 wire |
+
+- 其他静态属性按原字符串作为 VNode 属性；`input` / `br` / `img` / `hr` 为 void 标签（自闭合输出 ` />`）。
+- 模板表达式使用 **x-lang 语法**（三元写 `a if c else b`，不写 C/JS 的 `c ? a : b`）；普通 `dict` 只能下标 `d["k"]`（不能用 `d.k`），`reactive` 代理才支持点号读键。
+- `@evt` 事件处理器捕获**渲染那一刻的 `RenderCtx` 快照**（含 `v-for` 当轮迭代变量）；持有旧 VNode 调 `fire` 会用旧快照，应从当前 `app.tree` 查找节点。
+- `v-bind="obj"` 的目标必须是 `dict`（ref 需写 `.value`），普通属性绑定 `:attr` / 插值中的 ref 亦需 `.value`。
+- `reactive` 是**键级触发**：`d.key = new_list` 会触发订阅，`d.key.append(...)` 等原地容器变更不会自动通知；需整体写回或改用 `ref(list)` 并写 `items.value = ...`。
+- 组件 `v-model` 要求：子 `setup()` 返回的绑定中必须有一个 `define_model()` ref，父模板中的目标表达式必须是 ref/computed；首次 wire 取父目标当前值初始化子模型，之后双向同步且写回前值相等短路（不会形成 fwd/back 回环）；同一 `(modelRef, parentTarget)` 只 wire 一次。
+- `h(tag, props=None, children=None)` 构建 VNode；`VNode.fire(event, ...)` 同步调用 `on_<event>` 并刷新所属 app；文本节点在 `children` 中是 `str`，递归查找元素 VNode 需按 `tag` 判断并用 `isinstance(node, VNode)` 过滤。
+- `next_tick()` 目前为占位函数（返回 `None`，更新是同步刷新的）；组件暂无 props 机制（数据经 `setup` 闭包或共享 ref 传递）；同一 app 内同 tag 组件共享 `setup` 绑定缓存。
+- 字典字面量中的多行模板串需要显式 `+` 拼接（不支持相邻字符串字面量隐式拼接）。
 
 ### 11.9 类型扩展与名义新类型（extension / extension type）
 
-两种互补形式（`extension` 不是保留关键字，不影响同名标识符）：
+两种互补形式（`extension` 是语句起始的上下文关键字，不是保留字，不影响同名标识符）：
 
 **1. 类型扩展块：`extension Foo:` 或 `extension type Foo:`**
 
-Swift 风格重开已有类型，向类方法表 `cls->methods` 同时注册成员（区别于 `extend` 只写入
-扩展方法槽 `extMethods`）：
+Swift 风格重开已有类型，块内支持 `def` 方法、计算属性 `get`/`set(v)`、下标 `subscript`（复用类体脱糖为 `__get_*` / `__set_*` / `__getitem__`）：
 
 ```python
 extension Point:                      # 或 extension type Point:
@@ -1123,17 +1253,19 @@ extension Point:                      # 或 extension type Point:
         get:
             return self.x if i == 0 else self.y
 
-extension str:                        # 内建类型也可扩展方法（写入扩展方法槽）
+extension str:                        # 内建类型也可扩展方法
     def twice_len(self):
         return len(self) * 2
 ```
 
-- 块内支持 `def` 方法、计算属性 `get`/`set(v)`、下标 `subscript`；不支持新增存储字段。
-- 对同一类型可多次扩展；用户类的方法与计算属性走 `cls->methods`（`cls->isBuiltin` 的内建类只写扩展槽）。
+- `looksLikeExtensionDef()` 在语句起始处识别 `extension [type] <Name> ... :`（深度 0 冒号，遇 `=` / `,` / `;` 或换行则让位给其它语法）。
+- 用户类成员同时写入 `cls->methods`（属性分发可见）与 `extMethods`；`cls->isBuiltin` 的内建类只写扩展槽。
+- 块内只允许 `FunctionDef`（含脱糖出的访问器方法），**不支持新增存储字段**，否则编译报错；对同一类型可多次扩展，同名方法后定义覆盖先定义（与 `extend` 的冲突拒绝策略不同）。
+- 与既有 `extend Type:` 的区别：`extend` 按类型 id 注册到方法槽且拒绝同名覆盖，`extension` 写入类方法表、允许计算属性/下标且后定义覆盖先定义。两者可共存。
 
 **2. 名义新类型：`extension type Name = Underlying`**（Scala 3 opaque type / 值类型包装风格）
 
-与 `type X = T`（纯类型别名，编译期展开、无新运行时类型）不同，它生成一个**独立运行时类** `Name`：
+与 `type X = T`（纯类型别名，编译期展开、无新运行时类型）不同，它生成一个**独立运行时类 `Name`**：
 
 ```python
 extension type Meters = float
@@ -1143,10 +1275,114 @@ m.value                             # 6.0（m.unwrap() 等价）
 Meters(m).value                     # 6.0（传入同类型自动解包，幂等构造）
 isinstance(m, Meters)               # True；isinstance(6.0, Meters) 为 False（类型隔离）
 s = m + Meters(2.0)                 # s 仍是 Meters，s.value == 8.0
-(m + 2).value == 8.0                # 与普通标量混合运算亦可（含反向 __radd__ 等）
+(m + 2).value == 8.0                # 与普通标量混合运算亦可（含反向运算）
 m < 10 and m == 6.0                 # 比较运算直接作用于底层值，返回 bool
 ```
 
-- 算术运算（`+ - * / % ** //` 及对应反向重载）结果重新包装为 `Name`；比较运算不包装。
-- 新类型是真实类，可继续 `extension Meters:` 添加方法与计算属性。
-- 注：一元 `-` 不走运行时 dunder 分派（既有规则），请用 `Meters(-m.value)`。
+- 生成方法集：`__unwrap(self, o)`（同类型解包）、`__init__(self, value)`（幂等解包存入 `self.value`）、`unwrap()`、`__str__` / `__repr__`。
+- 算术运算 `+ - * / % ** //`（及 `__radd__` 等反向重载）：先解包操作数，计算后重新包装为 `Name`；比较运算 `__eq__ __ne__ __lt__ __le__ __gt__ __ge__` 直接比较底层值、不包装结果。
+- 新类型是真实类，可继续 `extension Meters:` 添加方法与计算属性；底层类型可以是内建类型或其它类型名（如 `extension type Tag = str`）。
+- 边界：一元 `-` 不走运行时 dunder 分派（既有规则），请用 `Meters(-m.value)`；`str(obj)` 不回调 `__str__`，需要字符串时用 `.value`。
+
+### 11.10 语言边界速查（错误写法 → 正确写法）
+
+| 场景 | 错误写法 | 正确写法 | 原因 |
+|------|----------|----------|------|
+| `when` 表达式分支 | `when x: 1: "a"` | `when x: case 1: "a"` | 表达式/语句的 `when` 分支都必须 `case` 前缀 |
+| 管道调用目标 | `nums |> sum()` | `nums |> sum` | Call 目标追加尾参，`sum()(nums)` 报错 |
+| 管道参数顺序 | `x |> add(10)` 期望 `add(x, 10)` | `x |> (_ + 10)` 或 `add(x, 10)` | `x` 追加为最后一个位置参数 |
+| 字典内 setup | `"setup": def(): return {...}` | `"setup": make`（具名函数或 lambda） | 字典值中不支持内联 `def():` 语法 |
+| 模板插值 ref | `<div>{{ title }}</div>` | `<div>{{ title.value }}</div>` | 模板不对 ref 自动拆箱，输出 `<VueRef object>` |
+| `v-if` + `v-for` | 用 `v-if` 引用循环变量 | 在 v-for 内部包一层元素写 `v-if` | 同节点 v-if 先于 v-for 求值 |
+| `watch` 源 | `watch(reactive({...}), cb)` | `watch(ref(...), cb)` / `watch_effect(fn)` | `watch` 只支持 ref / computed |
+| 类型类 `then_` | `then_(m, f)` | `Monad.then_(m, f)` | `then_` 未注册为全局内置 |
+| 委托赋值 | `class C() by g()` | `class C(Speakable) by self.g:` | `by` 只接受 `self.` 字段路径；setter 不转发 |
+| 模板三元 | `cond ? a : b` | `a if cond else b` | 模板表达式是 x-lang 语法，非 JS |
+| 模板普通字典 | `{{ d.key }}` | `{{ d["key"] }}` | 仅 reactive 代理支持点号读键 |
+| `v-bind` 目标 | `v-bind="attrs"`（attrs 是 ref） | `v-bind="attrs.value"` | `v-bind` 要求 dict，不自动解包 ref |
+| reactive 容器变更 | `d.items.append(x)` | `d.items = d.items + [x]` | reactive 为键级触发，原地变更不通知 |
+| 包装器构造中写字段 | `__init__` 直接 `self.x = v` | 先读 `self.x` 或不在 `__init__` 写 | 包装器实例在首次读时惰性构造 |
+| 块表达式位置 | `(if c: 1 else: 2)` | `x = if c: 1 else: 2` | 括号内缩进块被抑制 |
+| 新类型取负 | `-m` | `Meters(-m.value)` | 一元 `-` 不走运行时 dunder |
+| 自定义 `__str__` | `str(obj)` 期望回调 | `obj.__str__()` 或直接拼接 | `str()` 不回调自定义 `__str__` |
+| 函数类型标注 | 期望检查参数/返回类型 | 仅校验可调用性与位置 arity | 运行时约束是结构化 + arity 检查 |
+
+### 11.11 综合实战：属性 + 委托 + 管道 + 类型类 + 响应式
+
+下面是一段自包含程序，组合本节多个特性完成「订单小计 → 折扣 → 税费」的规则流水线与响应式汇总（可直接 `xen run`）：
+
+```python
+import class app.*
+
+# 1) Swift 计算属性 + 观察器
+class Cart:
+    def __init__(self):
+        self.items = []
+        self.log = []
+    total = 0.0:
+        didSet(old):
+            self.log.append(str(old) + "->" + str(self.total))
+
+    subtotal:
+        get:
+            sum([i["price"] * i["qty"] for i in self.items])
+
+    def add(self, name, price, qty):
+        self.items.append({"name": name, "price": price, "qty": qty})
+        self.total = self.subtotal
+
+# 2) by 委托：把格式化能力交给 formatter
+class Formatter:
+    def money(self, v):
+        return "¥" + str(v)
+
+class Report(Cart) by self.fmt:       # 注意：Cart 是基类，self.fmt 为委托字段
+    def __init__(self):
+        Cart.__init__(self)
+        self.fmt = Formatter()
+
+# 3) Functor 容器 + 管道
+class Step implements Functor:
+    def __init__(self, v): self.v = v
+    def map(self, f): return Step(f(self.v))
+
+def discount(rate):
+    return lambda v: v * (1 - rate)
+
+def tax(rate):
+    return lambda v: v * (1 + rate)
+
+def total_of(c):
+    return c.subtotal
+
+# 4) 管道 + Functor：折扣 10% 再加税 5%（x |> fmap(f) = fmap(f, x)）
+def checkout(c):
+    return Step(total_of(c)) |> fmap(discount(0.1)) |> fmap(tax(0.05))
+
+def fmt_money(v):                    # 按分取整，避免浮点尾差
+    c = int(v * 100 + 0.5)
+    return "¥" + str(c // 100) + "." + str(c % 100)
+
+r = Report()
+r.add("book", 30.0, 2)
+assert r.total == 60.0 and r.log == ["0.0->60.0"]
+assert r.money(r.total) == "¥60.0"          # 委托给 Formatter.money
+assert fmt_money(checkout(r).v) == "¥56.70"
+
+# 5) 响应式展示
+def make():
+    rep = Report()
+    rep.add("book", 30.0, 2)
+    state = reactive({"label": fmt_money(checkout(rep).v)})
+    def recalc():
+        rep.add("pen", 5.0, 1)              # 改状态 → didSet + 响应式刷新
+        state.label = fmt_money(checkout(rep).v)
+    return {"rep": rep, "state": state, "recalc": recalc}
+
+a = create_app({
+    "setup": make,
+    "template": "<div><p>{{ state.label }}</p><button @click='recalc()'>calc</button></div>",
+})
+root = a.mount("#")
+assert "¥56.70" in a.html
+```

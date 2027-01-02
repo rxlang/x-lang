@@ -1080,9 +1080,10 @@ ModuleObj* createAppModule(VM& vm) {
         CallArgs none;
         vm2.callValue(eff, none);
         auto stopFlag = std::make_shared<bool>(false);
-        return Value(makeNative("watchStop", [eff, stopFlag](VM&, CallArgs&) -> Value {
+        // runTracked 内部登记的是用户回调 fn 的 effectId，stop 必须按同一个 id 取消订阅
+        return Value(makeNative("watchStop", [fn, stopFlag](VM&, CallArgs&) -> Value {
             if (!*stopFlag) {
-                untrackEffect(eff);
+                untrackEffect(fn);
                 *stopFlag = true;
             }
             return Value();

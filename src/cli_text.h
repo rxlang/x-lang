@@ -1036,7 +1036,8 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
 
 示例:
   "  hi " |> strip |> upper        # "HI"
-  nums |> map(double) |> sum())HELP"
+  nums |> sum                      # = sum(nums)；写 nums |> sum() 会脱糖为 sum()(nums) 而报错
+  x |> add(10)                     # = add(10, x)，需 add(x, 10) 时用 x |> (_ + 10))HELP"
     },
     {
         "extension",
@@ -1054,7 +1055,8 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
                set(v): self.w = v
            subscript(i): get: return self.data[i]
      方法写入类方法表 cls->methods，计算属性与下标经属性分发生效。
-     extension str: ... 也可为内建类型注册方法。不支持新增存储字段。
+     extension str: ... 也可为内建类型注册方法；同一类型多次扩展时后定义的同名方法覆盖先定义。
+     不支持新增存储字段（编译期报错）。与 extend 的区别：extend 只写方法槽且拒绝同名覆盖。
 
   2. 名义新类型（Scala opaque type / 值类型包装）:
        extension type Meters = float
@@ -1062,7 +1064,9 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
        isinstance(m, Meters)      # True，与普通 float 隔离
        (m + 2).value              # 算术透传底层值并重新包装，比较直接作用于底层值
      与 type X = T（纯类型别名，编译期展开）不同，extension type 生成独立运行时类。
-     新类型可继续用 extension 块扩展方法与计算属性。相关: xen help functype)HELP"
+     新类型可继续用 extension 块扩展方法与计算属性。
+     边界：一元 - 不走运行时 dunder（用 Meters(-m.value)），str(obj) 不回调 __str__（用 .value）。
+     相关: xen help functype / xen help pipe)HELP"
     },
     {
         "functype",
@@ -1080,6 +1084,7 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
   f satisfies (int, int) -> int   # 检查可调用（Func/BoundMethod/原生函数/__call__ 实例）
                                   # 普通字节码函数按 接收者+参数个数 校验位置参数 arity；
                                   # 默认值、*args/**kwargs 采用宽松检查
+                                  # 注意：只校验可调用性与 arity，不校验参数/返回的具体类型
   type F = ((int) -> int) | None  # 可与联合、可空 T? 组合；返回联合类型自动加括号避免歧义
 
 接收者类型的函数值仍是普通函数，调用时把接收者作为首参：f(s, n)。相关: xen help extension / xen help pipe)HELP"
@@ -1092,32 +1097,38 @@ os.path 既是子命名空间（os.path.join）也是扁平别名（os.path_join
         R"HELP(app — Vue 风格响应式原语（语言内核，非标准库包）
 
 导入:
-  import class app.*    # 通配导入全部公开符号（Swift/Java static import 风格）
+  import class app.*    # 通配导入全部公开符号（跳过 '_'，含 Ref/VNode/App 类）
 
 响应式:
   n = ref(1)                        # 读 n.value 追踪、写触发订阅
   c = reactive({"count": 0})        # 键级追踪，c.count += 1 触发
   d = computed(fn)                  # 惰性计算 + 脏检查级联
-  watch(n, lambda nv, ov: ...)      # 订阅变化
-  watch_effect(fn)                  # 立即执行并订阅依赖
+  stop = watch(n, lambda nv, ov: ...)  # 只支持 ref/computed；stop() 取消订阅
+  stop2 = watch_effect(fn)          # 立即执行并订阅依赖；返回 stop()
+  is_ref(n)                         # True
 
 组件与模板:
-  app = create_app({"setup": fn, "template": "<div>{{ title }}</div>",
+  def make(): return {"title": ref("start")}   # setup 须为具名函数或 lambda
+  app = create_app({"setup": make, "template": "<div>{{ title.value }}</div>",
                     "components": {"MyInput": {"setup": ..., "template": ...}}})
   tree = app.mount("#")             # 渲染挂载，返回根 VNode
   node.fire("input", "changed")     # 同步派发事件并刷新视图
   app.html                          # 当前 HTML
 
-模板: {{ expr }} 插值、:attr 绑定、@evt 监听、v-if、v-for="x in xs"、
-v-bind 对象展开、v-model（原生元素 / 组件 define_model 双向）。
+模板: {{ expr }} 插值（ref 需写 .value）、:attr 绑定、@evt 监听（可赋值）、
+v-if、v-for="x in xs"、v-bind 对象展开、v-model（原生元素 / 组件 define_model 双向）。
+边界: 同节点 v-if 先于 v-for 求值；组件 v-model 需子 setup 调用 define_model()、父目标为 ref/computed；
+模板多行串需显式 '+' 拼接；next_tick() 为占位；组件暂无 props。
 
 示例（双向绑定）:
   def make_child():
       m = define_model("")
       return {"m": m}
-  app = create_app({"setup": def(): return {"title": ref("start")},
+  def make_parent():
+      return {"title": ref("start")}
+  app = create_app({"setup": make_parent,
                     "components": {"MyInput": {"setup": make_child,
-                        "template": "<input v-model='m' />"}},
+                        "template": "<input v-model='m' /><span>{{ m.value }}</span>"}},
                     "template": "<div><MyInput v-model='title' /></div>"})
   app.mount("#")
   print(app.html))HELP"

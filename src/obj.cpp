@@ -3980,7 +3980,7 @@ static Value conceptMethodsValue(ClassObj* cls) {
 static bool unboxValue(const Value& v, const Value*& out);
 
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
-              Value* methodSelf, uint32_t uid) {
+              Value* methodSelf, uint32_t uid, bool allowDelegate) {
     // 名字 id：热路径由调用方预计算（VM::nameIdOf），这里只兜底慢路径。
     // 下面所有"是不是 __class__ / __dict__"的判断都用整数比较 ——
     // 它们是每次属性访问都要过的第一道关，字符串比较会白白吃掉几个百分点。
@@ -4028,8 +4028,10 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             }
         }
         // Kotlin/Dart 风格委托：类属性 __delegate__ = ["g", ...] →
-        // 成员（含属性 getter）在本类缺失时转发到 self.<path> 委托对象
-        if (inst->cls) {
+        // 成员（含属性 getter）在本类缺失时转发到 self.<path> 委托对象。
+        // 路径解析与转发本身禁止再次进入委托（allowDelegate=false），
+        // 否则委托字段尚未初始化时读取任意缺失属性会自引用无限递归。
+        if (allowDelegate && inst->cls) {
             Value del;
             if (findClassMember(inst->cls, LAX_UID("__delegate__"), obj, del, nullptr) &&
                 del.isObj() && del.u.obj->type == ObjType::List) {
@@ -4040,12 +4042,14 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                     for (auto& seg : lst->items) {
                         std::string segName = strValue(seg);
                         Value next;
-                        if (!loadAttr(vm, target, segName, next)) { ok = false; break; }
+                        if (!loadAttr(vm, target, segName, next, nullptr,
+                                      0xFFFFFFFFu, false)) { ok = false; break; }
                         target = next;
                     }
                     if (ok) {
                         if (name == "__delegate__") { out = del; return true; }
-                        if (loadAttr(vm, target, name, out, methodSelf)) return true;
+                        if (loadAttr(vm, target, name, out, methodSelf,
+                                     0xFFFFFFFFu, false)) return true;
                     }
                 }
             }

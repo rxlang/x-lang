@@ -87,4 +87,13 @@ def find_input(node):
 inp3 = find_input(app3.tree)
 inp3.fire("input", "changed")
 assert "changed" in app3.html, app3.html
+
+# watch_effect 的 stop() 取消订阅
+ticks = ref(0)
+seen_ticks = []
+stop = watch_effect(lambda: seen_ticks.append(ticks.value))
+ticks.value = 1
+stop()
+ticks.value = 2
+assert seen_ticks == [0, 1], str(seen_ticks)
 print("VUE_FULL PASSED")

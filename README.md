@@ -14,6 +14,7 @@
 - **异常**：`try/except/else/finally`（类型继承匹配、元组类型、`as` 绑定、裸 `except`）、`raise` / 裸 `raise`，内建异常层次（`Exception` → `ArithmeticError` / `LookupError` / `TypeError` / `ValueError` / `RuntimeError` …），运行时错误与 `assert` 同样可捕获，未捕获时打印回溯并以退出码 1 结束。帧间传播走状态位而非 C++ 栈展开，`raise`+`except` 热路径与 CPython 同量级。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **扩展能力**：`@route` / `@inject` / `@serialize` / `@meta` / `@attr` 属性装饰器写入轻量元表（`__attrs__` / `__field_attrs__` / `__method_attrs__`）；`macro` 编译期 AST 卫生宏（gensym 重命名、禁止递归、深度上限 16）；`extend Type:` 扩展方法与 UFCS（`x.f(...)` 方法槽优先、未命中回退顶层函数 `f(x, ...)`）；宏 / `extend` / 元表三类编译期展开冲突统一报 `编译期展开冲突：…`。
+- **表达式化与声明式语法**：`if` / `when` / `try` 块表达式、Ruby 后缀 `if` / `unless` / `while` / `until`、F# 管道 `|>` 与 `_` 占位；Swift 计算属性 / `willSet` / `didSet` / 下标 / 属性包装器、`extension` 类型扩展块与 `extension type` 名义新类型；Kotlin / Dart `by` 类委托、带接收者函数类型注解 `Recv.(A) -> R`；内建 `Functor` / `Applicative` / `Monad` 类型类；语言内核自带 Vue 风格响应式原语 `app` 模块（`ref` / `reactive` / `computed` / `watch` / `define_model` / `create_app().mount()` / 模板 `v-model` 双向绑定，`import class app.*` 通配导入）。见 [语言参考 · 第 11 节](docs/api/LANGUAGE.md#11-表达式化语法与声明式特性)。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，**45 个内置模块名**（43 个顶层模块名 + `os.path` / `urllib.parse` 2 个子模块名）。除基础模块 `os`（含 `os.path`） `sys` `system` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，另有 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`，`sql`（内嵌 SQLite）与 `registry`（类 Windows 注册表）、`cmd`（全局指令管理），能力层 `peg`（PEG/解析组合子 + 带位置通用节点） `quote`（准引用 / hygienic codegen） `cordis`（插件框架） `util`（SPI ServiceLoader） `proxy`（子类代理/动态代理/AOP） `buildgraph`（`incremental` 增量构建 DAG） `sourcemap`（Source Map v3 生成），以及与 `xen` 一体编译的原生库 `fiso` / `socket` / `openssl`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
@@ -366,6 +367,12 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 ./build/native/xen run tests/methods_extend.x     # extend 扩展方法与 UFCS 方法槽
 ./build/native/xen run tests/context_keywords.x   # macro / extend 语句起始上下文关键字
 ./build/native/xen run tests/expansion_conflicts.x # 宏 / extend / 元表统一冲突诊断（含 tests/conflicts 夹具）
+./build/native/xen run tests/expr_forms.x         # 块表达式 / 后缀 unless/until / 管道 |>
+./build/native/xen run tests/properties.x         # Swift 计算属性 / 观察器 / 下标 / 包装器
+./build/native/xen run tests/delegation.x         # by 类委托与 UFCS
+./build/native/xen run tests/typeclasses.x        # Functor / Applicative / Monad 类型类
+./build/native/xen run tests/reactive_app.x       # Vue 响应式原语 app 模块与模板
+./build/native/xen run tests/extension_newtype.x  # extension 扩展块 / 名义新类型 / 函数类型注解
 ./build/native/xen run tests/closure_layer.x      # 收口层（re 偏移/os.path/pop/导出面）
 ./build/native/xen run tests/syntax_wishes.x      # 语法层（?. / ?? / 展开 / 循环 else / 动态类）
 ./build/native/xen run tests/pkgmodel/main.x      # 包模型（相对 import/目录包/命名空间/__all__）

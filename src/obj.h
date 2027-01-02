@@ -898,7 +898,8 @@ bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out)
 // uid 是名字的全局 id（见 internUid）；传 UINT32_MAX 表示"调用方没预计算"，
 // 函数内部会 intern 一次。热路径（VM::opLoadAttr 等）总是传预计算值。
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
-              Value* methodSelf = nullptr, uint32_t uid = 0xFFFFFFFFu);
+              Value* methodSelf = nullptr, uint32_t uid = 0xFFFFFFFFu,
+              bool allowDelegate = true);
 // 属性写入
 void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v,
                uint32_t uid = 0xFFFFFFFFu);

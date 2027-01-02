@@ -360,20 +360,27 @@ extend str:
 
 | 特性 | 示例 | 出处 |
 |------|------|------|
-| 块表达式 | `x = if c: ... else: ...`、`when subj: 90: "A" else: "C"`、`try: ... except: ...`（值为分支末表达式） | Swift / Kotlin |
+| 块表达式 | `x = if c: ... else: ...`、`when subj: case 90: "A" case _: "C"`、`try: ... except: ...`（值为分支末表达式，仅语句级） | Swift / Kotlin |
 | 后缀修饰符 | `stmt if cond`、`stmt unless cond`（= if not）、`stmt while cond`、`stmt until cond`（= while not）；unless/until 也有语句形式 | Ruby |
-| 管道 | `x \|\> f`（x 追加为尾参）、`x \|\> _.upper()`（`_` 占位，左侧只求值一次） | F# / Elixir |
-| 计算属性 | `area: get: return self.w * self.h`（`set(v)` 可选，脱糖为 `__get_x`/`__set_x` 方法） | Swift |
-| 属性观察器 | `name = "": willSet(nv): ... didSet: ...`（存储属性 + 惰性初始化 + `oldValue`） | Swift |
+| 管道 | `x \|> f`（x 追加为最后位置参数）、`x \|> _.upper()`（`_` 占位，左侧只求值一次） | F# / Elixir |
+| 计算属性 | `area: get: self.w * self.h`（`set(v)` 可选，脱糖为 `__get_x`/`__set_x` 方法） | Swift |
+| 属性观察器 | `name = "": willSet(nv): ... didSet(old): ...`（存储属性 + 惰性初始化 + `old`） | Swift |
 | 下标 | `subscript(i): get: ... set(v): ...`（→ `__getitem__`/`__setitem__`） | Swift |
-| 属性包装器 | `@Ctx(timeout=30) conn = "db"`（读写转发 `wrapper.wrappedValue`） | Swift |
-| 类委托 | `class C(Base) by expr`（未实现成员转发委托对象；`implements` 检查放行） | Kotlin / Dart |
+| 属性包装器 | `@Ctx(timeout=30) conn = "db"`（惰性构造包装器，读写转发 `wrapper.wrappedValue`） | Swift |
+| 类委托 | `class C(Base) by self.g:`（只接受 `self.` 字段路径；`implements` 检查放行；setter 不转发） | Kotlin / Dart |
 | 函数类型带接收者 | `"hi".shout()` 接收者回退 `shout("hi")`（`OP_LOAD_METHOD_SOFT` UFCS） | Kotlin |
-| 类型类 | `class Box implements Functor, Applicative, Monad` + `fmap`/`ap`/`bind`/`pure`/`then_` 内建组合子 | Haskell / Swift 协议 |
+| 类型类 | `class Box implements Functor, Applicative, Monad` + 全局 `fmap`/`ap`/`bind`/`pure` 与 `Monad.then_`（走 `then` 方法） | Haskell / Swift 协议 |
 | Vue 响应式原语 | `ref` / `reactive` / `computed` / `watch` / `watch_effect` / `define_model` / `create_app().mount()` / `h()` —— 语言内核 `app` 模块（非标准库包），模板支持 `{{}}`、`:attr`、`@evt`、`v-if`/`v-for`/`v-bind` 展开/`v-model`（组件级与 `define_model` 双向 wire）/子组件/`VNode.fire` | Vue |
-| 通配导入 | `import class app.*` 导入模块全部公开符号（跳过 `_` 开头） | Swift / Java static import |
-| 类型扩展块 | `extension [type] Foo:`（`def`、计算属性 `get`/`set`、`subscript` 写入类方法表） | Swift |
+| 通配导入 | `import class app.*` 导入模块全部公开符号（跳过 `_` 开头，含函数与类） | Swift / Java static import |
+| 类型扩展块 | `extension [type] Foo:`（`def`、计算属性 `get`/`set`、`subscript` 写入类方法表，后定义可覆盖） | Swift |
 | 名义新类型 | `extension type Name = T`（独立包装类 `.value`/`unwrap()`，isinstance 隔离，算术透传重包装） | Scala 3 opaque type |
-| 函数类型注解 | `(A, B) -> R`、`fn(A, B) -> R`、接收者形式 `Recv.(A) -> R`；`satisfies`/`as`/`instanceof` 运行时 arity 与可调用检查 | Kotlin |
+| 函数类型注解 | `(A, B) -> R`、`fn(A, B) -> R`、接收者形式 `Recv.(A) -> R`；`satisfies`/`as`/`instanceof` 运行时可调用性与 arity 检查（不校验参数/返回类型） | Kotlin |
 
-详见 [语言参考 · 第 11 节](api/LANGUAGE.md#11-表达式化语法与声明式特性)；`app` 模块 API 见 [标准库参考 · app](api/STDLIB.md)。
+**主要边界（完整清单见 [语言参考 · 11.10](api/LANGUAGE.md#1110-语言边界速查错误写法--正确写法)）**：
+
+- 块表达式仅语句级；`when` 表达式分支必须 `case` 前缀；管道右侧调用把左侧值追加为**最后**位置参数（用 `_` 控制参数位置）。
+- `by` 委托只作用读取与方法调用，不转发赋值；`watch` 只支持 ref/computed；`then_` 不是全局内置名（写 `Monad.then_`）。
+- 模板中 ref 需写 `.value`；同节点 `v-if` 先于 `v-for` 求值；`setup` 须为具名函数或 lambda；`next_tick()` 为占位。
+- 函数类型只校验可调用性与位置 arity；一元 `-` 与 `str(obj)` 不走运行时 dunder。
+
+详见 [语言参考 · 第 11 节](api/LANGUAGE.md#11-表达式化语法与声明式特性)（含 11.11 综合实战）；`app` 模块 API 见 [标准库参考 · app](api/STDLIB.md#38-app--vue-风格响应式原语语言内核)，AI 结构化技能见 [x.skills · 14-reactive-syntax](https://github.com/rxlang/x.skills)。
