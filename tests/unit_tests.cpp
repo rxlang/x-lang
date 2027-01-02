@@ -6,6 +6,7 @@
 #include "../src/ir.h"
 #include "../src/vm.h"
 #include "../src/obj.h"
+#include "../src/error_tips.h"
 #include <cstdio>
 #include <functional>
 #include <unistd.h>
@@ -185,6 +186,52 @@ static void testRuntime() {
     check("Lock 保护共享计数", runX("class C:\n    def __init__(self):\n        self.n = 0\n        self.l = Lock()\n    def bump(self, k):\n        for i in range(k):\n            self.l.acquire()\n            self.n = self.n + 1\n            self.l.release()\nc = C()\nt0 = go c.bump(300)\nt1 = go c.bump(300)\nt0.join()\nt1.join()\nprint(c.n)") == "600");
 }
 
+// ---------- 报错友好提示 ----------
+static void testErrorTips() {
+    section("ErrorTips 报错友好提示");
+    // 用户例 1：类型类边界（模板填充）
+    check("Functor 提示（用户例 1）",
+          errorTipFor("TypeError: Meters 未实现 map（不是 Functor）") ==
+              "名义新类型不是容器，单位安全靠 Meters(-x.value)，别 fmap 它");
+    // 用户例 2：import-kind（双同名占位提取 + 模板填充）
+    check("import-kind 提示（用户例 2）",
+          errorTipFor("ImportError: import class 无法导入模块 'app' 的 'ref'"
+                      "（它是 func，不是 class 声明）") ==
+              "kind 写错了，改成 import func app.ref");
+    {
+        VM vm;
+        // 用户例 3：NameError + 内置方法名 → 动态管道提示
+        check("NameError 管道提示（用户例 3）",
+              errorTipFor("NameError: 名 'strip' 未定义", nullptr, &vm) ==
+                  "管道右侧不是全局函数，写 _.strip()");
+        // NameError + 类别名 → 动态 from * 提示
+        std::string t = errorTipFor("NameError: 名 'App' 未定义", nullptr, &vm);
+        check("NameError 类别名提示", t.find("import class app.App") != std::string::npos);
+    }
+    // 模块裸名 → 别名动态映射
+    check("模块裸名提示",
+          errorTipFor("AttributeError: 'module' 没有属性 'VueApp'")
+              .find("import class app.App") != std::string::npos);
+    check("普通 AttributeError 不提示",
+          errorTipFor("AttributeError: 'int' 没有属性 'foo'").empty());
+    // 语法错误按 token 动态（消息自带 "file:line:col: " 前缀）
+    check("块表达式一行提示",
+          errorTipFor("/tmp/t4.x:1:16: 期望语句结束（换行），但得到 'elif'", "SyntaxError")
+              .find("换行缩进") != std::string::npos);
+    check("装饰器同行提示",
+          errorTipFor("x.x:4:17: 期望语句结束（换行），但得到 'v'", "SyntaxError")
+              .find("独占一行") != std::string::npos);
+    // 表驱动：未命中不输出
+    check("未命中返回空", errorTipFor("ValueError: 随便").empty());
+    // 模板工具
+    std::map<std::string, std::string> ctx;
+    check("占位提取", tipExtract("Meters 未实现 map（不是 Functor）",
+                                 "{type} 未实现 map（不是 Functor）", ctx) &&
+                          ctx["type"] == "Meters");
+    check("模板填充", tipFill("改成 import {actual} {mod}.{sym}", {{"actual", "func"},
+                          {"mod", "app"}, {"sym", "ref"}}) == "改成 import func app.ref");
+}
+
 int main() {
     printf("x-lang 单元测试\n");
     try {
@@ -192,6 +239,7 @@ int main() {
         testParser();
         testCompiler();
         testRuntime();
+        testErrorTips();
     } catch (XError& e) {
         printf("  [FAIL] 未捕获异常: %s\n", e.what());
         g_fail++;

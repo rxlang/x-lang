@@ -851,10 +851,15 @@ Exception ├ ArithmeticError ── ZeroDivisionError / OverflowError
 未被捕获的异常会终止程序（退出码 1）并打印：
 
 ```text
-未捕获的异常: NameError: 名 'foo' 未定义
+运行时错误: NameError: 名 'strip' 未定义
+  ↳ 提示: 管道右侧不是全局函数，写 _.strip()
+  1 | print(strip)
+    |       ^~~~~
 回溯 (最近调用在上):
   File "app.x", line 10, in <module>
 ```
+
+命中提示表的报错会在错误行下多一行 `↳ 提示: ...`，直接给出对应写法——如上例按出错名字动态生成 `_.strip()`；import-kind 写错会给出正确语句（`kind 写错了，改成 import func app.ref`）；名义新类型被 `fmap` 会提示「不是容器，取底层值手写 `T(-x.value)`」。编译错误同理（如块表达式分支写在一行会提示换行缩进规则）。提示文案与匹配规则集中在 `src/error_tips.cpp` 的 `kTips` 表里（表驱动，支持 `{占位}` 从消息提取参数动态填充），未命中的报错不加提示行。
 
 运行时错误会按位置表定位到具体列与表达式范围，并打印源码行与 `^~~~` 插入符（单字符错误仅显示 `^`），与 `xen ast --disasm` 的 `; L行:列-行:列` 源码范围、sourcemap 位置表同一口径。
 

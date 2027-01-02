@@ -14,6 +14,7 @@
 #include "cmds.h"
 #include "cli_style.h"
 #include "cli_text.h"
+#include "error_tips.h"
 #include "dl.h"
 #include <nlohmann/json.hpp>
 #include <sys/stat.h>
@@ -291,6 +292,7 @@ static void printRuntimeError(VM& vm, const char* kind, const std::string& msg) 
     std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
     fprintf(stderr, "%s%s%s: %s\n",
             col(stderr, cli_style::RED), kind, col(stderr, cli_style::RESET), msg.c_str());
+    printErrorTip(stderr, msg, nullptr, &vm);
     printSourceLine(vm.lastErrorFile, vm.lastErrorLine, vm.lastErrorCol,
                     vm.lastErrorCol > 0, vm.lastErrorSpan);
     if (!bt.empty()) fprintf(stderr, "%s回溯 (最近调用在上):%s\n%s",
@@ -371,6 +373,7 @@ static void compileOrDie(const std::string& file, bool noOpt, bool exportMode, I
         out = compileWithCache(file, noOpt, exportMode);
     } catch (XError& e) {
         cli_style::cerr("%s\n", e.what());
+        printErrorTip(stderr, e.what(), "SyntaxError");
         printSourceContext(e);
         if (!e.via.empty())
             fprintf(stderr, "  （该文件由 %s 导入）\n", e.via.c_str());
@@ -2331,6 +2334,7 @@ int main(int argc, char** argv) {
                 return 0;
             } catch (UncaughtException& e) {
                 fprintf(stderr, "未捕获的异常: %s\n", e.what());
+                printErrorTip(stderr, e.what());
                 return 1;
             } catch (XError& e) {
                 cli_style::err("%s\n", e.what());
